@@ -95,7 +95,8 @@ private:
     }
     out << string_quote;
   }
-  void dump(std::ostringstream & out, int indent = -1, int level = 0, bool to_json = false) const {
+  void dump(std::ostringstream & out, int indent = -1, int level = 0, bool to_json = false,
+            bool sort_keys = false, const std::string * item_sep = nullptr, const std::string * key_sep = nullptr) const {
     auto print_indent = [&](int level) {
       if (indent > 0) {
           out << "\n";
@@ -103,9 +104,14 @@ private:
       }
     };
     auto print_sub_sep = [&]() {
-      out << ',';
-      if (indent < 0) out << ' ';
-      else print_indent(level + 1);
+      if (item_sep) {
+        out << *item_sep;
+        if (indent >= 0) print_indent(level + 1);
+      } else {
+        out << ',';
+        if (indent < 0) out << ' ';
+        else print_indent(level + 1);
+      }
     };
 
     auto string_quote = to_json ? '"' : '\'';
@@ -116,22 +122,44 @@ private:
       print_indent(level + 1);
       for (size_t i = 0; i < array_->size(); ++i) {
         if (i) print_sub_sep();
-        (*array_)[i].dump(out, indent, level + 1, to_json);
+        (*array_)[i].dump(out, indent, level + 1, to_json, sort_keys, item_sep, key_sep);
       }
       print_indent(level);
       out << "]";
     } else if (object_) {
       out << "{";
       print_indent(level + 1);
-      for (auto begin = object_->begin(), it = begin; it != object_->end(); ++it) {
-        if (it != begin) print_sub_sep();
-        if (it->first.is_string()) {
-          dump_string(it->first, out, string_quote);
-        } else {
-          out << string_quote << it->first.dump() << string_quote;
+      if (sort_keys) {
+        std::vector<ObjectType::const_iterator> its;
+        its.reserve(object_->size());
+        for (auto it = object_->begin(); it != object_->end(); ++it) its.push_back(it);
+        std::sort(its.begin(), its.end(), [](const ObjectType::const_iterator & a, const ObjectType::const_iterator & b) {
+          std::string ka = a->first.is_string() ? a->first.get<std::string>() : a->first.dump();
+          std::string kb = b->first.is_string() ? b->first.get<std::string>() : b->first.dump();
+          return ka < kb;
+        });
+        for (size_t i = 0; i < its.size(); ++i) {
+          if (i) print_sub_sep();
+          const auto & it = its[i];
+          if (it->first.is_string()) {
+            dump_string(it->first, out, string_quote);
+          } else {
+            out << string_quote << it->first.dump() << string_quote;
+          }
+          out << (key_sep ? *key_sep : ": ");
+          it->second.dump(out, indent, level + 1, to_json, sort_keys, item_sep, key_sep);
         }
-        out << ": ";
-        it->second.dump(out, indent, level + 1, to_json);
+      } else {
+        for (auto begin = object_->begin(), it = begin; it != object_->end(); ++it) {
+          if (it != begin) print_sub_sep();
+          if (it->first.is_string()) {
+            dump_string(it->first, out, string_quote);
+          } else {
+            out << string_quote << it->first.dump() << string_quote;
+          }
+          out << (key_sep ? *key_sep : ": ");
+          it->second.dump(out, indent, level + 1, to_json, sort_keys, item_sep, key_sep);
+        }
       }
       print_indent(level);
       out << "}";
@@ -321,6 +349,7 @@ public:
     if (is_number()) return get<double>() != 0;
     if (is_string()) return !get<std::string>().empty();
     if (is_array()) return !empty();
+    if (is_object()) return !empty();
     return true;
   }
 
@@ -336,6 +365,20 @@ public:
       }
     }
     return 0;
+  }
+
+  double to_double() const {
+    if (is_null()) return 0.0;
+    if (is_boolean()) return get<bool>() ? 1.0 : 0.0;
+    if (is_number()) return get<double>();
+    if (is_string()) {
+      try {
+        return std::stod(get<std::string>());
+      } catch (const std::exception &) {
+        return 0.0;
+      }
+    }
+    return 0.0;
   }
 
   bool operator<(const Value & other) const {
@@ -445,9 +488,10 @@ public:
     throw std::runtime_error("get<T> not defined for this value type: " + dump());
   }
 
-  std::string dump(int indent=-1, bool to_json=false) const {
+  std::string dump(int indent=-1, bool to_json=false, bool sort_keys=false,
+                   const std::string * item_sep=nullptr, const std::string * key_sep=nullptr) const {
     std::ostringstream out;
-    dump(out, indent, 0, to_json);
+    dump(out, indent, 0, to_json, sort_keys, item_sep, key_sep);
     return out.str();
   }
 
@@ -460,7 +504,7 @@ public:
   std::string to_str() const {
     if (is_string()) return get<std::string>();
     if (is_number_integer()) return std::to_string(get<int64_t>());
-    if (is_number_float()) return std::to_string(get<double>());
+    if (is_number_float()) return primitive_.dump();
     if (is_boolean()) return get<bool>() ? "True" : "False";
     if (is_null()) return "None";
     return dump();
@@ -2289,6 +2333,9 @@ private:
 
         while (it != end) {
             if (!consumeToken(",").empty()) {
+              if (!consumeToken("]").empty()) {
+                  return std::make_shared<ArrayExpr>(get_location(), std::move(elements));
+              }
               auto expr = parseExpression();
               if (!expr) throw std::runtime_error("Expected expression in array");
               elements.push_back(std::move(expr));
@@ -2322,6 +2369,9 @@ private:
 
         while (it != end) {
             if (!consumeToken(",").empty()) {
+                if (!consumeToken("}").empty()) {
+                    return std::make_shared<DictExpr>(get_location(), std::move(elements));
+                }
                 parseKeyValuePair();
             } else if (!consumeToken("}").empty()) {
                 return std::make_shared<DictExpr>(get_location(), std::move(elements));
@@ -2726,8 +2776,22 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("raise_exception", simple_function("raise_exception", { "message" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
     throw std::runtime_error(args.at("message").get<std::string>());
   }));
-  globals.set("tojson", simple_function("tojson", { "value", "indent" }, [](const std::shared_ptr<Context> &, Value & args) {
-    return Value(args.at("value").dump(args.get<int64_t>("indent", -1), /* to_json= */ true));
+  globals.set("tojson", simple_function("tojson", { "value", "indent", "sort_keys", "separators", "ensure_ascii" }, [](const std::shared_ptr<Context> &, Value & args) {
+    int indent = -1;
+    if (args.contains("indent") && !args.at("indent").is_null()) {
+      indent = static_cast<int>(args.at("indent").get<int64_t>());
+    }
+    bool sort_keys = args.contains("sort_keys") && args.at("sort_keys").to_bool();
+    std::string item_sep, key_sep;
+    const std::string * item_sep_ptr = nullptr;
+    const std::string * key_sep_ptr = nullptr;
+    if (args.contains("separators") && args.at("separators").is_array() && args.at("separators").size() == 2) {
+      item_sep = args.at("separators").at(0).get<std::string>();
+      key_sep = args.at("separators").at(1).get<std::string>();
+      item_sep_ptr = &item_sep;
+      key_sep_ptr = &key_sep;
+    }
+    return Value(args.at("value").dump(indent, /* to_json= */ true, sort_keys, item_sep_ptr, key_sep_ptr));
   }));
   globals.set("items", simple_function("items", { "object" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto items = Value::array();
@@ -2799,11 +2863,32 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("count", simple_function("count", { "items" }, [](const std::shared_ptr<Context> &, Value & args) {
     return Value((int64_t) args.at("items").size());
   }));
-  globals.set("dictsort", simple_function("dictsort", { "value" }, [](const std::shared_ptr<Context> &, Value & args) {
-    if (args.size() != 1) throw std::runtime_error("dictsort expects exactly 1 argument (TODO: fix implementation)");
+  globals.set("dictsort", simple_function("dictsort", { "value", "case_sensitive", "by", "reverse" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto & value = args.at("value");
+    bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+    std::string by = args.get<std::string>("by", "key");
+    bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
     auto keys = value.keys();
-    std::sort(keys.begin(), keys.end());
+    auto norm_str = [&](const Value & v) -> std::string {
+      std::string s = v.to_str();
+      if (!case_sensitive) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+      }
+      return s;
+    };
+    std::sort(keys.begin(), keys.end(), [&](const Value & a, const Value & b) {
+      bool less = false;
+      if (by == "value") {
+        const auto & va = value.at(a);
+        const auto & vb = value.at(b);
+        if (va.is_string() && vb.is_string()) less = norm_str(va) < norm_str(vb);
+        else less = va < vb;
+      } else {
+        if (a.is_string() && b.is_string()) less = norm_str(a) < norm_str(b);
+        else less = a < b;
+      }
+      return reverse ? !less : less;
+    });
     auto res = Value::array();
     for (auto & key : keys) {
       res.push_back(Value::array({key, value.at(key)}));
@@ -2859,6 +2944,15 @@ inline std::shared_ptr<Context> Context::builtins() {
   }));
   globals.set("int", simple_function("int", { "value" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return args.at("value").to_int();
+  }));
+  globals.set("float", simple_function("float", { "value", "default" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      auto & v = args.at("value");
+      if (v.is_number()) return Value(v.get<double>());
+      if (v.is_boolean()) return Value(v.get<bool>() ? 1.0 : 0.0);
+      if (v.is_string()) {
+        try { return Value(std::stod(v.get<std::string>())); } catch (const std::exception &) {}
+      }
+      return args.contains("default") ? Value(args.at("default").to_double()) : Value(0.0);
   }));
   globals.set("list", simple_function("list", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");

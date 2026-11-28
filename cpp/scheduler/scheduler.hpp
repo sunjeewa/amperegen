@@ -1,5 +1,7 @@
 #pragma once
 #include "model/dflash_model.hpp"
+#include "model/inkling2_model.hpp"
+#include "model/inkling2_mtp.hpp"
 #include "model/qwen35_model.hpp"
 
 #include <atomic>
@@ -153,21 +155,94 @@ struct PrefixCheckpoint {
     int logits_slot = -1;                // optional slot in d_cached_logits_ for exact 100% prompt hits
 };
 
+enum class ModelFamily {
+    QWEN35,
+    INKLING2_LOOP,
+};
+
 class Scheduler {
 public:
     EngineConfig cfg;
     EngineMetrics metrics;
     Qwen35Model target;
     DFlash2Model draft;
+    Inkling2Model inkling2;
+    Inkling2MTPModel inkling2_mtp;
 
     void init(const EngineConfig& config);
     void start();
     void stop();
 
+    ModelFamily model_family() const { return model_family_; }
+    bool is_inkling2() const { return model_family_ == ModelFamily::INKLING2_LOOP; }
+    int active_vocab_size() const {
+        return is_inkling2() ? Inkling2Config::UNPADDED_VOCAB_SIZE : Qwen35Config::VOCAB_SIZE;
+    }
+    int active_num_kv_blocks() const {
+        return is_inkling2() ? inkling2.pools.num_kv_blocks : target.pools.num_kv_blocks;
+    }
+    int active_kv_block_size() const { return 16; }
+    size_t active_weight_bytes() const {
+        if (is_inkling2()) {
+            return inkling2.weights.arena.used() + (enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0);
+        }
+        return target.weights.arena.used() + (cfg.enable_dflash ? draft.weights.arena.used() : 0);
+    }
+    size_t active_kv_cache_bytes() const {
+        if (is_inkling2()) {
+            return inkling2.pools.kv_arena.used() + inkling2.pools.state_arena.used() +
+                   (enable_inkling2_mtp_ ? inkling2_mtp.pools.arena.used() : 0);
+        }
+        return target.pools.kv_arena.used();
+    }
+    std::string weight_backend_id() const {
+        if (is_inkling2()) return "inkling2_nvfp4_mxfp8";
+        return target.weights.backend ? target.weights.backend->id() : "unknown";
+    }
+    std::string weight_quant_desc() const {
+        if (is_inkling2()) return "Inkling-2-Mini NVFP4 (L0-19) + MXFP8 (L20-23) + BF16 Attn/Loop";
+        return target.weights.backend ? target.weights.backend->description() : "unknown";
+    }
+    std::string spec_algorithm_name() const {
+        if (is_inkling2()) return enable_inkling2_mtp_ ? "DSPARK" : "NONE";
+        return cfg.enable_dflash ? "DFLASH" : "NONE";
+    }
+
     // Submit a new request
     std::shared_ptr<Request> submit(std::vector<int32_t> prompt_ids, const SamplingParams& sp, int sys_prefix_len = 0);
 
 private:
+    ModelFamily model_family_ = ModelFamily::QWEN35;
+    bool inkling2_has_mtp_ = false;
+    bool enable_inkling2_mtp_ = false;
+
+    cudaStream_t active_stream() const { return is_inkling2() ? inkling2.ctx.stream : target.ctx.stream; }
+    __nv_bfloat16* active_logits_buf() const { return is_inkling2() ? inkling2.ws.logits : target.ws.logits; }
+    bool is_eos_token(int32_t tok) const {
+        if (is_inkling2()) return tok == Inkling2Config::EOS_TOKEN_ID || tok == 200000;
+        return tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1;
+    }
+    void active_reset_state_slot(int slot, cudaStream_t st) {
+        if (is_inkling2()) inkling2.reset_state_slot(slot, st);
+        else target.reset_state_slot(slot, st);
+    }
+    void active_copy_state_slot(int dst, int src, cudaStream_t st) {
+        if (is_inkling2()) {
+            inkling2.copy_state_slot(dst, src, st);
+            if (enable_inkling2_mtp_) inkling2_mtp.copy_state_slot(dst, src, st);
+        } else {
+            target.copy_gdn_state_slot(dst, src, st);
+            if (cfg.enable_dflash) draft.copy_kv_slot(dst, src, st);
+        }
+    }
+    void active_copy_kv_block(int dst, int src, cudaStream_t st) {
+        if (is_inkling2()) {
+            inkling2.copy_kv_block(dst, src, st);
+            if (enable_inkling2_mtp_) inkling2_mtp.copy_kv_block(dst, src, st);
+        } else {
+            target.copy_kv_block(dst, src, st);
+        }
+    }
     std::thread worker_;
     std::atomic<bool> stop_flag_{false};
     std::atomic<uint64_t> next_req_id_{1};

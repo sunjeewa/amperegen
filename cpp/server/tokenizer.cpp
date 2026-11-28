@@ -769,6 +769,7 @@ struct NativeTokenizer::Impl {
     bool add_eos_token = false;
 
     std::unique_ptr<minja::chat_template> chat_tpl;
+    bool template_uses_enable_thinking = false;
     bool is_loaded = false;
 
     void clear() {
@@ -788,6 +789,7 @@ struct NativeTokenizer::Impl {
         add_bos_token = false;
         add_eos_token = false;
         chat_tpl.reset();
+        template_uses_enable_thinking = false;
         is_loaded = false;
     }
 
@@ -1209,6 +1211,7 @@ bool NativeTokenizer::load_from_strings(
 
     // 4) Compile chat_template.jinja via Google minja
     if (!tpl_src.empty()) {
+        impl_->template_uses_enable_thinking = (tpl_src.find("enable_thinking") != std::string::npos);
         try {
             impl_->chat_tpl = std::make_unique<minja::chat_template>(
                 tpl_src, impl_->bos_token, impl_->eos_token);
@@ -1267,8 +1270,10 @@ std::string NativeTokenizer::render_chat_text(
     }
 
     // Map OpenAI reasoning_effort="none"/"off"/"disabled" -> enable_thinking=false
-    // (Qwen3.8 chat_template.jinja only accepts xhigh/medium/low when thinking is enabled).
-    if (extra.contains("reasoning_effort") && extra["reasoning_effort"].is_string()) {
+    // ONLY for templates that use `enable_thinking` (e.g., Qwen3.8 chat_template.jinja).
+    // Templates with native reasoning_effort (e.g., Inkling-2-Mini effort_map["none"]=0.0) receive it unchanged.
+    if (impl_->template_uses_enable_thinking &&
+        extra.contains("reasoning_effort") && extra["reasoning_effort"].is_string()) {
         std::string re = extra["reasoning_effort"].get<std::string>();
         std::string re_lo = re;
         for (char& c : re_lo) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -1305,10 +1310,28 @@ ChatRenderResult NativeTokenizer::render_chat(
     // Detect exact system-prompt (+ tools) prefix boundary for shared-system prefix caching.
     constexpr std::string_view kSysStart = "<|im_start|>system\n";
     constexpr std::string_view kSysEnd = "<|im_end|>\n";
+    constexpr std::string_view kInkSysStart = "<|message_system|>";
+    constexpr std::string_view kInkEnd = "<|end_message|>";
     if (res.rendered_text.compare(0, kSysStart.size(), kSysStart) == 0) {
         size_t end_idx = res.rendered_text.find(kSysEnd);
         if (end_idx != std::string::npos) {
             std::string_view sys_str(res.rendered_text.data(), end_idx + kSysEnd.size());
+            auto sys_ids = impl_->encode(sys_str, false);
+            if (sys_ids.size() >= 256 && sys_ids.size() < res.token_ids.size() &&
+                std::equal(sys_ids.begin(), sys_ids.end(), res.token_ids.begin())) {
+                res.sys_prefix_len = static_cast<int>(sys_ids.size());
+            }
+        }
+    } else if (res.rendered_text.compare(0, kInkSysStart.size(), kInkSysStart) == 0) {
+        // Inkling-2 leading <|message_system|>...<|end_message|> blocks (tool_declare, system prompt, effort level)
+        size_t pos = 0;
+        while (res.rendered_text.compare(pos, kInkSysStart.size(), kInkSysStart) == 0) {
+            size_t end_idx = res.rendered_text.find(kInkEnd, pos);
+            if (end_idx == std::string::npos) break;
+            pos = end_idx + kInkEnd.size();
+        }
+        if (pos > 0) {
+            std::string_view sys_str(res.rendered_text.data(), pos);
             auto sys_ids = impl_->encode(sys_str, false);
             if (sys_ids.size() >= 256 && sys_ids.size() < res.token_ids.size() &&
                 std::equal(sys_ids.begin(), sys_ids.end(), res.token_ids.begin())) {

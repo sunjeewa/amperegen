@@ -42,58 +42,126 @@ inline std::string local_timestamp() {
 
 void Scheduler::init(const EngineConfig& config) {
     cfg = config;
-    target.init_context();
 
-    load_target_weights(
-        cfg.model_dir, target.weights, cfg.enable_dflash && cfg.fp8_lm_draft,
-        target.ctx.stream, cfg.weight_backend);
+    auto ink_probe = probe_inkling2_checkpoint(cfg.model_dir);
+    if (ink_probe.is_inkling2) {
+        if (!ink_probe.ok) {
+            throw std::runtime_error("Inkling-2-Mini checkpoint qualification failed: " + ink_probe.reason);
+        }
+        model_family_ = ModelFamily::INKLING2_LOOP;
+        inkling2_has_mtp_ = ink_probe.has_mtp;
+        enable_inkling2_mtp_ = ink_probe.has_mtp && config.enable_dflash;
+        cfg.enable_dflash = false; // Qwen DFlash2 disabled; Inkling2 uses built-in DSpark MTP
+        if (enable_inkling2_mtp_) {
+            cfg.block_size = Inkling2Config::MTP_BLOCK_SIZE; // 8 (fixed by checkpoint)
+        }
+        inkling2.init_context();
+        load_inkling2_weights(cfg.model_dir, inkling2.weights, inkling2.ctx.stream);
 
-    int active_slots = cfg.max_running_requests + 2;
-    if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
+        int active_slots = cfg.max_running_requests + 2;
+        if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
-    // Auto-cap prefix_cache_slots against live free VRAM so we always keep >= 2.0 GiB headroom
-    {
-        size_t free_b = 0, total_b = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
-        size_t bytes_per_slot = (size_t)Qwen35Config::NUM_GDN_LAYERS *
-            ((size_t)48 * 128 * 128 + (size_t)10240 * 3) * 2;
+        {
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            size_t swa_per_slot = (size_t)Inkling2Config::NUM_LOCAL_VISITS * 2 *
+                                  Inkling2Config::SWA_WINDOW * Inkling2Config::KV_DIM;
+            size_t sconv_per_slot = (size_t)Inkling2Config::NUM_VISITS * 3 *
+                                    (2 * Inkling2Config::KV_DIM + 2 * Inkling2Config::HIDDEN_SIZE) * 2;
+            size_t mtp_per_slot = enable_inkling2_mtp_
+                ? ((size_t)2 * 2 * Inkling2Config::MTP_SWA_WINDOW * Inkling2Config::KV_DIM * 2 +
+                   (size_t)Inkling2Config::HIDDEN_SIZE * 2)
+                : 0;
+            size_t logits_per_slot = (size_t)Inkling2Config::UNPADDED_VOCAB_SIZE * 2;
+            size_t bytes_per_slot = swa_per_slot + sconv_per_slot + mtp_per_slot + logits_per_slot;
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 262144ULL + (384ULL * 1024 * 1024);
+            size_t mtp_fixed = enable_inkling2_mtp_ ? (1100ULL * 1024 * 1024) : 0;
+            size_t fixed_est = ws_est + mtp_fixed + cfg.kv_pool_bytes +
+                               (size_t)active_slots * bytes_per_slot +
+                               (2048ULL * 1024 * 1024);
+            int max_safe_cache = (free_b > fixed_est) ? (int)((free_b - fixed_est) / bytes_per_slot) : 0;
+            if (cfg.prefix_cache_slots > max_safe_cache) {
+                fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve >=2 GiB VRAM headroom (free=%.2f GB)\n",
+                        cfg.prefix_cache_slots, max_safe_cache, free_b / 1e9);
+                cfg.prefix_cache_slots = max_safe_cache;
+            }
+        }
+
+        int max_slots = active_slots + cfg.prefix_cache_slots;
+        max_blocks_per_seq_ = (cfg.context_length + Inkling2Config::KV_BLOCK_SIZE - 1) / Inkling2Config::KV_BLOCK_SIZE + 8;
+
+        // Share --kv-pool-gb across 8 target global KV layers + 1 MTP global KV layer (9 total)
+        size_t target_kv_bytes = enable_inkling2_mtp_ ? (cfg.kv_pool_bytes * 8 / 9) : cfg.kv_pool_bytes;
+        inkling2.init_workspace_and_pools(
+            cfg.chunked_prefill_size,
+            max_slots,
+            cfg.max_running_requests,
+            cfg.block_size,
+            target_kv_bytes);
+
+        if (enable_inkling2_mtp_) {
+            inkling2_mtp.init(
+                cfg.model_dir, inkling2, max_slots, cfg.max_running_requests,
+                cfg.chunked_prefill_size, inkling2.ctx.stream);
+        }
+    } else {
+        model_family_ = ModelFamily::QWEN35;
+        target.init_context();
+
+        load_target_weights(
+            cfg.model_dir, target.weights, cfg.enable_dflash && cfg.fp8_lm_draft,
+            target.ctx.stream, cfg.weight_backend);
+
+        int active_slots = cfg.max_running_requests + 2;
+        if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
+
+        // Auto-cap prefix_cache_slots against live free VRAM so we always keep >= 2.0 GiB headroom
+        {
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            size_t bytes_per_slot = (size_t)Qwen35Config::NUM_GDN_LAYERS *
+                ((size_t)48 * 128 * 128 + (size_t)10240 * 3) * 2;
+            if (cfg.enable_dflash) {
+                bytes_per_slot += (size_t)DFlash2Config::NUM_LAYERS * 2 *
+                    DFlash2Config::SLIDING_WINDOW * DFlash2Config::NUM_KV_HEADS * DFlash2Config::HEAD_DIM * 2;
+            }
+            bytes_per_slot += (size_t)Qwen35Config::VOCAB_SIZE * 2; // cached exact-hit logits
+            size_t fixed_est = (size_t)(4.3e9) + cfg.kv_pool_bytes +
+                (cfg.enable_dflash ? (size_t)(2.8e9) : 0) +
+                (size_t)active_slots * bytes_per_slot +
+                (2048ULL * 1024 * 1024);
+            int max_safe_cache = (free_b > fixed_est) ? (int)((free_b - fixed_est) / bytes_per_slot) : 0;
+            if (cfg.prefix_cache_slots > max_safe_cache) {
+                fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve >=2 GiB VRAM headroom (free=%.2f GB)\n",
+                        cfg.prefix_cache_slots, max_safe_cache, free_b / 1e9);
+                cfg.prefix_cache_slots = max_safe_cache;
+            }
+        }
+
+        int max_slots = active_slots + cfg.prefix_cache_slots;
+        max_blocks_per_seq_ = (cfg.context_length + Qwen35Config::KV_BLOCK_SIZE - 1) / Qwen35Config::KV_BLOCK_SIZE + 8;
+
+        target.init_workspace_and_pools(
+            cfg.chunked_prefill_size,
+            max_slots,
+            cfg.max_running_requests,
+            cfg.block_size,
+            cfg.kv_pool_bytes);
+
         if (cfg.enable_dflash) {
-            bytes_per_slot += (size_t)DFlash2Config::NUM_LAYERS * 2 *
-                DFlash2Config::SLIDING_WINDOW * DFlash2Config::NUM_KV_HEADS * DFlash2Config::HEAD_DIM * 2;
-        }
-        bytes_per_slot += (size_t)Qwen35Config::VOCAB_SIZE * 2; // cached exact-hit logits
-        // Conservative estimate of target WS + verify + KV pool + draft weights/WS + active slots + 2.0 GiB reserve
-        size_t fixed_est = (size_t)(4.3e9) + cfg.kv_pool_bytes +
-            (cfg.enable_dflash ? (size_t)(2.8e9) : 0) +
-            (size_t)active_slots * bytes_per_slot +
-            (2048ULL * 1024 * 1024);
-        int max_safe_cache = (free_b > fixed_est) ? (int)((free_b - fixed_est) / bytes_per_slot) : 0;
-        if (cfg.prefix_cache_slots > max_safe_cache) {
-            fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve >=2 GiB VRAM headroom (free=%.2f GB)\n",
-                    cfg.prefix_cache_slots, max_safe_cache, free_b / 1e9);
-            cfg.prefix_cache_slots = max_safe_cache;
+            draft.init(cfg.draft_dir, cfg.draft_fp8, max_slots, cfg.max_running_requests, cfg.block_size, target.ctx.stream);
         }
     }
 
-    int max_slots = active_slots + cfg.prefix_cache_slots;
-    max_blocks_per_seq_ = (cfg.context_length + Qwen35Config::KV_BLOCK_SIZE - 1) / Qwen35Config::KV_BLOCK_SIZE + 8;
-
-    target.init_workspace_and_pools(
-        cfg.chunked_prefill_size,
-        max_slots,
-        cfg.max_running_requests,
-        cfg.block_size,
-        cfg.kv_pool_bytes);
-
-    if (cfg.enable_dflash) {
-        draft.init(cfg.draft_dir, cfg.draft_fp8, max_slots, cfg.max_running_requests, cfg.block_size, target.ctx.stream);
-    }
+    const int num_kv_blocks = active_num_kv_blocks();
+    const int max_slots = cfg.max_running_requests + 2 + cfg.prefix_cache_slots;
+    const int vocab_sz = active_vocab_size();
 
     // Initialize refcounted KV blocks & state slots free lists
-    free_kv_blocks_.resize(target.pools.num_kv_blocks);
-    kv_block_refcnt_.assign(target.pools.num_kv_blocks, 0);
-    for (int i = 0; i < target.pools.num_kv_blocks; ++i) {
-        free_kv_blocks_[i] = target.pools.num_kv_blocks - 1 - i;
+    free_kv_blocks_.resize(num_kv_blocks);
+    kv_block_refcnt_.assign(num_kv_blocks, 0);
+    for (int i = 0; i < num_kv_blocks; ++i) {
+        free_kv_blocks_[i] = num_kv_blocks - 1 - i;
     }
     free_state_slots_.resize(max_slots);
     for (int i = 0; i < max_slots; ++i) {
@@ -101,13 +169,13 @@ void Scheduler::init(const EngineConfig& config) {
     }
     if (cfg.prefix_cache_slots > 0) {
         CUDA_CHECK(cudaMalloc(&d_cached_logits_,
-            (size_t)cfg.prefix_cache_slots * Qwen35Config::VOCAB_SIZE * sizeof(__nv_bfloat16)));
+            (size_t)cfg.prefix_cache_slots * vocab_sz * sizeof(__nv_bfloat16)));
         free_logits_slots_.resize(cfg.prefix_cache_slots);
         for (int i = 0; i < cfg.prefix_cache_slots; ++i) {
             free_logits_slots_[i] = cfg.prefix_cache_slots - 1 - i;
         }
     }
-    metrics.kv_blocks_total.store(target.pools.num_kv_blocks);
+    metrics.kv_blocks_total.store(num_kv_blocks);
     metrics.kv_blocks_used.store(0);
     metrics.prefix_cache_checkpoints.store(0);
     metrics.prefix_cache_capacity.store(cfg.prefix_cache_slots);
@@ -145,9 +213,10 @@ void Scheduler::init(const EngineConfig& config) {
     CUDA_CHECK(cudaMallocHost(&h_meta_, (size_t)max_tok * 4 * sizeof(int32_t)));
     CUDA_CHECK(cudaMallocHost(&h_out_, (size_t)MAX_BS * (cfg.block_size + 4) * sizeof(int32_t)));
 
-    fprintf(stderr, "[scheduler] Ready: max_running=%d ctx=%d dflash=%d block_size=%d kv_blocks=%d (%d tokens) prefix_cache=%d slots\n",
-            cfg.max_running_requests, cfg.context_length, (int)cfg.enable_dflash, cfg.block_size,
-            target.pools.num_kv_blocks, target.pools.num_kv_blocks * Qwen35Config::KV_BLOCK_SIZE,
+    fprintf(stderr, "[scheduler] Ready (%s): max_running=%d ctx=%d spec=%s block_size=%d kv_blocks=%d (%d tokens) prefix_cache=%d slots\n",
+            is_inkling2() ? "inkling2_loop" : "qwen3_5",
+            cfg.max_running_requests, cfg.context_length, spec_algorithm_name().c_str(), cfg.block_size,
+            num_kv_blocks, num_kv_blocks * active_kv_block_size(),
             cfg.prefix_cache_slots);
 }
 
@@ -192,8 +261,13 @@ void Scheduler::stop() {
     dfree(d_cached_logits_);
     checkpoints_.clear();
 
-    if (cfg.enable_dflash) draft.destroy();
-    target.destroy();
+    if (is_inkling2()) {
+        if (enable_inkling2_mtp_) inkling2_mtp.destroy();
+        inkling2.destroy();
+    } else {
+        if (cfg.enable_dflash) draft.destroy();
+        target.destroy();
+    }
 }
 
 std::shared_ptr<Request> Scheduler::submit(std::vector<int32_t> prompt_ids, const SamplingParams& sp, int sys_prefix_len) {
@@ -220,7 +294,7 @@ int32_t Scheduler::alloc_kv_block(uint64_t exclude_ckpt_id) {
     int32_t blk = free_kv_blocks_.back();
     free_kv_blocks_.pop_back();
     kv_block_refcnt_[blk] = 1;
-    metrics.kv_blocks_used.store(target.pools.num_kv_blocks - (int)free_kv_blocks_.size());
+    metrics.kv_blocks_used.store(active_num_kv_blocks() - (int)free_kv_blocks_.size());
     return blk;
 }
 
@@ -231,7 +305,7 @@ void Scheduler::incref_kv_block(int32_t blk) {
 void Scheduler::decref_kv_block(int32_t blk) {
     if (--kv_block_refcnt_[blk] == 0) {
         free_kv_blocks_.push_back(blk);
-        metrics.kv_blocks_used.store(target.pools.num_kv_blocks - (int)free_kv_blocks_.size());
+        metrics.kv_blocks_used.store(active_num_kv_blocks() - (int)free_kv_blocks_.size());
     }
 }
 
@@ -323,7 +397,8 @@ void Scheduler::save_prefix_checkpoint(
     if (cfg.prefix_cache_slots <= 0 || L < 64) return;
     if ((int)req->committed_tokens.size() < L) return;
 
-    cudaStream_t st = target.ctx.stream;
+    cudaStream_t st = active_stream();
+    const int vocab_sz = active_vocab_size();
     const int32_t* tok_data = req->committed_tokens.data();
 
     // Deduplicate against existing checkpoint of identical token sequence
@@ -336,9 +411,9 @@ void Scheduler::save_prefix_checkpoint(
                 cp.logits_slot = free_logits_slots_.back();
                 free_logits_slots_.pop_back();
                 CUDA_CHECK(cudaMemcpyAsync(
-                    d_cached_logits_ + (size_t)cp.logits_slot * Qwen35Config::VOCAB_SIZE,
-                    target.ws.logits,
-                    (size_t)Qwen35Config::VOCAB_SIZE * sizeof(__nv_bfloat16),
+                    d_cached_logits_ + (size_t)cp.logits_slot * vocab_sz,
+                    active_logits_buf(),
+                    (size_t)vocab_sz * sizeof(__nv_bfloat16),
                     cudaMemcpyDeviceToDevice, st));
             }
             return;
@@ -354,8 +429,8 @@ void Scheduler::save_prefix_checkpoint(
     if ((int)checkpoints_.size() >= cfg.prefix_cache_slots) return;
     if (!transfer_slot_on_finish && (int)free_state_slots_.size() <= 2) return;
 
-    int n_full = L / Qwen35Config::KV_BLOCK_SIZE;
-    bool has_tail = (L % Qwen35Config::KV_BLOCK_SIZE) != 0;
+    int n_full = L / active_kv_block_size();
+    bool has_tail = (L % active_kv_block_size()) != 0;
     if ((int)req->kv_blocks.size() < n_full + (has_tail ? 1 : 0)) return;
 
     int32_t tail_blk = -1;
@@ -367,7 +442,7 @@ void Scheduler::save_prefix_checkpoint(
         } else {
             tail_blk = alloc_kv_block();
             if (tail_blk < 0) return;
-            target.copy_kv_block(tail_blk, req->kv_blocks[n_full], st);
+            active_copy_kv_block(tail_blk, req->kv_blocks[n_full], st);
         }
     }
 
@@ -378,10 +453,7 @@ void Scheduler::save_prefix_checkpoint(
     } else {
         cp_slot = free_state_slots_.back();
         free_state_slots_.pop_back();
-        target.copy_gdn_state_slot(cp_slot, req->state_slot, st);
-        if (cfg.enable_dflash) {
-            draft.copy_kv_slot(cp_slot, req->state_slot, st);
-        }
+        active_copy_state_slot(cp_slot, req->state_slot, st);
     }
 
     PrefixCheckpoint cp;
@@ -397,9 +469,9 @@ void Scheduler::save_prefix_checkpoint(
         cp.logits_slot = free_logits_slots_.back();
         free_logits_slots_.pop_back();
         CUDA_CHECK(cudaMemcpyAsync(
-            d_cached_logits_ + (size_t)cp.logits_slot * Qwen35Config::VOCAB_SIZE,
-            target.ws.logits,
-            (size_t)Qwen35Config::VOCAB_SIZE * sizeof(__nv_bfloat16),
+            d_cached_logits_ + (size_t)cp.logits_slot * vocab_sz,
+            active_logits_buf(),
+            (size_t)vocab_sz * sizeof(__nv_bfloat16),
             cudaMemcpyDeviceToDevice, st));
     }
 
@@ -409,11 +481,12 @@ void Scheduler::save_prefix_checkpoint(
 
 void Scheduler::complete_exact_cache_hit(const std::shared_ptr<Request>& req, int logits_slot) {
     auto t0 = std::chrono::steady_clock::now();
-    cudaStream_t st = target.ctx.stream;
-    const __nv_bfloat16* logits_ptr = d_cached_logits_ + (size_t)logits_slot * Qwen35Config::VOCAB_SIZE;
+    cudaStream_t st = active_stream();
+    const int vocab_sz = active_vocab_size();
+    const __nv_bfloat16* logits_ptr = d_cached_logits_ + (size_t)logits_slot * vocab_sz;
 
     if (req->sampling.is_greedy()) {
-        launch_argmax(logits_ptr, d_top1_, 1, Qwen35Config::VOCAB_SIZE, st);
+        launch_argmax(logits_ptr, d_top1_, 1, vocab_sz, st);
     } else {
         float t = req->sampling.temperature;
         int32_t tk = req->sampling.top_k;
@@ -423,7 +496,7 @@ void Scheduler::complete_exact_cache_hit(const std::shared_ptr<Request>& req, in
         CUDA_CHECK(cudaMemcpyAsync(d_topks_, &tk, 4, cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_topps_, &tp, 4, cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_seeds_, &sd, 8, cudaMemcpyHostToDevice, st));
-        launch_sample_topkp(logits_ptr, d_temps_, d_topks_, d_topps_, d_seeds_, d_top1_, 1, Qwen35Config::VOCAB_SIZE, st);
+        launch_sample_topkp(logits_ptr, d_temps_, d_topks_, d_topps_, d_seeds_, d_top1_, 1, vocab_sz, st);
     }
     CUDA_CHECK(cudaMemcpyAsync(h_out_, d_top1_, 4, cudaMemcpyDeviceToHost, st));
     CUDA_CHECK(cudaStreamSynchronize(st));
@@ -454,7 +527,7 @@ void Scheduler::complete_exact_cache_hit(const std::shared_ptr<Request>& req, in
     metrics.total_gen_tokens.fetch_add(1);
     req->push_token(tok);
 
-    if (tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1) {
+    if (is_eos_token(tok)) {
         finish_request(req, "stop");
     } else if (req->generated_tokens >= req->sampling.max_tokens || req->seq_len + 1 >= cfg.context_length) {
         finish_request(req, "length");
@@ -610,7 +683,7 @@ void Scheduler::admit_waiting() {
         req->clean_commit_for_cache = true;
         req->kv_blocks.clear();
 
-        cudaStream_t st = target.ctx.stream;
+        cudaStream_t st = active_stream();
         if (cp != nullptr && matched_len > 0) {
             // Snapshot scalar fields BEFORE any alloc_kv_block() that could mutate checkpoints_
             const int cp_state_slot = cp->state_slot;
@@ -622,14 +695,11 @@ void Scheduler::admit_waiting() {
             // Copy partial tail block if matched_len is not block-aligned
             if (cp_tail_blk >= 0) {
                 int32_t new_tail = alloc_kv_block(cp_id);
-                target.copy_kv_block(new_tail, cp_tail_blk, st);
+                active_copy_kv_block(new_tail, cp_tail_blk, st);
                 req->kv_blocks.push_back(new_tail);
             }
-            // Restore 48-layer GDN SSM+conv + 5-layer DFlash2 ring buffer (~0.15 ms GPU-to-GPU!)
-            target.copy_gdn_state_slot(req->state_slot, cp_state_slot, st);
-            if (cfg.enable_dflash) {
-                draft.copy_kv_slot(req->state_slot, cp_state_slot, st);
-            }
+            // Restore recurrent/SWA/DFlash state (~0.15 ms GPU-to-GPU!)
+            active_copy_state_slot(req->state_slot, cp_state_slot, st);
             req->cached_tokens = matched_len;
             req->prefill_offset = matched_len;
             req->seq_len = matched_len;
@@ -650,7 +720,7 @@ void Scheduler::admit_waiting() {
             req->prefill_offset = 0;
             req->seq_len = 0;
             req->committed_tokens.clear();
-            target.reset_state_slot(req->state_slot, st);
+            active_reset_state_slot(req->state_slot, st);
             running_.push_back(req);
             metrics.running_requests.store((int)running_.size());
         }
@@ -704,7 +774,7 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     int32_t last_i = chunk - 1;
     int32_t sslot = req->state_slot;
 
-    cudaStream_t st = target.ctx.stream;
+    cudaStream_t st = active_stream();
     CUDA_CHECK(cudaMemcpyAsync(d_tok_, req->prompt_ids.data() + off, chunk * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_meta_, chunk * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_slots_, h_slots_, chunk * 4, cudaMemcpyHostToDevice, st));
@@ -714,30 +784,47 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, &sslot, 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
-    // Materialize aux_hidden for DFlash2 whenever within 2048 tokens of prompt_len OR sys_prefix_len checkpoint!
-    int aux_lo = chunk;
-    if (off + chunk > prompt_len - DFlash2Config::SLIDING_WINDOW) {
-        aux_lo = std::min(aux_lo, std::max(0, (prompt_len - DFlash2Config::SLIDING_WINDOW) - off));
-    }
-    if (want_sys_ckpt && off + chunk > req->sys_prefix_len - DFlash2Config::SLIDING_WINDOW) {
-        aux_lo = std::min(aux_lo, std::max(0, (req->sys_prefix_len - DFlash2Config::SLIDING_WINDOW) - off));
-    }
-    bool need_aux = cfg.enable_dflash && (aux_lo < chunk);
-    target.forward_prefill(
-        d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
-        1, chunk, chunk, max_blocks_per_seq_, need_aux,
-        is_last ? d_last_idx_ : nullptr,
-        is_last ? target.ws.logits : nullptr,
-        st);
+    if (is_inkling2()) {
+        inkling2.forward_prefill(
+            d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
+            1, chunk, chunk, max_blocks_per_seq_,
+            is_last ? d_last_idx_ : nullptr,
+            is_last ? inkling2.ws.logits : nullptr,
+            nullptr, st, nullptr, enable_inkling2_mtp_);
+        if (enable_inkling2_mtp_) {
+            int32_t* h_cs = h_meta_ + chunk;
+            for (int i = 0; i < chunk; ++i) h_cs[i] = sslot;
+            CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, h_cs, (size_t)chunk * 4, cudaMemcpyHostToDevice, st));
+            inkling2_mtp.materialize_context_kv(
+                inkling2, inkling2.ws.aux_hidden, d_pos_, d_ctx_slots_, d_slots_,
+                chunk, 1, st, nullptr, (is_last || saving_sys_ckpt) ? d_last_idx_ : nullptr, 0);
+        }
+    } else {
+        // Materialize aux_hidden for DFlash2 whenever within 2048 tokens of prompt_len OR sys_prefix_len checkpoint!
+        int aux_lo = chunk;
+        if (off + chunk > prompt_len - DFlash2Config::SLIDING_WINDOW) {
+            aux_lo = std::min(aux_lo, std::max(0, (prompt_len - DFlash2Config::SLIDING_WINDOW) - off));
+        }
+        if (want_sys_ckpt && off + chunk > req->sys_prefix_len - DFlash2Config::SLIDING_WINDOW) {
+            aux_lo = std::min(aux_lo, std::max(0, (req->sys_prefix_len - DFlash2Config::SLIDING_WINDOW) - off));
+        }
+        bool need_aux = cfg.enable_dflash && (aux_lo < chunk);
+        target.forward_prefill(
+            d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
+            1, chunk, chunk, max_blocks_per_seq_, need_aux,
+            is_last ? d_last_idx_ : nullptr,
+            is_last ? target.ws.logits : nullptr,
+            st);
 
-    if (need_aux) {
-        int n_mat = chunk - aux_lo;
-        std::vector<int32_t> cs(n_mat, sslot);
-        CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, cs.data(), n_mat * 4, cudaMemcpyHostToDevice, st));
-        draft.materialize_context_kv(
-            target,
-            target.ws.aux_hidden + (size_t)aux_lo * DFlash2Config::FC_IN_DIM,
-            d_pos_ + aux_lo, d_ctx_slots_, n_mat, st);
+        if (need_aux) {
+            int n_mat = chunk - aux_lo;
+            std::vector<int32_t> cs(n_mat, sslot);
+            CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, cs.data(), n_mat * 4, cudaMemcpyHostToDevice, st));
+            draft.materialize_context_kv(
+                target,
+                target.ws.aux_hidden + (size_t)aux_lo * DFlash2Config::FC_IN_DIM,
+                d_pos_ + aux_lo, d_ctx_slots_, n_mat, st);
+        }
     }
 
     req->committed_tokens.insert(
@@ -756,8 +843,10 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
         // Save end-of-prefill checkpoint WITH exact last-token logits before decode starts (~0.15 ms!)
         save_prefix_checkpoint(req, prompt_len, /*save_logits=*/true, /*transfer_slot_on_finish=*/false);
 
+        const int vocab_sz = active_vocab_size();
+        const __nv_bfloat16* logits_ptr = active_logits_buf();
         if (req->sampling.is_greedy()) {
-            launch_argmax(target.ws.logits, d_top1_, 1, Qwen35Config::VOCAB_SIZE, st);
+            launch_argmax(logits_ptr, d_top1_, 1, vocab_sz, st);
         } else {
             float t = req->sampling.temperature;
             int32_t tk = req->sampling.top_k;
@@ -767,7 +856,7 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
             CUDA_CHECK(cudaMemcpyAsync(d_topks_, &tk, 4, cudaMemcpyHostToDevice, st));
             CUDA_CHECK(cudaMemcpyAsync(d_topps_, &tp, 4, cudaMemcpyHostToDevice, st));
             CUDA_CHECK(cudaMemcpyAsync(d_seeds_, &sd, 8, cudaMemcpyHostToDevice, st));
-            launch_sample_topkp(target.ws.logits, d_temps_, d_topks_, d_topps_, d_seeds_, d_top1_, 1, Qwen35Config::VOCAB_SIZE, st);
+            launch_sample_topkp(logits_ptr, d_temps_, d_topks_, d_topps_, d_seeds_, d_top1_, 1, vocab_sz, st);
         }
         CUDA_CHECK(cudaMemcpyAsync(h_out_, d_top1_, 4, cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
@@ -803,7 +892,7 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
         metrics.total_gen_tokens.fetch_add(1);
         req->push_token(tok);
 
-        if (tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1) {
+        if (is_eos_token(tok)) {
             finish_request(req, "stop");
         } else if (req->generated_tokens >= req->sampling.max_tokens || req->seq_len + 1 >= cfg.context_length) {
             finish_request(req, "length");
@@ -830,7 +919,7 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
 void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& batch) {
     int B = (int)batch.size();
     if (B == 0) return;
-    cudaStream_t st = target.ctx.stream;
+    cudaStream_t st = active_stream();
     auto t0 = std::chrono::steady_clock::now();
 
     bool all_greedy = true;
@@ -838,8 +927,8 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         if (!r->sampling.is_greedy()) { all_greedy = false; break; }
     }
 
-    // Use DFlash2 speculative decoding for ALL batches (greedy, sampling, and mixed!) when enabled!
-    bool run_spec = cfg.enable_dflash;
+    // Use DSpark MTP (Inkling-2-Mini) or DFlash2 (Qwen3.8) speculative decoding when enabled!
+    bool run_spec = is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash;
     int q_len = run_spec ? cfg.block_size : 1;
 
     // Ensure KV blocks for q_len tokens for every request in batch
@@ -911,33 +1000,65 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         }
 
         auto enqueue_spec = [&]() {
-            draft.propose_candidates(
-                target, d_anchor_, d_prefix_len_, d_sslots_,
-                all_greedy ? nullptr : d_temps_,
-                all_greedy ? nullptr : d_greedy_mask_,
-                all_greedy ? nullptr : d_uniforms_,
-                d_draft_ids_, d_draft_pos_, d_candidates_,
-                B, q_len, st);
-            target.forward_decode_verify(
-                d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
-                B, q_len, max_blocks_per_seq_, 65536,
-                /*commit_gdn_inplace=*/false, /*capture_aux_hidden=*/true,
-                target.ws.logits, st);
-            if (all_greedy) {
-                launch_argmax(target.ws.logits, d_top1_, B * q_len, Qwen35Config::VOCAB_SIZE, st);
-                launch_dflash_accept_greedy(
-                    d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
-                    B, q_len, st);
+            if (is_inkling2()) {
+                inkling2_mtp.propose_candidates(
+                    inkling2, d_anchor_, d_prefix_len_, d_sslots_,
+                    d_bt_, max_blocks_per_seq_, 65536,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_pos_, d_candidates_,
+                    B, st);
+                inkling2.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, q_len, max_blocks_per_seq_, 65536,
+                    /*commit_inplace=*/false, inkling2.ws.logits, st,
+                    nullptr, /*capture_aux_hidden=*/true);
+                if (all_greedy) {
+                    launch_argmax(inkling2.ws.logits, d_top1_, B * q_len, Inkling2Config::UNPADDED_VOCAB_SIZE, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        B, q_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        inkling2.ws.logits, d_candidates_, inkling2_mtp.ws.topk_ids, inkling2_mtp.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        B, q_len, Inkling2Config::UNPADDED_VOCAB_SIZE, st);
+                }
+                inkling2.commit_verify(d_sslots_, d_draft_pos_, d_commit_, B, q_len, st);
+                inkling2_mtp.materialize_context_kv(
+                    inkling2, inkling2.ws.aux_hidden, d_draft_pos_, d_sslots_, d_slots_,
+                    B * q_len, B, st, d_commit_, nullptr, q_len);
             } else {
-                launch_dflash_accept_sampling(
-                    target.ws.logits, d_candidates_, draft.ws.topk_ids, draft.ws.q_rows,
-                    d_temps_, d_topks_, d_topps_, d_seeds_,
-                    d_accept_, d_commit_, d_bonus_, d_out_toks_,
-                    B, q_len, Qwen35Config::VOCAB_SIZE, st);
+                draft.propose_candidates(
+                    target, d_anchor_, d_prefix_len_, d_sslots_,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_ids_, d_draft_pos_, d_candidates_,
+                    B, q_len, st);
+                target.forward_decode_verify(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, q_len, max_blocks_per_seq_, 65536,
+                    /*commit_gdn_inplace=*/false, /*capture_aux_hidden=*/true,
+                    target.ws.logits, st);
+                if (all_greedy) {
+                    launch_argmax(target.ws.logits, d_top1_, B * q_len, Qwen35Config::VOCAB_SIZE, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        B, q_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        target.ws.logits, d_candidates_, draft.ws.topk_ids, draft.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        B, q_len, Qwen35Config::VOCAB_SIZE, st);
+                }
+                target.commit_gdn_verify(d_sslots_, d_commit_, B, q_len, st);
+                draft.materialize_context_kv(
+                    target, target.ws.aux_hidden, d_draft_pos_, d_ctx_slots_, B * q_len, st, d_commit_, q_len);
             }
-            target.commit_gdn_verify(d_sslots_, d_commit_, B, q_len, st);
-            draft.materialize_context_kv(
-                target, target.ws.aux_hidden, d_draft_pos_, d_ctx_slots_, B * q_len, st, d_commit_, q_len);
         };
 
         auto& gmap = all_greedy ? greedy_spec_graphs_ : sampling_spec_graphs_;
@@ -1010,7 +1131,7 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
                 req->generated_tokens += 1;
                 total_pushed += 1;
                 req->push_token(tok);
-                if (tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1) {
+                if (is_eos_token(tok)) {
                     finished = true; stop_k = k; reason = "stop"; break;
                 }
                 if (req->generated_tokens >= req->sampling.max_tokens || req->seq_len + 1 >= cfg.context_length) {
@@ -1087,13 +1208,20 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_meta_, B * 4, cudaMemcpyHostToDevice, st));
 
         auto enqueue_dec = [&]() {
-            target.forward_decode_verify(
-                d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
-                B, 1, max_blocks_per_seq_, 65536,
-                /*commit_gdn_inplace=*/true, /*capture_aux_hidden=*/cfg.enable_dflash,
-                target.ws.logits, st);
-            if (cfg.enable_dflash) {
-                draft.materialize_context_kv(target, target.ws.aux_hidden, d_pos_, d_sslots_, B, st);
+            if (is_inkling2()) {
+                inkling2.forward_decode(
+                    d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, 1, max_blocks_per_seq_, 65536,
+                    /*commit_inplace=*/true, inkling2.ws.logits, st);
+            } else {
+                target.forward_decode_verify(
+                    d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, 1, max_blocks_per_seq_, 65536,
+                    /*commit_gdn_inplace=*/true, /*capture_aux_hidden=*/cfg.enable_dflash,
+                    target.ws.logits, st);
+                if (cfg.enable_dflash) {
+                    draft.materialize_context_kv(target, target.ws.aux_hidden, d_pos_, d_sslots_, B, st);
+                }
             }
         };
 
@@ -1117,8 +1245,10 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             enqueue_dec();
         }
 
+        const int vocab_sz = active_vocab_size();
+        const __nv_bfloat16* logits_ptr = active_logits_buf();
         if (all_greedy) {
-            launch_argmax(target.ws.logits, d_top1_, B, Qwen35Config::VOCAB_SIZE, st);
+            launch_argmax(logits_ptr, d_top1_, B, vocab_sz, st);
         } else {
             std::vector<float> ts(B), tps(B);
             std::vector<int32_t> tks(B);
@@ -1133,7 +1263,7 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             CUDA_CHECK(cudaMemcpyAsync(d_topks_, tks.data(), B * 4, cudaMemcpyHostToDevice, st));
             CUDA_CHECK(cudaMemcpyAsync(d_topps_, tps.data(), B * 4, cudaMemcpyHostToDevice, st));
             CUDA_CHECK(cudaMemcpyAsync(d_seeds_, sds.data(), B * 8, cudaMemcpyHostToDevice, st));
-            launch_sample_topkp(target.ws.logits, d_temps_, d_topks_, d_topps_, d_seeds_, d_top1_, B, Qwen35Config::VOCAB_SIZE, st);
+            launch_sample_topkp(logits_ptr, d_temps_, d_topks_, d_topps_, d_seeds_, d_top1_, B, vocab_sz, st);
         }
 
         CUDA_CHECK(cudaMemcpyAsync(h_out_, d_top1_, B * 4, cudaMemcpyDeviceToHost, st));
@@ -1153,7 +1283,7 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             req->anchor_token = tok;
             req->generated_tokens += 1;
             req->push_token(tok);
-            if (tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1) {
+            if (is_eos_token(tok)) {
                 to_finish.emplace_back(req, "stop");
             } else if (req->generated_tokens >= req->sampling.max_tokens || req->seq_len + 1 >= cfg.context_length) {
                 to_finish.emplace_back(req, "length");

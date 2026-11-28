@@ -3,45 +3,46 @@
 [![CI](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml/badge.svg)](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A standalone C++20 and CUDA (`sm_80`) inference engine for running **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** with **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)** speculative decoding on **NVIDIA Ampere 64GB+ GPUs** (CMP 170HX 64GB, A100 80GB). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary.
+A standalone C++20 and CUDA (`sm_80`) inference engine for running **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**) and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**) on **NVIDIA Ampere 64GB+ GPUs** (CMP 170HX 64GB, A100 80GB). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary.
 
 Compared to SGLang 0.5.20 on a CMP 170HX 64GB, `amperegen` boots faster (~20s vs ~34s warm), decodes faster, fits up to 3× more KV cache, and handles 16 concurrent requests instead of 7. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for measured numbers.
 
 ## Supported Models
 
-`amperegen` only supports a curated set of checkpoints via compile-time weight plugins under `cpp/weights/`. Unsupported checkpoints are rejected at startup.
+`amperegen` auto-detects the model family and weight format from `--model-path` and rejects unsupported checkpoints at startup.
 
-| Plugin | HuggingFace Model | Format | Weights VRAM | Decode Speed (`b=8`) |
-|---|---|---|---:|---:|
-| `qwen_fp8` | [`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | 145–225 tok/s |
-| `redhat_int4` | [`RedHatAI/Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 group-128) | 19.0 GB | 162–254 tok/s |
+| Model / Backend | HuggingFace Checkpoint | Format | Weights VRAM | Speculative Draft | Decode Speed (`b=8`) |
+|---|---|---|---:|---|---:|
+| `qwen_fp8` | [`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 145–225 tok/s |
+| `redhat_int4` | [`RedHatAI/Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 162–254 tok/s |
+| `inkling2_nvfp4_mxfp8` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 (L0–19) + MXFP8 (L20–23) | 17.6 GB | Built-in `mtp.safetensors` DSpark (~0.74 GB) | 115–214 tok/s (84 tok/s no-spec) |
 
-Both use **[`Qwen/Qwen3.8-27B-DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)** (mirror of [`incoai/Qwen3.8-27B-DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)) as the speculative draft model (~2.2 GB VRAM).
-
-By default (`--weight-backend auto`), `amperegen` detects which plugin matches your checkpoint directory. You can also pass `--weight-backend qwen_fp8` or `--weight-backend redhat_int4` explicitly.
+- **Qwen3.8-27B** uses compile-time weight plugins under `cpp/weights/` (`--weight-backend auto | qwen_fp8 | redhat_int4`) with an external DFlash2 draft checkpoint (`--draft-path`).
+- **Inkling-2-Mini** (`inkling2_loop`, 24 physical layers → 48 looped visits, 128-expert top-8 MoE, SWA-1024 + global attention, 1M max context) runs text-only natively with its built-in 3-layer BF16 + folded RNN Markov DSpark drafter (`mtp.safetensors`, auto-enabled unless `--no-spec` is passed).
 
 ## Recipes (64GB GPU)
 
 Tested configurations for a 64GB Ampere GPU (`--context-length 200000 --max-running-requests 16 --block-size 8`):
 
-| Recipe | Plugin | `--kv-pool-gb` | `--prefix-cache-slots` | KV Capacity | Total VRAM | Use Case |
+| Recipe | Backend | `--kv-pool-gb` | `--prefix-cache-slots` | KV Capacity | Total VRAM | Use Case |
 |---|---|---:|---:|---:|---:|---|
-| **FP8 Default** | `qwen_fp8` | `18` | `24` | 589k tok | ~59 GB | Reference FP8 quality |
-| **INT4 Max Cache** | `redhat_int4` | `18` | `48` | 589k tok | ~52 GB | Fastest decode + heavy prefix caching |
-| **INT4 2× 200k Agents** | `redhat_int4` | `13` | `48` | 426k tok | ~47 GB | Two parallel 200k-context agents with headroom |
+| **FP8 Default** | `qwen_fp8` | `18` | `24` | 589k tok | ~59 GB | Reference Qwen3.8 FP8 quality |
+| **INT4 Max Cache** | `redhat_int4` | `18` | `48` | 589k tok | ~52 GB | Fastest Qwen3.8 decode + heavy prefix caching |
+| **INT4 2× 200k Agents** | `redhat_int4` | `13` | `48` | 426k tok | ~47 GB | Two parallel 200k-context Qwen3.8 agents |
+| **Inkling-2-Mini 1M KV** | `inkling2_nvfp4_mxfp8` | `18` | `16` | 1.05M tok | ~44 GB | Looped MoE + built-in DSpark MTP + 1M KV pool |
 
 Quick sizing guide:
-- **KV cache (`--kv-pool-gb`)**: 1 GB holds ~32,768 tokens. `13 GB` comfortably fits two full 200k contexts; `18 GB` holds ~590k tokens.
-- **Prefix cache (`--prefix-cache-slots`)**: caches KV, GDN, and draft states across turns (~121 MB per slot) and auto-clamps if VRAM is tight.
+- **KV cache (`--kv-pool-gb`)**: 1 GB holds ~32,768 tokens for Qwen3.8 (16 full-attn layers) or ~58,254 tokens for Inkling-2-Mini with DSpark MTP (8 target + 1 MTP global layers).
+- **Prefix cache (`--prefix-cache-slots`)**: caches KV, recurrent/SWA, and draft states across turns (~121 MB/slot for Qwen3.8; ~95 MB/slot for Inkling-2-Mini + MTP) and auto-clamps if VRAM is tight.
 - **Concurrency (`--max-running-requests`)**: max simultaneous active requests (up to 16); extra requests wait in the queue.
 
 ## Project Layout
 
 - `cpp/weights/` — Weight plugins (`qwen_fp8`, `redhat_int4`) with checkpoint validation, loaders, and CUDA GEMM kernels.
-- `cpp/kernels/` — Attention, Gated DeltaNet, DFlash2, norms/RoPE, and sampling CUDA kernels.
-- `cpp/model/` — Qwen3.8-27B target model and DFlash2 draft model.
-- `cpp/scheduler/` — Continuous batching, chunked prefill, paged KV cache, prefix cache, and CUDA Graphs.
-- `cpp/server/` — OpenAI-compatible HTTP/SSE server, native BPE tokenizer (`pcre2` + `utf8proc`), `minja` Jinja chat templates, and streaming `<think>` / tool-call parser.
+- `cpp/kernels/` — Attention, Gated DeltaNet, DFlash2, Inkling-2-Mini (loop/AttnRes/Sconv/NVFP4+MXFP8 MoE/DSpark MTP), norms/RoPE, and sampling CUDA kernels.
+- `cpp/model/` — Qwen3.8-27B, DFlash2, Inkling-2-Mini, and Inkling-2-Mini DSpark MTP models.
+- `cpp/scheduler/` — Continuous batching, chunked prefill, paged KV cache, hybrid prefix cache, and CUDA Graphs.
+- `cpp/server/` — OpenAI-compatible HTTP/SSE server, native BPE tokenizer (`pcre2` + `utf8proc`), `minja` Jinja chat templates, and streaming reasoning / tool-call parsers (Qwen3 & Inkling2).
 
 ## Requirements
 
@@ -93,6 +94,15 @@ ninja -C build amperegen amperegen_test amperegen_bpe_detok_tests amperegen_toke
   --block-size 8 \
   --kv-pool-gb 13 \
   --prefix-cache-slots 48
+# Run Inkling-2-Mini (auto-detects architecture and built-in mtp.safetensors DSpark drafter)
+./build/amperegen \
+  --model-path /path/to/models/Inkling-2-Mini \
+  --served-model-name Inkling-2-Mini \
+  --host 0.0.0.0 --port 8000 \
+  --context-length 200000 \
+  --max-running-requests 16 \
+  --kv-pool-gb 18 \
+  --prefix-cache-slots 16
 ```
 
 Template systemd service files are in [docs/amperegen.service](docs/amperegen.service) (FP8) and [docs/amperegen-int4.service](docs/amperegen-int4.service) (INT4). Update `User`, `WorkingDirectory`, and model paths before installing. On SELinux-enforcing Fedora/RHEL, label the binary `bin_t` if installed under `/home`:
@@ -112,6 +122,9 @@ sudo restorecon -v /path/to/amperegen/build/amperegen
 
 # GPU self-tests for all compiled weight plugins
 ./build/amperegen_test --test-weights
+
+# Verify Inkling-2-Mini DSpark MTP lossless parity & speedup
+./build/amperegen_test --test-inkling2-mtp --model-dir /path/to/models/Inkling-2-Mini
 
 # Check checkpoint qualification
 ./build/amperegen_test --probe-weights --model-dir /path/to/models/Qwen3.8-27B-INT4

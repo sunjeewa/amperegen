@@ -1,4 +1,5 @@
 #include "server/http_server.hpp"
+#include "server/inkling2_parser.hpp"
 #include "server/json_lite.hpp"
 #include "server/tool_parser.hpp"
 
@@ -407,10 +408,9 @@ void HttpServer::handle_server_info(int fd) {
     uint64_t prop = sched_.metrics.total_spec_proposed_drafts.load();
 
     Json mem;
-    mem["token_capacity"] = sched_.target.pools.num_kv_blocks * Qwen35Config::KV_BLOCK_SIZE;
-    mem["weight"] = (double)(sched_.target.weights.arena.used() +
-                             (sched_.cfg.enable_dflash ? sched_.draft.weights.arena.used() : 0)) / 1e9;
-    mem["kvcache"] = (double)sched_.target.pools.kv_arena.used() / 1e9;
+    mem["token_capacity"] = sched_.active_num_kv_blocks() * sched_.active_kv_block_size();
+    mem["weight"] = (double)sched_.active_weight_bytes() / 1e9;
+    mem["kvcache"] = (double)sched_.active_kv_cache_bytes() / 1e9;
 
     Json st;
     st["memory_usage"] = std::move(mem);
@@ -427,15 +427,15 @@ void HttpServer::handle_server_info(int fd) {
     Json resp;
     resp["engine"] = "amperegen";
     resp["version"] = "1.0.0";
+    resp["model_family"] = sched_.is_inkling2() ? "inkling2_loop" : "qwen3_5";
     resp["model_path"] = sched_.cfg.model_dir;
     resp["served_model_name"] = sched_.cfg.served_model_name;
     resp["context_length"] = sched_.cfg.context_length;
     resp["max_running_requests"] = sched_.cfg.max_running_requests;
-    resp["speculative_algorithm"] = sched_.cfg.enable_dflash ? "DFLASH" : "NONE";
-    resp["speculative_num_draft_tokens"] = sched_.cfg.enable_dflash ? sched_.cfg.block_size : 0;
-    const auto* wb = sched_.target.weights.backend;
-    resp["weight_backend"] = wb ? wb->id() : "unknown";
-    resp["weight_quant"] = wb ? wb->description() : "unknown";
+    resp["speculative_algorithm"] = sched_.spec_algorithm_name();
+    resp["speculative_num_draft_tokens"] = (sched_.spec_algorithm_name() != "NONE") ? sched_.cfg.block_size : 0;
+    resp["weight_backend"] = sched_.weight_backend_id();
+    resp["weight_quant"] = sched_.weight_quant_desc();
     resp["tokenizer"] = "native_cpp_bpe";
     resp["chat_template"] = tok_.has_chat_template() ? "minja" : "none";
     resp["detokenizer"] = "native_cpp_bpe";
@@ -612,7 +612,10 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
         std::string prev_content;
         std::string finish_reason = "stop";
         bool sent_role = false;
+        const bool is_inkling2_chat = is_chat && sched_.is_inkling2();
         Qwen3CoderStreamParser tool_parser(effective_tools_ptr, tool_id_prefix);
+        Inkling2StreamParser ink_parser(enable_tool_parsing, tool_id_prefix);
+        size_t ink_fed_len = 0;
 
         auto send_chat_delta = [&](const std::string& dr, const std::string& dc, const ToolCallDelta* tc_delta) -> bool {
             Json chunk;
@@ -635,7 +638,8 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
             return send_sse_chunk(fd, chunk.dump());
         };
 
-        BpeDetokenizer::StreamDecoder stream_dec(tok_.detokenizer(), true);
+        // Inkling-2-Mini chat emits special control tokens (<|content_thinking|>, <|content_text|>, etc.)
+        BpeDetokenizer::StreamDecoder stream_dec(tok_.detokenizer(), !is_inkling2_chat);
 
         std::vector<TokenEvent> batch;
         bool done = false;
@@ -678,7 +682,32 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
                 }
             }
 
-            if (is_chat) {
+            if (is_inkling2_chat) {
+                Inkling2StreamDelta parsed;
+                if (full_text.size() > ink_fed_len) {
+                    parsed = ink_parser.feed(std::string_view(full_text).substr(ink_fed_len));
+                    ink_fed_len = full_text.size();
+                }
+                if (done || hit_stop) {
+                    Inkling2StreamDelta tail = ink_parser.finish();
+                    parsed.reasoning_delta += tail.reasoning_delta;
+                    parsed.content_delta += tail.content_delta;
+                    for (auto& td : tail.tool_deltas) parsed.tool_deltas.push_back(std::move(td));
+                }
+                if (!parsed.reasoning_delta.empty() || !parsed.content_delta.empty() ||
+                    (!sent_role && parsed.tool_deltas.empty() && (done || hit_stop))) {
+                    if (!send_chat_delta(parsed.reasoning_delta, parsed.content_delta, nullptr)) {
+                        req->cancelled.store(true);
+                        return;
+                    }
+                }
+                for (const auto& td : parsed.tool_deltas) {
+                    if (!send_chat_delta("", "", &td)) {
+                        req->cancelled.store(true);
+                        return;
+                    }
+                }
+            } else if (is_chat) {
                 // Streaming Qwen3 <think>...</think> reasoning split!
                 // Handles both prompt-opened `<think>` (Qwen3 default when enable_thinking=true) and inline `<think>`.
                 std::string cur_r, cur_c;
@@ -770,7 +799,8 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
             if (hit_stop) break;
         }
 
-        if (is_chat && enable_tool_parsing && tool_parser.has_tool_calls() && finish_reason == "stop") {
+        bool had_stream_tools = is_inkling2_chat ? ink_parser.has_tool_calls() : tool_parser.has_tool_calls();
+        if (is_chat && enable_tool_parsing && had_stream_tools && finish_reason == "stop") {
             finish_reason = "tool_calls";
         }
 
@@ -803,7 +833,8 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
             if (ev.finished) { finish_reason = ev.finish_reason; break; }
             all_ids.push_back(ev.token_id);
         }
-        std::string full_text = tok_.decode(all_ids, true);
+        const bool is_inkling2_chat = is_chat && sched_.is_inkling2();
+        std::string full_text = tok_.decode(all_ids, !is_inkling2_chat);
         for (const auto& st : sp.stop_strings) {
             size_t p = full_text.find(st);
             if (p != std::string::npos) {
@@ -820,7 +851,33 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
         resp["model"] = sched_.cfg.served_model_name;
         Json ch;
         ch["index"] = 0;
-        if (is_chat) {
+        if (is_inkling2_chat) {
+            auto parsed = parse_inkling2_non_stream(full_text, enable_tool_parsing, tool_id_prefix);
+            Json msg;
+            msg["role"] = "assistant";
+            if (!parsed.reasoning_content.empty()) msg["reasoning_content"] = parsed.reasoning_content;
+            if (!parsed.tool_calls.empty()) {
+                if (parsed.content.empty()) msg["content"] = nullptr;
+                else msg["content"] = parsed.content;
+                Json::Array tc_arr;
+                tc_arr.reserve(parsed.tool_calls.size());
+                for (const auto& tc : parsed.tool_calls) {
+                    Json item;
+                    item["id"] = tc.id;
+                    item["type"] = "function";
+                    Json fn;
+                    fn["name"] = tc.name;
+                    fn["arguments"] = tc.arguments;
+                    item["function"] = std::move(fn);
+                    tc_arr.push_back(std::move(item));
+                }
+                msg["tool_calls"] = std::move(tc_arr);
+                if (finish_reason == "stop") finish_reason = "tool_calls";
+            } else {
+                msg["content"] = parsed.content;
+            }
+            ch["message"] = std::move(msg);
+        } else if (is_chat) {
             auto [reasoning, content] = split_qwen3_reasoning(full_text, start_in_think);
             Json msg;
             msg["role"] = "assistant";

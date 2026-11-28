@@ -20,12 +20,13 @@ int main(int argc, char** argv) {
     amperegen::EngineConfig cfg;
     std::string host = "0.0.0.0";
     int port = 8000;
+    bool explicit_served_name = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--model-path" || a == "--model") && i + 1 < argc) cfg.model_dir = argv[++i];
         else if (a == "--draft-path" && i + 1 < argc) cfg.draft_dir = argv[++i];
-        else if (a == "--served-model-name" && i + 1 < argc) cfg.served_model_name = argv[++i];
+        else if (a == "--served-model-name" && i + 1 < argc) { cfg.served_model_name = argv[++i]; explicit_served_name = true; }
         else if (a == "--weight-backend" && i + 1 < argc) cfg.weight_backend = argv[++i];
         else if (a == "--list-weight-backends") {
             printf("Compiled curated weight plugins:\n");
@@ -50,26 +51,36 @@ int main(int argc, char** argv) {
         else if (a == "--no-cuda-graph") cfg.enable_cuda_graph = false;
         else if (a == "--no-auto-truncate") cfg.allow_auto_truncate = false;
         else if (a == "-h" || a == "--help") {
-            printf("amperegen — Dedicated CUDA C++20 Inference Engine for Qwen3.8-27B + DFlash2 on Ampere sm_80\n"
+            printf("amperegen — Dedicated CUDA C++20 Inference Engine for Ampere sm_80 (Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
                    "Options:\n"
-                   "  --model-path PATH           Target checkpoint (default: %s)\n"
-                   "  --draft-path PATH           DFlash2 draft checkpoint (default: %s)\n"
-                   "  --served-model-name NAME    Model name in API (default: %s)\n"
-                   "  --weight-backend ID         Curated weight plugin: auto | %s (default: auto)\n"
+                   "  --model-path PATH           Target checkpoint (auto-detects Qwen3.8 or Inkling-2-Mini; default: %s)\n"
+                   "  --draft-path PATH           DFlash2 draft checkpoint for Qwen3.8 (default: %s)\n"
+                   "  --served-model-name NAME    Model name in API (default: basename of --model-path)\n"
+                   "  --weight-backend ID         Curated Qwen weight plugin: auto | %s (default: auto)\n"
                    "  --list-weight-backends      List compiled curated weight plugins and exit\n"
                    "  --host HOST --port PORT     Bind address (default: 0.0.0.0:8000)\n"
                    "  --context-length N          Max sequence length (default: 200000)\n"
                    "  --max-running-requests N    Max concurrent requests (default: 16)\n"
-                   "  --block-size N              DFlash2 spec block size 6..8 (default: 8)\n"
+                   "  --block-size N              Speculative block size 6..8 (default: 8)\n"
                    "  --kv-pool-gb GB             FP8 KV cache pool size in GB (default: 18)\n"
                    "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24, 0=off)\n"
-                   "  --no-spec                   Disable DFlash2 speculative decoding\n"
+                   "  --no-spec                   Disable speculative decoding\n"
                    "  --draft-bf16                Keep draft weights in BF16 instead of FP8\n"
                    "  --bf16-lm-draft             Use BF16 lm_head for draft instead of FP8\n"
                    "  --no-cuda-graph             Disable CUDA graphs\n",
-                   cfg.model_dir.c_str(), cfg.draft_dir.c_str(), cfg.served_model_name.c_str(),
+                   cfg.model_dir.c_str(), cfg.draft_dir.c_str(),
                    amperegen::WeightRegistry::compiled_ids_string().c_str());
             return 0;
+        }
+    }
+
+    if (!explicit_served_name) {
+        std::string p = cfg.model_dir;
+        while (p.size() > 1 && p.back() == '/') p.pop_back();
+        size_t sl = p.find_last_of('/');
+        std::string base = (sl == std::string::npos) ? p : p.substr(sl + 1);
+        if (!base.empty() && base != "." && base != "..") {
+            cfg.served_model_name = base;
         }
     }
 

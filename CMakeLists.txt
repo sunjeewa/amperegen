@@ -103,14 +103,21 @@ target_link_libraries(amperegen_tokenizer PRIVATE
 add_library(amperegen_core STATIC
     cpp/loader/safetensors.cpp
     cpp/loader/model_loader.cpp
+    cpp/loader/inkling2_loader.cpp
     ${AMPEREGEN_WEIGHT_SOURCES}
     cpp/kernels/norms_rope.cu
     cpp/kernels/flash_attn.cu
     cpp/kernels/gdn_kernels.cu
     cpp/kernels/dflash_kernels.cu
+    cpp/kernels/inkling2_loop.cu
+    cpp/kernels/inkling2_attn.cu
+    cpp/kernels/inkling2_moe.cu
+    cpp/kernels/inkling2_mtp.cu
     cpp/kernels/sampling.cu
     cpp/model/qwen35_model.cpp
     cpp/model/dflash_model.cpp
+    cpp/model/inkling2_model.cpp
+    cpp/model/inkling2_mtp.cpp
 )
 
 target_compile_definitions(amperegen_core PUBLIC

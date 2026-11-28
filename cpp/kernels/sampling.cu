@@ -22,13 +22,29 @@ __global__ void argmax_kernel(
     float best_v = -FLT_MAX;
     int32_t best_id = 0;
 
-    // Vectorized uint4 scan (8 BF16s per load)
-    int vec_n = vocab_size / 8;
-    const uint4* src_v = reinterpret_cast<const uint4*>(src);
+    // Handle unaligned head (when vocab_size is not a multiple of 8, e.g. Inkling-2-Mini 200058)
+    uintptr_t addr = reinterpret_cast<uintptr_t>(src);
+    int head = 0;
+    if ((addr & 15u) != 0) {
+        int bytes_to_align = (int)(16u - (addr & 15u));
+        head = (bytes_to_align >> 1);
+        if (head > vocab_size) head = vocab_size;
+        if (tid < head) {
+            float f = __bfloat162float(src[tid]);
+            if (f > best_v || (f == best_v && tid < best_id)) {
+                best_v = f; best_id = tid;
+            }
+        }
+    }
+
+    // Vectorized uint4 scan (8 BF16s per load) on 16-byte aligned body
+    int rem = vocab_size - head;
+    int vec_n = rem / 8;
+    const uint4* src_v = reinterpret_cast<const uint4*>(src + head);
     for (int i = tid; i < vec_n; i += 256) {
         uint4 v = src_v[i];
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
-        int base = i * 8;
+        int base = head + i * 8;
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             float2 f = __bfloat1622float2(p[k]);
@@ -42,7 +58,7 @@ __global__ void argmax_kernel(
             }
         }
     }
-    for (int i = vec_n * 8 + tid; i < vocab_size; i += 256) {
+    for (int i = head + vec_n * 8 + tid; i < vocab_size; i += 256) {
         float f = __bfloat162float(src[i]);
         if (f > best_v || (f == best_v && i < best_id)) {
             best_v = f; best_id = i;
