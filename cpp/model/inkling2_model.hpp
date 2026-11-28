@@ -199,7 +199,8 @@ public:
         float* d_logits_f32_out,             // optional FP32 logits (for Stage-1 parity)
         cudaStream_t stream,
         const Inkling2DebugCallback* dbg = nullptr,
-        bool capture_aux_hidden = false);
+        bool capture_aux_hidden = false,
+        Inkling2ProfileStats* prof = nullptr);
 
     // Full 48-visit Decode / Verify forward (100% CUDA-graph compatible!)
     void forward_decode(

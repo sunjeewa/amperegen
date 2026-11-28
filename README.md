@@ -15,7 +15,7 @@ Compared to SGLang 0.5.20 on a CMP 170HX 64GB, `amperegen` boots faster (~20s vs
 |---|---|---|---:|---|---:|
 | `qwen_fp8` | [`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 145–225 tok/s |
 | `redhat_int4` | [`RedHatAI/Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 162–254 tok/s |
-| `inkling2_nvfp4_mxfp8` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 (L0–19) + MXFP8 (L20–23) | 17.6 GB | Built-in `mtp.safetensors` DSpark (~0.74 GB) | 115–214 tok/s (84 tok/s no-spec) |
+| `inkling2_nvfp4_mxfp8` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 (L0–19) + MXFP8 (L20–23) | 17.6 GB | Built-in `mtp.safetensors` DSpark (~0.74 GB) | 85–200 tok/s (84–90 tok/s no-spec) |
 
 - **Qwen3.8-27B** uses compile-time weight plugins under `cpp/weights/` (`--weight-backend auto | qwen_fp8 | redhat_int4`) with an external DFlash2 draft checkpoint (`--draft-path`).
 - **Inkling-2-Mini** (`inkling2_loop`, 24 physical layers → 48 looped visits, 128-expert top-8 MoE, SWA-1024 + global attention, 1M max context) runs text-only natively with its built-in 3-layer BF16 + folded RNN Markov DSpark drafter (`mtp.safetensors`, auto-enabled unless `--no-spec` is passed).

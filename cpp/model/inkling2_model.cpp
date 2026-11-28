@@ -396,7 +396,6 @@ void Inkling2Model::run_moe(int phys_layer, int T, bool force_decode_path, cudaS
         }
         return;
     }
-    if (prof) { cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); }
 
     // 3) High-M Prefill Grouped Tensor Core MoE (cuBLASLt BF16 per active expert)
     int total_pairs = T * Inkling2Config::TOP_K;
@@ -470,6 +469,17 @@ void Inkling2Model::run_moe(int phys_layer, int T, bool force_decode_path, cudaS
     }
 
     inkling2_moe_scatter_reduce_launch(ws.moe_out_sorted, ws.moe_src2dst, ws.mlp_raw, T, stream);
+    if (prof) {
+        CUDA_CHECK(cudaEventRecord(ev2, stream));
+        CUDA_CHECK(cudaEventSynchronize(ev2));
+        float t_route = 0.0f, t_exp = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&t_route, ev0, ev1));
+        CUDA_CHECK(cudaEventElapsedTime(&t_exp, ev1, ev2));
+        prof->moe_route_ms += t_route;
+        if (lw.is_nvfp4) prof->moe_nvfp4_ms += t_exp;
+        else prof->moe_mxfp8_ms += t_exp;
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2);
+    }
 }
 
 void Inkling2Model::run_visit(
@@ -849,7 +859,8 @@ void Inkling2Model::forward_prefill(
     float* d_logits_f32_out,
     cudaStream_t stream,
     const Inkling2DebugCallback* dbg,
-    bool capture_aux_hidden
+    bool capture_aux_hidden,
+    Inkling2ProfileStats* prof
 ) {
     constexpr int H = Inkling2Config::HIDDEN_SIZE;
     constexpr int V_UNPAD = Inkling2Config::UNPADDED_VOCAB_SIZE;
@@ -877,7 +888,7 @@ void Inkling2Model::forward_prefill(
         maybe_capture(visit);
         run_visit(visit, l, 0, num_blocks, cur_blocks, false, true,
                   d_positions, d_slot_mapping, d_block_tables, d_cu_seqlens, d_kv_lens, d_state_slots,
-                  B, total_T, max_q_len, max_blocks_per_seq, 0, true, stream, dbg);
+                  B, total_T, max_q_len, max_blocks_per_seq, 0, true, stream, dbg, prof);
         if (Inkling2Config::is_block_boundary(l)) {
             cur_blocks[num_blocks] = ws.blocks_buf[num_blocks];
             ++num_blocks;
@@ -907,7 +918,7 @@ void Inkling2Model::forward_prefill(
             maybe_capture(visit);
             run_visit(visit, l, pass_idx, num_blocks, cur_blocks, has_bank, true,
                       d_positions, d_slot_mapping, d_block_tables, d_cu_seqlens, d_kv_lens, d_state_slots,
-                      B, total_T, max_q_len, max_blocks_per_seq, 0, true, stream, dbg);
+                      B, total_T, max_q_len, max_blocks_per_seq, 0, true, stream, dbg, prof);
             if (Inkling2Config::is_block_boundary(l)) {
                 cur_blocks[num_blocks] = ws.blocks_buf[num_blocks];
                 ++num_blocks;
@@ -921,7 +932,7 @@ void Inkling2Model::forward_prefill(
         maybe_capture(visit);
         run_visit(visit, l, 0, num_blocks, cur_blocks, false, true,
                   d_positions, d_slot_mapping, d_block_tables, d_cu_seqlens, d_kv_lens, d_state_slots,
-                  B, total_T, max_q_len, max_blocks_per_seq, 0, true, stream, dbg);
+                  B, total_T, max_q_len, max_blocks_per_seq, 0, true, stream, dbg, prof);
         if (Inkling2Config::is_block_boundary(l)) {
             cur_blocks[num_blocks] = ws.blocks_buf[num_blocks];
             ++num_blocks;

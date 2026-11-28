@@ -1199,7 +1199,7 @@ int run_test_inkling2_mtp(const std::string& model_dir, const std::string& ref_d
 
     constexpr int BS = Inkling2Config::MTP_BLOCK_SIZE; // 8
     constexpr int V_UNPAD = Inkling2Config::UNPADDED_VOCAB_SIZE;
-    constexpr int max_blocks = 512;
+    constexpr int max_blocks = 3072; // supports up to 49,152 tokens for 38K-ctx benchmark
 
     Inkling2Model model;
     model.init_context();
@@ -1209,7 +1209,7 @@ int run_test_inkling2_mtp(const std::string& model_dir, const std::string& ref_d
         /*max_state_slots=*/2,
         /*max_verify_bs=*/1,
         /*max_block_size=*/BS,
-        /*kv_pool_bytes=*/512ULL * 1024 * 1024);
+        /*kv_pool_bytes=*/1024ULL * 1024 * 1024);
 
     Inkling2MTPModel mtp;
     mtp.init(model_dir, model, /*max_slots=*/2, /*max_bs=*/1, /*max_ctx_chunk=*/2048, model.ctx.stream);
@@ -1581,6 +1581,127 @@ int run_test_inkling2_mtp(const std::string& model_dir, const std::string& ref_d
 
     run_case("short", short_prompt, std::max(max_new, 128), true);
     run_case("long_swa_wrap", long_prompt, 64, true);
+
+    // 3) 38K-context latency benchmark (975-token extend prefill at ctx=37056 + decode q=1 & MTP q=8 at ctx=38912)
+    {
+        constexpr int CTX_EXT_PAST = 37056;
+        constexpr int CTX_EXT_NEW  = 975;
+        constexpr int CTX_DEC      = 38912;
+        if (model.pools.num_kv_blocks * Inkling2Config::KV_BLOCK_SIZE >= CTX_DEC + 64) {
+            // Prepare 975-token extend chunk on top of 37,056 cached KV tokens
+            std::vector<int32_t> h_tok_e(CTX_EXT_NEW), h_pos_e(CTX_EXT_NEW), h_sl_e(CTX_EXT_NEW);
+            for (int i = 0; i < CTX_EXT_NEW; ++i) {
+                h_tok_e[i] = short_prompt[i % short_prompt.size()];
+                h_pos_e[i] = CTX_EXT_PAST + i;
+                h_sl_e[i]  = CTX_EXT_PAST + i;
+            }
+            int32_t h_cu_e[2] = {0, CTX_EXT_NEW};
+            int32_t h_kv_e = CTX_EXT_PAST + CTX_EXT_NEW;
+            int32_t h_last_e = CTX_EXT_NEW - 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok_e.data(), CTX_EXT_NEW * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos_e.data(), CTX_EXT_NEW * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl_e.data(), CTX_EXT_NEW * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu_e, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv_e, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last_e, 4, cudaMemcpyHostToDevice, st));
+            // Warmup + timed 975-token extend prefill at ctx=37056
+            model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_cu, d_kvlen, d_sslots,
+                                  1, CTX_EXT_NEW, CTX_EXT_NEW, max_blocks, d_last_idx, model.ws.logits, nullptr, st, nullptr, true);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            cudaEvent_t e0, e1, e2, e3;
+            CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
+            CUDA_CHECK(cudaEventCreate(&e2)); CUDA_CHECK(cudaEventCreate(&e3));
+            Inkling2ProfileStats pf_prof{};
+            CUDA_CHECK(cudaEventRecord(e0, st));
+            model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_cu, d_kvlen, d_sslots,
+                                  1, CTX_EXT_NEW, CTX_EXT_NEW, max_blocks, d_last_idx, model.ws.logits, nullptr, st, nullptr, true, &pf_prof);
+            CUDA_CHECK(cudaEventRecord(e1, st));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ext_ms = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&ext_ms, e0, e1));
+            printf("  [38K BENCH] extend_prefill(new=%d @ past=%d): %.1f ms (%.0f tok/s) | attn=%.1fms (qkv=%.1f pro=%.1f o=%.1f) moe=%.1fms (nvfp4=%.1f mxfp8=%.1f)\n",
+                   CTX_EXT_NEW, CTX_EXT_PAST, ext_ms, CTX_EXT_NEW * 1000.0 / ext_ms,
+                   pf_prof.attn_core_ms, pf_prof.qkv_proj_ms, pf_prof.attn_prologue_rel_ms, pf_prof.wo_sconv_ms,
+                   pf_prof.moe_nvfp4_ms + pf_prof.moe_mxfp8_ms, pf_prof.moe_nvfp4_ms, pf_prof.moe_mxfp8_ms);
+
+            // Decode q=1 and MTP q=8 breakdown at ctx=38912
+            int32_t h_anc = short_prompt[0], h_pref = CTX_DEC, h_kv1 = CTX_DEC + 1, h_kv8 = CTX_DEC + BS;
+            int seq_hint = CTX_DEC + 64;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, &h_anc, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &h_pref, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, &h_pref, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv1, 4, cudaMemcpyHostToDevice, st));
+            model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kvlen, d_sslots,
+                                 1, 1, max_blocks, seq_hint, false, model.ws.logits, st, nullptr, false);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            constexpr int N = 15;
+            double q1_ms = 0.0, d_ms = 0.0, v8_ms = 0.0;
+            for (int it = 0; it < N; ++it) {
+                CUDA_CHECK(cudaEventRecord(e0, st));
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kvlen, d_sslots,
+                                     1, 1, max_blocks, seq_hint, false, model.ws.logits, st, nullptr, false);
+                CUDA_CHECK(cudaEventRecord(e1, st));
+                CUDA_CHECK(cudaEventSynchronize(e1));
+                float t = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+                q1_ms += t;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_anchor, &h_anc, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &h_pref, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv8, 4, cudaMemcpyHostToDevice, st));
+            mtp.propose_candidates(model, d_anchor, d_prefix_len, d_sslots, d_bt, max_blocks, seq_hint,
+                                   nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, st);
+            model.forward_decode(d_candidates, d_draft_pos, d_draft_pos, d_bt, d_kvlen, d_sslots,
+                                 1, BS, max_blocks, seq_hint, false, model.ws.logits, st, nullptr, true);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            for (int it = 0; it < N; ++it) {
+                CUDA_CHECK(cudaEventRecord(e0, st));
+                mtp.propose_candidates(model, d_anchor, d_prefix_len, d_sslots, d_bt, max_blocks, seq_hint,
+                                       nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, st);
+                CUDA_CHECK(cudaEventRecord(e1, st));
+                model.forward_decode(d_candidates, d_draft_pos, d_draft_pos, d_bt, d_kvlen, d_sslots,
+                                     1, BS, max_blocks, seq_hint, false, model.ws.logits, st, nullptr, true);
+                CUDA_CHECK(cudaEventRecord(e2, st));
+                CUDA_CHECK(cudaEventSynchronize(e2));
+                float t0 = 0.0f, t1 = 0.0f;
+                CUDA_CHECK(cudaEventElapsedTime(&t0, e0, e1));
+                CUDA_CHECK(cudaEventElapsedTime(&t1, e1, e2));
+                d_ms += t0; v8_ms += t1;
+            }
+            Inkling2ProfileStats v8_prof{};
+            model.forward_decode(d_candidates, d_draft_pos, d_draft_pos, d_bt, d_kvlen, d_sslots,
+                                 1, BS, max_blocks, seq_hint, false, model.ws.logits, st, &v8_prof, true);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            // Also measure CUDA-graphed full MTP step at ctx=38912 (matches live server!)
+            cudaGraph_t g38 = nullptr; cudaGraphExec_t ge38 = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            mtp.propose_candidates(model, d_anchor, d_prefix_len, d_sslots, d_bt, max_blocks, seq_hint,
+                                   nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, st);
+            model.forward_decode(d_candidates, d_draft_pos, d_draft_pos, d_bt, d_kvlen, d_sslots,
+                                 1, BS, max_blocks, seq_hint, false, model.ws.logits, st, nullptr, true);
+            launch_argmax(model.ws.logits, d_top1, BS, V_UNPAD, st);
+            launch_dflash_accept_greedy(d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, BS, st);
+            model.commit_verify(d_sslots, d_draft_pos, d_commit, 1, BS, st);
+            mtp.materialize_context_kv(model, model.ws.aux_hidden, d_draft_pos, d_sslots, d_draft_pos, BS, 1, st, d_commit, nullptr, BS);
+            CUDA_CHECK(cudaStreamEndCapture(st, &g38));
+            CUDA_CHECK(cudaGraphInstantiate(&ge38, g38, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(ge38, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            double g38_ms = 0.0;
+            for (int it = 0; it < N; ++it) {
+                CUDA_CHECK(cudaEventRecord(e0, st));
+                CUDA_CHECK(cudaGraphLaunch(ge38, st));
+                CUDA_CHECK(cudaEventRecord(e1, st));
+                CUDA_CHECK(cudaEventSynchronize(e1));
+                float t = 0.0f; CUDA_CHECK(cudaEventElapsedTime(&t, e0, e1));
+                g38_ms += t;
+            }
+            cudaGraphExecDestroy(ge38); cudaGraphDestroy(g38);
+            printf("  [38K BENCH ctx=%d] q=1=%.2fms (%.1f tok/s) | MTP ungraphed: draft=%.2fms + verify8=%.2fms (attn=%.2fms nvfp4=%.2fms mxfp8=%.2fms) = %.2fms | GRAPHED FULL STEP=%.2fms\n",
+                   CTX_DEC, q1_ms / N, 1000.0 / (q1_ms / N),
+                   d_ms / N, v8_ms / N, v8_prof.attn_core_ms, v8_prof.moe_nvfp4_ms, v8_prof.moe_mxfp8_ms,
+                   (d_ms + v8_ms) / N, g38_ms / N);
+            cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+        }
+    }
 
     cudaFreeHost(h_pinned);
     cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt); cudaFree(d_cu);

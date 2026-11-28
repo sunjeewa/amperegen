@@ -32,6 +32,17 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
+    __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+// XOR-swizzled 16-byte chunk offset inside [R][128] BF16 (16 chunks of 8 BF16s per row):
+// Zero shared-memory bank conflicts for uint4 writes AND ldmatrix.x4 / ldmatrix.x4.trans reads!
+__device__ __forceinline__ int swz128(int row, int chunk8) {
+    return (chunk8 ^ (row & 7)) << 3;
+}
+
 // ============================================================================
 // 1. Static Sconv (W=4, scale = 1/sqrt(5))
 //    weight: [D, 4] BF16 (PyTorch conv1d order: tap 0 = lag 3 .. tap 3 = lag 0)
@@ -475,12 +486,14 @@ __global__ void inkling2_swa_ring_commit_prefill_kernel(
 }
 
 // ============================================================================
-// 4. Prefill / Extend FlashAttention (D=128, 24 Q / 8 KV, RelBias + Sink + Gate)
-//    Grid: (ceil(max_q_len / 16), 24 [q_head], B), Block: 128 threads (4 warps)
-//    Each warp processes 4 Q rows; shared memory caches 32 KV tokens (16 KB total).
+// 4. Prefill / Extend BF16 Tensor Core FlashAttention-2 (sm_80 mma.m16n8k16)
+//    HEAD_DIM=128, GQA-3 (24 Q / 8 KV), Q_TILE=32 (2x fewer KV reads, zero redundant QK^T!)
+//    Grid: (ceil(max_q_len / 32), 8 [kv_head], B), Block: 192 threads (6 warps = 3 Q-heads x 2 Q16-tiles)
+//    SMEM: sQ[6][16][128] (24 KB) + sK[32][128] (8 KB) + sV[32][128] (8 KB) = 40 KB!
 // ============================================================================
 template <bool IS_LOCAL>
-__global__ void inkling2_attn_prefill_kernel(
+__global__ void __launch_bounds__(192, 2)
+inkling2_attn_prefill_tc_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ rel_bias,
     const __nv_bfloat16* __restrict__ gate,
@@ -500,175 +513,327 @@ __global__ void inkling2_attn_prefill_kernel(
     int max_blocks_per_seq
 ) {
     int q_tile = blockIdx.x;
-    int q_head = blockIdx.y; // 0..23
+    int kv_head = blockIdx.y; // 0..7
     int b = blockIdx.z;
     if (b >= B) return;
 
     int seq_start = cu_seqlens[b];
     int seq_end = cu_seqlens[b + 1];
     int q_len = seq_end - seq_start;
-    int q_row_base = q_tile * 16;
-    if (q_row_base >= q_len) return;
+    int cta_q_base = q_tile * 32;
+    if (cta_q_base >= q_len) return;
+    int cta_valid_q = min(32, q_len - cta_q_base);
 
-    int kv_len = kv_lens[b];          // total seq length including current chunk
-    int past_len = kv_len - q_len;    // starting position of current chunk
-    int kv_head = q_head / Inkling2Config::GQA_GROUP;
+    int kv_len = kv_lens[b];
+    int past_len = kv_len - q_len;
 
-    int tid = threadIdx.x;
-    int wid = tid >> 5;  // 0..3
-    int lane = tid & 31; // 0..31
+    int tid = threadIdx.x; // 0..191
+    int wid = tid >> 5;    // 0..5
+    int lane = tid & 31;
+    int g = lane >> 2;     // 0..7
+    int t = lane & 3;      // 0..3
+    int gh = wid >> 1;     // 0..2 Q-head within GQA-3 group
+    int qt = wid & 1;      // 0..1 Q16-tile within CTA's 32 Q rows
+    int q_head = kv_head * 3 + gh;
 
-    // Each warp handles 4 Q rows: wid*4 + {0,1,2,3}
-    constexpr int Q_PER_WARP = 4;
-    constexpr float SCALE = 0.08838834764831845f; // 128^-0.5
+    int q_row_base = cta_q_base + qt * 16;
+    int valid_q = max(0, min(16, q_len - q_row_base));
 
-    float qv[Q_PER_WARP][4];
-    float m_val[Q_PER_WARP];
-    float l_val[Q_PER_WARP];
-    float o_acc[Q_PER_WARP][4];
-    int q_pos[Q_PER_WARP];
-    int q_tok[Q_PER_WARP];
+    __shared__ __align__(16) __nv_bfloat16 sQ[6][16][128];
+    __shared__ __align__(16) __nv_bfloat16 sK[32][128];
+    __shared__ __align__(16) __nv_bfloat16 sV[32][128];
 
-    #pragma unroll
-    for (int qr = 0; qr < Q_PER_WARP; ++qr) {
-        int local_r = q_row_base + wid * Q_PER_WARP + qr;
-        m_val[qr] = -FLT_MAX;
-        l_val[qr] = 0.0f;
-        o_acc[qr][0] = o_acc[qr][1] = o_acc[qr][2] = o_acc[qr][3] = 0.0f;
-        if (local_r < q_len) {
-            q_tok[qr] = seq_start + local_r;
-            q_pos[qr] = past_len + local_r;
-            const __nv_bfloat16* qp = q + ((size_t)q_tok[qr] * 24 + q_head) * 128 + lane * 4;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2 = 0.6931471805599453f;
+    constexpr float SCALE_LOG2E = 0.08838834764831845f * LOG2E; // 128^-0.5 * log2(e)
+
+    // Each warp loads its own sQ[wid][16][128] (256 uint4s / 32 lanes = 8 iters)
+    for (int idx = lane; idx < 16 * 16; idx += 32) {
+        int r = idx >> 4;
+        int ch = idx & 15;
+        int c8 = ch << 3;
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (r < valid_q) {
+            int tok = seq_start + q_row_base + r;
+            val = *reinterpret_cast<const uint4*>(q + ((size_t)tok * 24 + q_head) * 128 + c8);
+            __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&val);
             #pragma unroll
-            for (int i = 0; i < 4; ++i) qv[qr][i] = __bfloat162float(qp[i]) * SCALE;
-        } else {
-            q_tok[qr] = -1;
-            q_pos[qr] = -1;
-            qv[qr][0] = qv[qr][1] = qv[qr][2] = qv[qr][3] = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(p[k]);
+                p[k] = __floats2bfloat162_rn(f.x * SCALE_LOG2E, f.y * SCALE_LOG2E);
+            }
         }
+        *reinterpret_cast<uint4*>(&sQ[wid][r][swz128(r, ch)]) = val;
     }
+    __syncthreads();
 
-    int tile_max_pos = min(kv_len - 1, past_len + q_row_base + 15);
-    int tile_min_pos = past_len + q_row_base;
+    float m_lo = -FLT_MAX, l_lo = 0.0f;
+    float m_hi = -FLT_MAX, l_hi = 0.0f;
+    float o_acc[16][4];
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.0f;
+
+    int q_pos_lo = (g < valid_q) ? (past_len + q_row_base + g) : -1;
+    int q_pos_hi = (g + 8 < valid_q) ? (past_len + q_row_base + g + 8) : -1;
+    const __nv_bfloat16* rb_lo = (g < valid_q)
+        ? (rel_bias + ((size_t)(seq_start + q_row_base + g) * 24 + q_head) * Inkling2Config::REL_EXTENT)
+        : nullptr;
+    const __nv_bfloat16* rb_hi = (g + 8 < valid_q)
+        ? (rel_bias + ((size_t)(seq_start + q_row_base + g + 8) * 24 + q_head) * Inkling2Config::REL_EXTENT)
+        : nullptr;
+
+    int tile_max_pos = min(kv_len - 1, past_len + cta_q_base + cta_valid_q - 1);
+    int tile_min_pos = past_len + cta_q_base;
     int kv_begin = IS_LOCAL ? max(0, tile_min_pos - (Inkling2Config::SWA_WINDOW - 1)) : 0;
     int kv_end = tile_max_pos + 1;
 
-    __shared__ __nv_bfloat16 sK[32][128];
-    __shared__ __nv_bfloat16 sV[32][128];
-
     const int32_t* bt = IS_LOCAL ? nullptr : (block_tables + (size_t)b * max_blocks_per_seq);
+    int num_pages = (kv_len + 15) / 16;
     int sslot = IS_LOCAL ? state_slots[b] : -1;
+
+    int ld_q_row = lane & 15;
+    int ld_q_half = (lane >> 4) & 1;
+    int ld_k_row = lane & 7;
+    int ld_k_half = (lane >> 3) & 1;
+    int ld_k_nt = lane >> 4;
 
     for (int kv_base = kv_begin; kv_base < kv_end; kv_base += 32) {
         int valid_kv = min(32, kv_end - kv_base);
 
-        // Cooperatively load 32 KV tokens (32 * 16 = 512 chunks of 8 elements; 128 threads -> 4 iters)
-        for (int idx = tid; idx < 32 * 16; idx += 128) {
-            int j = idx >> 4;       // 0..31
-            int c8 = (idx & 15) << 3; // 0, 8, ..., 120
-            if (j < valid_kv) {
-                int kpos = kv_base + j;
-                if constexpr (IS_LOCAL) {
+        // Cooperatively load 32 KV tokens (32 rows x 8 chunks of 16 elems = 256 chunks, 192 threads -> <=2 iters!)
+        if constexpr (!IS_LOCAL) {
+            int pg0 = kv_base >> 4;
+            int pg1 = min(num_pages - 1, pg0 + 1);
+            int blk0 = bt[pg0];
+            int blk1 = bt[pg1];
+            for (int idx = tid; idx < 32 * 8; idx += 192) {
+                int r = idx >> 3;
+                int c16 = (idx & 7) << 4;
+                int ch0 = (idx & 7) * 2;
+                int ch1 = ch0 + 1;
+                uint4 ko0 = make_uint4(0, 0, 0, 0), ko1 = make_uint4(0, 0, 0, 0);
+                uint4 vo0 = make_uint4(0, 0, 0, 0), vo1 = make_uint4(0, 0, 0, 0);
+                if (r < valid_kv) {
+                    int pblk = (r < 16) ? blk0 : blk1;
+                    size_t off = (((size_t)pblk * 16 + (r & 15)) * 8 + kv_head) * 128 + c16;
+                    uint4 kf = __ldcg(reinterpret_cast<const uint4*>(k_cache + off));
+                    uint4 vf = __ldcg(reinterpret_cast<const uint4*>(v_cache + off));
+                    fp8x4_to_bf16x2_unit(kf.x, ko0.x, ko0.y); fp8x4_to_bf16x2_unit(kf.y, ko0.z, ko0.w);
+                    fp8x4_to_bf16x2_unit(kf.z, ko1.x, ko1.y); fp8x4_to_bf16x2_unit(kf.w, ko1.z, ko1.w);
+                    fp8x4_to_bf16x2_unit(vf.x, vo0.x, vo0.y); fp8x4_to_bf16x2_unit(vf.y, vo0.z, vo0.w);
+                    fp8x4_to_bf16x2_unit(vf.z, vo1.x, vo1.y); fp8x4_to_bf16x2_unit(vf.w, vo1.z, vo1.w);
+                }
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch0)]) = ko0;
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch1)]) = ko1;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch0)]) = vo0;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch1)]) = vo1;
+            }
+        } else {
+            for (int idx = tid; idx < 32 * 8; idx += 192) {
+                int r = idx >> 3;
+                int c16 = (idx & 7) << 4;
+                int ch0 = (idx & 7) * 2;
+                int ch1 = ch0 + 1;
+                uint4 ko0 = make_uint4(0, 0, 0, 0), ko1 = make_uint4(0, 0, 0, 0);
+                uint4 vo0 = make_uint4(0, 0, 0, 0), vo1 = make_uint4(0, 0, 0, 0);
+                if (r < valid_kv) {
+                    int kpos = kv_base + r;
                     if (kpos >= past_len) {
                         int ktok = seq_start + (kpos - past_len);
-                        size_t off = ((size_t)ktok * 8 + kv_head) * 128 + c8;
-                        *reinterpret_cast<uint4*>(&sK[j][c8]) = *reinterpret_cast<const uint4*>(k_cur_bf16 + off);
-                        *reinterpret_cast<uint4*>(&sV[j][c8]) = *reinterpret_cast<const uint4*>(v_cur_bf16 + off);
+                        size_t off = ((size_t)ktok * 8 + kv_head) * 128 + c16;
+                        ko0 = *reinterpret_cast<const uint4*>(k_cur_bf16 + off);
+                        ko1 = *reinterpret_cast<const uint4*>(k_cur_bf16 + off + 8);
+                        vo0 = *reinterpret_cast<const uint4*>(v_cur_bf16 + off);
+                        vo1 = *reinterpret_cast<const uint4*>(v_cur_bf16 + off + 8);
                     } else {
                         int rpos = kpos & (Inkling2Config::SWA_WINDOW - 1);
-                        size_t off = (((size_t)sslot * Inkling2Config::SWA_WINDOW + rpos) * 8 + kv_head) * 128 + c8;
-                        uint2 kf = *reinterpret_cast<const uint2*>(k_cache + off);
-                        uint2 vf = *reinterpret_cast<const uint2*>(v_cache + off);
-                        uint4 ko, vo;
-                        fp8x4_to_bf16x2_unit(kf.x, ko.x, ko.y);
-                        fp8x4_to_bf16x2_unit(kf.y, ko.z, ko.w);
-                        fp8x4_to_bf16x2_unit(vf.x, vo.x, vo.y);
-                        fp8x4_to_bf16x2_unit(vf.y, vo.z, vo.w);
-                        *reinterpret_cast<uint4*>(&sK[j][c8]) = ko;
-                        *reinterpret_cast<uint4*>(&sV[j][c8]) = vo;
+                        size_t off = (((size_t)sslot * Inkling2Config::SWA_WINDOW + rpos) * 8 + kv_head) * 128 + c16;
+                        uint4 kf = __ldcg(reinterpret_cast<const uint4*>(k_cache + off));
+                        uint4 vf = __ldcg(reinterpret_cast<const uint4*>(v_cache + off));
+                        fp8x4_to_bf16x2_unit(kf.x, ko0.x, ko0.y); fp8x4_to_bf16x2_unit(kf.y, ko0.z, ko0.w);
+                        fp8x4_to_bf16x2_unit(kf.z, ko1.x, ko1.y); fp8x4_to_bf16x2_unit(kf.w, ko1.z, ko1.w);
+                        fp8x4_to_bf16x2_unit(vf.x, vo0.x, vo0.y); fp8x4_to_bf16x2_unit(vf.y, vo0.z, vo0.w);
+                        fp8x4_to_bf16x2_unit(vf.z, vo1.x, vo1.y); fp8x4_to_bf16x2_unit(vf.w, vo1.z, vo1.w);
                     }
-                } else {
-                    int pblk = bt[kpos >> 4];
-                    int poff = kpos & 15;
-                    size_t off = (((size_t)pblk * 16 + poff) * 8 + kv_head) * 128 + c8;
-                    uint2 kf = *reinterpret_cast<const uint2*>(k_cache + off);
-                    uint2 vf = *reinterpret_cast<const uint2*>(v_cache + off);
-                    uint4 ko, vo;
-                    fp8x4_to_bf16x2_unit(kf.x, ko.x, ko.y);
-                    fp8x4_to_bf16x2_unit(kf.y, ko.z, ko.w);
-                    fp8x4_to_bf16x2_unit(vf.x, vo.x, vo.y);
-                    fp8x4_to_bf16x2_unit(vf.y, vo.z, vo.w);
-                    *reinterpret_cast<uint4*>(&sK[j][c8]) = ko;
-                    *reinterpret_cast<uint4*>(&sV[j][c8]) = vo;
                 }
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch0)]) = ko0;
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch1)]) = ko1;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch0)]) = vo0;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch1)]) = vo1;
             }
         }
         __syncthreads();
 
-        for (int j = 0; j < valid_kv; ++j) {
-            int kpos = kv_base + j;
-            float kj[4], vj[4];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                kj[i] = __bfloat162float(sK[j][lane * 4 + i]);
-                vj[i] = __bfloat162float(sV[j][lane * 4 + i]);
-            }
+        // 1) S[16, 32] = sQ[wid] @ sK^T via ldmatrix.x4 + mma.m16n8k16 (zero redundant QK^T!)
+        float s0[4] = {0, 0, 0, 0}, s1[4] = {0, 0, 0, 0};
+        float s2[4] = {0, 0, 0, 0}, s3[4] = {0, 0, 0, 0};
 
+        #pragma unroll 4
+        for (int kk = 0; kk < 128; kk += 16) {
+            int ch_base = kk >> 3;
+            uint32_t a0, a1, a2, a3;
+            uint32_t qa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sQ[wid][ld_q_row][swz128(ld_q_row, ch_base + ld_q_half)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa_addr));
+
+            uint32_t b0, b1, b2, b3;
+            int kr0 = ld_k_nt * 8 + ld_k_row;
+            uint32_t kb0_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sK[kr0][swz128(kr0, ch_base + ld_k_half)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(kb0_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[0]), "+f"(s1[0]), "+f"(s2[0]), "+f"(s3[0]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[1]), "+f"(s1[1]), "+f"(s2[1]), "+f"(s3[1]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+
+            int kr1 = 16 + ld_k_nt * 8 + ld_k_row;
+            uint32_t kb1_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sK[kr1][swz128(kr1, ch_base + ld_k_half)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(kb1_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[2]), "+f"(s1[2]), "+f"(s2[2]), "+f"(s3[2]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[3]), "+f"(s1[3]), "+f"(s2[3]), "+f"(s3[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+        }
+
+        // 2) RelBias + Causal/SWA mask + in-place online softmax (zero extra P registers!)
+        float rmax_lo = -FLT_MAX, rmax_hi = -FLT_MAX;
+        bool distant_global = (!IS_LOCAL) && (valid_kv == 32) &&
+                              (q_pos_lo < 0 || kv_base + 31 <= q_pos_lo - Inkling2Config::REL_EXTENT) &&
+                              (q_pos_hi < 0 || kv_base + 31 <= q_pos_hi - Inkling2Config::REL_EXTENT);
+        if (distant_global) {
             #pragma unroll
-            for (int qr = 0; qr < Q_PER_WARP; ++qr) {
-                if (q_tok[qr] < 0) continue;
-                int dist = q_pos[qr] - kpos;
-                if (dist < 0) continue;
-                if constexpr (IS_LOCAL) {
-                    if (dist >= Inkling2Config::SWA_WINDOW) continue;
-                }
-                float dot = qv[qr][0] * kj[0] + qv[qr][1] * kj[1] + qv[qr][2] * kj[2] + qv[qr][3] * kj[3];
-                float score = warp_sum(dot);
-                if (dist < Inkling2Config::REL_EXTENT) {
-                    score += __bfloat162float(
-                        rel_bias[((size_t)q_tok[qr] * 24 + q_head) * Inkling2Config::REL_EXTENT + dist]);
-                }
-                float m_new = fmaxf(m_val[qr], score);
-                float alpha = (m_val[qr] == -FLT_MAX) ? 0.0f : expf(m_val[qr] - m_new);
-                float p = expf(score - m_new);
-                l_val[qr] = l_val[qr] * alpha + p;
-                #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    o_acc[qr][i] = o_acc[qr][i] * alpha + p * vj[i];
-                }
-                m_val[qr] = m_new;
+            for (int nt = 0; nt < 4; ++nt) {
+                rmax_lo = fmaxf(rmax_lo, fmaxf(s0[nt], s1[nt]));
+                rmax_hi = fmaxf(rmax_hi, fmaxf(s2[nt], s3[nt]));
             }
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int c0 = nt * 8 + 2 * t;
+                int c1 = c0 + 1;
+                int k0 = kv_base + c0;
+                int k1 = kv_base + c1;
+
+                int d_lo0 = q_pos_lo - k0;
+                int d_lo1 = q_pos_lo - k1;
+                if (c0 >= valid_kv || d_lo0 < 0 || (IS_LOCAL && d_lo0 >= Inkling2Config::SWA_WINDOW)) s0[nt] = -FLT_MAX;
+                else if (d_lo0 < Inkling2Config::REL_EXTENT) s0[nt] += __bfloat162float(__ldg(rb_lo + d_lo0)) * LOG2E;
+                if (c1 >= valid_kv || d_lo1 < 0 || (IS_LOCAL && d_lo1 >= Inkling2Config::SWA_WINDOW)) s1[nt] = -FLT_MAX;
+                else if (d_lo1 < Inkling2Config::REL_EXTENT) s1[nt] += __bfloat162float(__ldg(rb_lo + d_lo1)) * LOG2E;
+
+                int d_hi0 = q_pos_hi - k0;
+                int d_hi1 = q_pos_hi - k1;
+                if (c0 >= valid_kv || d_hi0 < 0 || (IS_LOCAL && d_hi0 >= Inkling2Config::SWA_WINDOW)) s2[nt] = -FLT_MAX;
+                else if (d_hi0 < Inkling2Config::REL_EXTENT) s2[nt] += __bfloat162float(__ldg(rb_hi + d_hi0)) * LOG2E;
+                if (c1 >= valid_kv || d_hi1 < 0 || (IS_LOCAL && d_hi1 >= Inkling2Config::SWA_WINDOW)) s3[nt] = -FLT_MAX;
+                else if (d_hi1 < Inkling2Config::REL_EXTENT) s3[nt] += __bfloat162float(__ldg(rb_hi + d_hi1)) * LOG2E;
+
+                rmax_lo = fmaxf(rmax_lo, fmaxf(s0[nt], s1[nt]));
+                rmax_hi = fmaxf(rmax_hi, fmaxf(s2[nt], s3[nt]));
+            }
+        }
+        rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffff, rmax_lo, 1));
+        rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffff, rmax_lo, 2));
+        rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffff, rmax_hi, 1));
+        rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffff, rmax_hi, 2));
+
+        float m_new_lo = fmaxf(m_lo, rmax_lo);
+        float m_new_hi = fmaxf(m_hi, rmax_hi);
+        float alpha_lo = (rmax_lo == -FLT_MAX) ? 1.0f : ((m_lo == -FLT_MAX) ? 0.0f : exp2f(m_lo - m_new_lo));
+        float alpha_hi = (rmax_hi == -FLT_MAX) ? 1.0f : ((m_hi == -FLT_MAX) ? 0.0f : exp2f(m_hi - m_new_hi));
+
+        float rsum_lo = 0.0f, rsum_hi = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            s0[nt] = (s0[nt] == -FLT_MAX) ? 0.0f : exp2f(s0[nt] - m_new_lo);
+            s1[nt] = (s1[nt] == -FLT_MAX) ? 0.0f : exp2f(s1[nt] - m_new_lo);
+            s2[nt] = (s2[nt] == -FLT_MAX) ? 0.0f : exp2f(s2[nt] - m_new_hi);
+            s3[nt] = (s3[nt] == -FLT_MAX) ? 0.0f : exp2f(s3[nt] - m_new_hi);
+            rsum_lo += s0[nt] + s1[nt];
+            rsum_hi += s2[nt] + s3[nt];
+        }
+        rsum_lo += __shfl_xor_sync(0xffffffff, rsum_lo, 1);
+        rsum_lo += __shfl_xor_sync(0xffffffff, rsum_lo, 2);
+        rsum_hi += __shfl_xor_sync(0xffffffff, rsum_hi, 1);
+        rsum_hi += __shfl_xor_sync(0xffffffff, rsum_hi, 2);
+
+        l_lo = l_lo * alpha_lo + rsum_lo;
+        l_hi = l_hi * alpha_hi + rsum_hi;
+        m_lo = m_new_lo;
+        m_hi = m_new_hi;
+
+        #pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            o_acc[nt][0] *= alpha_lo; o_acc[nt][1] *= alpha_lo;
+            o_acc[nt][2] *= alpha_hi; o_acc[nt][3] *= alpha_hi;
+        }
+
+        // 3) O += P[16, 32] @ sV[32, 128] across all 128 dims (16 N8 tiles)
+        uint32_t pa0 = pack_bf16x2(s0[0], s1[0]), pa1 = pack_bf16x2(s2[0], s3[0]);
+        uint32_t pa2 = pack_bf16x2(s0[1], s1[1]), pa3 = pack_bf16x2(s2[1], s3[1]);
+        uint32_t pb0 = pack_bf16x2(s0[2], s1[2]), pb1 = pack_bf16x2(s2[2], s3[2]);
+        uint32_t pb2 = pack_bf16x2(s0[3], s1[3]), pb3 = pack_bf16x2(s2[3], s3[3]);
+
+        #pragma unroll
+        for (int nt = 0; nt < 16; ++nt) {
+            uint32_t b0, b1, b2, b3;
+            uint32_t vb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sV[lane][swz128(lane, nt)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(vb_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])
+                         : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(b0), "r"(b1));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])
+                         : "r"(pb0), "r"(pb1), "r"(pb2), "r"(pb3), "r"(b2), "r"(b3));
         }
         __syncthreads();
     }
 
     // Epilogue: normalize + sink + gate -> BF16 [total_T, 3072]
-    #pragma unroll
-    for (int qr = 0; qr < Q_PER_WARP; ++qr) {
-        if (q_tok[qr] < 0) continue;
-        float inv_l = (l_val[qr] > 0.0f) ? (1.0f / l_val[qr]) : 0.0f;
-        float lse = (l_val[qr] > 0.0f) ? (m_val[qr] + logf(l_val[qr])) : -FLT_MAX;
-        float s_val = __bfloat162float(sink[(size_t)q_tok[qr] * sink_stride + q_head]);
-        float sink_scale = fast_sigmoid(lse - s_val);
+    float inv_l_lo = (l_lo > 0.0f) ? (1.0f / l_lo) : 0.0f;
+    float inv_l_hi = (l_hi > 0.0f) ? (1.0f / l_hi) : 0.0f;
+    float lse_lo = (l_lo > 0.0f) ? (m_lo * LN2 + logf(l_lo)) : -FLT_MAX;
+    float lse_hi = (l_hi > 0.0f) ? (m_hi * LN2 + logf(l_hi)) : -FLT_MAX;
 
-        const __nv_bfloat16* gp = gate + (size_t)q_tok[qr] * gate_stride + q_head * 128 + lane * 4;
-        __nv_bfloat16* dst = out + (size_t)q_tok[qr] * Inkling2Config::Q_DIM + q_head * 128 + lane * 4;
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float g_val = __bfloat162float(gp[i]);
-            float o = o_acc[qr][i] * inv_l * fast_sigmoid(g_val) * sink_scale;
-            dst[i] = __float2bfloat16(o);
-        }
+    float sink_scale_lo = 0.0f, sink_scale_hi = 0.0f;
+    int tok_lo = (g < valid_q) ? (seq_start + q_row_base + g) : -1;
+    int tok_hi = (g + 8 < valid_q) ? (seq_start + q_row_base + g + 8) : -1;
+    if (tok_lo >= 0) {
+        sink_scale_lo = inv_l_lo * fast_sigmoid(lse_lo - __bfloat162float(sink[(size_t)tok_lo * sink_stride + q_head]));
+    }
+    if (tok_hi >= 0) {
+        sink_scale_hi = inv_l_hi * fast_sigmoid(lse_hi - __bfloat162float(sink[(size_t)tok_hi * sink_stride + q_head]));
+    }
+
+    auto write_elem = [&](int tok, int col, float val, float scale_sink) {
+        if (tok < 0) return;
+        float g_val = __bfloat162float(gate[(size_t)tok * gate_stride + q_head * 128 + col]);
+        out[(size_t)tok * Inkling2Config::Q_DIM + q_head * 128 + col] =
+            __float2bfloat16(val * scale_sink * fast_sigmoid(g_val));
+    };
+
+    #pragma unroll
+    for (int nt = 0; nt < 16; ++nt) {
+        int c0 = nt * 8 + 2 * t;
+        write_elem(tok_lo, c0,     o_acc[nt][0], sink_scale_lo);
+        write_elem(tok_lo, c0 + 1, o_acc[nt][1], sink_scale_lo);
+        write_elem(tok_hi, c0,     o_acc[nt][2], sink_scale_hi);
+        write_elem(tok_hi, c0 + 1, o_acc[nt][3], sink_scale_hi);
     }
 }
 
 // ============================================================================
-// 5. Decode / Verify Split-K FlashDecoding (GQA-3 shared KV, D=128, RelBias + Sink + Gate)
-//    Grid: (num_splits, 8 [kv_head], B), Block: (3 * q_len * 32) threads (1 warp per (qi, q_head)!)
-//    ZERO register spilling across q_len = 1..8, 100% shared sK/sV reuse across all 3*q_len warps!
+// 5. Decode / Verify BF16 Tensor Core Split-K FlashDecoding (sm_80 mma.m16n8k16)
+//    Packs ALL (q_len x 3 GQA) queries per KV head into 1 or 2 M16 tiles!
+//    - <IS_LOCAL, 1, 2> (64 threads, 20 KB SMEM): q_len <= 5 (<= 15 Q rows)
+//    - <IS_LOCAL, 2, 2> (128 threads, 24 KB SMEM): q_len = 6..8 (<= 24 Q rows)
+//    Grid: (num_splits, 8 [kv_head], B)
 // ============================================================================
-template <bool IS_LOCAL>
-__global__ void inkling2_attn_decode_splitk_kernel(
+template <bool IS_LOCAL, int M_TILES, int D_SPLITS>
+__global__ void __launch_bounds__(M_TILES * D_SPLITS * 32, 2)
+inkling2_attn_decode_tc_splitk_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ rel_bias,
     const __nv_fp8_e4m3* __restrict__ k_cache,
@@ -685,20 +850,58 @@ __global__ void inkling2_attn_decode_splitk_kernel(
     int max_blocks_per_seq,
     int num_splits
 ) {
+    constexpr int THREADS = M_TILES * D_SPLITS * 32;
+    constexpr int D_PER_WARP = 128 / D_SPLITS;
+    constexpr int N8_TILES = D_PER_WARP / 8; // 8 for D_SPLITS=2
+
     int split_id = blockIdx.x;
     int kv_head = blockIdx.y; // 0..7
     int b = blockIdx.z;
     if (b >= B) return;
 
     int tid = threadIdx.x;
-    int wid = tid >> 5;   // 0 .. (3 * q_len - 1)
-    int lane = tid & 31;  // 0..31 (4 dims/lane = 128 dims!)
-    int qi = wid / 3;     // 0 .. q_len - 1
-    int gh = wid - qi * 3; // 0, 1, 2
-    int q_head = kv_head * 3 + gh;
+    int wid = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+    int mt = wid / D_SPLITS;
+    int ds = wid % D_SPLITS;
+    int d_base = ds * D_PER_WARP;
+
+    __shared__ __align__(16) __nv_bfloat16 sQ[M_TILES * 16][128];
+    __shared__ __align__(16) __nv_bfloat16 sK[32][128];
+    __shared__ __align__(16) __nv_bfloat16 sV[32][128];
+
+    int total_q_rows = q_len * 3;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2 = 0.6931471805599453f;
+    constexpr float SCALE_LOG2E = 0.08838834764831845f * LOG2E;
+
+    for (int idx = tid; idx < (M_TILES * 16) * 16; idx += THREADS) {
+        int r = idx >> 4;
+        int ch = idx & 15;
+        int c8 = ch << 3;
+        uint4 val = make_uint4(0, 0, 0, 0);
+        if (r < total_q_rows) {
+            int qi = r / 3;
+            int gh = r - qi * 3;
+            int tok = b * q_len + qi;
+            int q_head = kv_head * 3 + gh;
+            val = *reinterpret_cast<const uint4*>(q + ((size_t)tok * 24 + q_head) * 128 + c8);
+            __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&val);
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(p[k]);
+                p[k] = __floats2bfloat162_rn(f.x * SCALE_LOG2E, f.y * SCALE_LOG2E);
+            }
+        }
+        *reinterpret_cast<uint4*>(&sQ[r][swz128(r, ch)]) = val;
+    }
+    __syncthreads();
 
     int seq_len = seq_lens[b];
-    int kv_begin = IS_LOCAL ? max(0, seq_len - q_len - (Inkling2Config::SWA_WINDOW - 1)) : 0;
+    int past_end = seq_len - q_len;
+    int kv_begin = IS_LOCAL ? max(0, past_end - (Inkling2Config::SWA_WINDOW - 1)) : 0;
     int kv_end = seq_len;
     int span = max(0, kv_end - kv_begin);
     int total_tiles = (span + 31) / 32;
@@ -706,116 +909,254 @@ __global__ void inkling2_attn_decode_splitk_kernel(
     int t_start = split_id * tiles_per_split;
     int t_end = min(total_tiles, t_start + tiles_per_split);
 
-    constexpr float SCALE = 0.08838834764831845f;
-    int tok = b * q_len + qi;
-    int qpos = seq_len - q_len + qi;
+    int r_lo = mt * 16 + g;
+    int r_hi = r_lo + 8;
+    int qi_lo = r_lo / 3, gh_lo = r_lo - qi_lo * 3;
+    int qi_hi = r_hi / 3, gh_hi = r_hi - qi_hi * 3;
+    int q_pos_lo = (r_lo < total_q_rows) ? (past_end + qi_lo) : -1;
+    int q_pos_hi = (r_hi < total_q_rows) ? (past_end + qi_hi) : -1;
+    const __nv_bfloat16* rb_lo = (r_lo < total_q_rows)
+        ? (rel_bias + ((size_t)(b * q_len + qi_lo) * 24 + (kv_head * 3 + gh_lo)) * Inkling2Config::REL_EXTENT)
+        : nullptr;
+    const __nv_bfloat16* rb_hi = (r_hi < total_q_rows)
+        ? (rel_bias + ((size_t)(b * q_len + qi_hi) * 24 + (kv_head * 3 + gh_hi)) * Inkling2Config::REL_EXTENT)
+        : nullptr;
 
-    float qv0, qv1, qv2, qv3;
-    {
-        const __nv_bfloat162* qp2 = reinterpret_cast<const __nv_bfloat162*>(
-            q + ((size_t)tok * 24 + q_head) * 128 + lane * 4);
-        float2 f0 = __bfloat1622float2(qp2[0]);
-        float2 f1 = __bfloat1622float2(qp2[1]);
-        qv0 = f0.x * SCALE;
-        qv1 = f0.y * SCALE;
-        qv2 = f1.x * SCALE;
-        qv3 = f1.y * SCALE;
-    }
-
-    float m_val = -FLT_MAX;
-    float l_val = 0.0f;
-    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
-
-    __shared__ __nv_bfloat16 sK[32][128];
-    __shared__ __nv_bfloat16 sV[32][128];
+    float m_lo = -FLT_MAX, l_lo = 0.0f;
+    float m_hi = -FLT_MAX, l_hi = 0.0f;
+    float o_acc[N8_TILES][4];
+    #pragma unroll
+    for (int nt = 0; nt < N8_TILES; ++nt) o_acc[nt][0] = o_acc[nt][1] = o_acc[nt][2] = o_acc[nt][3] = 0.0f;
 
     const int32_t* bt = IS_LOCAL ? nullptr : (block_tables + (size_t)b * max_blocks_per_seq);
+    int num_pages = (seq_len + 15) / 16;
     int sslot = IS_LOCAL ? state_slots[b] : -1;
-    const __nv_bfloat16* rb_row = rel_bias + ((size_t)tok * 24 + q_head) * Inkling2Config::REL_EXTENT;
-    int nthreads = blockDim.x;
+
+    int ld_q_row = mt * 16 + (lane & 15);
+    int ld_q_half = (lane >> 4) & 1;
+    int ld_k_row = lane & 7;
+    int ld_k_half = (lane >> 3) & 1;
+    int ld_k_nt = lane >> 4;
 
     for (int tile = t_start; tile < t_end; ++tile) {
         int kv_base = kv_begin + tile * 32;
         int valid_kv = min(32, kv_end - kv_base);
 
-        for (int idx = tid; idx < 32 * 16; idx += nthreads) {
-            int j = idx >> 4;
-            int c8 = (idx & 15) << 3;
-            if (j < valid_kv) {
-                int kpos = kv_base + j;
-                const __nv_fp8_e4m3* k_src_base = k_cache;
-                const __nv_fp8_e4m3* v_src_base = v_cache;
-                size_t off;
-                if constexpr (IS_LOCAL) {
-                    int past_end = seq_len - q_len;
+        if constexpr (!IS_LOCAL) {
+            int pg0 = tile * 2;
+            int pg1 = min(num_pages - 1, pg0 + 1);
+            int blk0 = bt[pg0];
+            int blk1 = bt[pg1];
+            for (int idx = tid; idx < 32 * 8; idx += THREADS) {
+                int r = idx >> 3;
+                int c16 = (idx & 7) << 4;
+                int ch0 = (idx & 7) * 2;
+                int ch1 = ch0 + 1;
+                uint4 ko0 = make_uint4(0, 0, 0, 0), ko1 = make_uint4(0, 0, 0, 0);
+                uint4 vo0 = make_uint4(0, 0, 0, 0), vo1 = make_uint4(0, 0, 0, 0);
+                if (r < valid_kv) {
+                    int pblk = (r < 16) ? blk0 : blk1;
+                    size_t off = (((size_t)pblk * 16 + (r & 15)) * 8 + kv_head) * 128 + c16;
+                    uint4 kf = __ldcg(reinterpret_cast<const uint4*>(k_cache + off));
+                    uint4 vf = __ldcg(reinterpret_cast<const uint4*>(v_cache + off));
+                    fp8x4_to_bf16x2_unit(kf.x, ko0.x, ko0.y); fp8x4_to_bf16x2_unit(kf.y, ko0.z, ko0.w);
+                    fp8x4_to_bf16x2_unit(kf.z, ko1.x, ko1.y); fp8x4_to_bf16x2_unit(kf.w, ko1.z, ko1.w);
+                    fp8x4_to_bf16x2_unit(vf.x, vo0.x, vo0.y); fp8x4_to_bf16x2_unit(vf.y, vo0.z, vo0.w);
+                    fp8x4_to_bf16x2_unit(vf.z, vo1.x, vo1.y); fp8x4_to_bf16x2_unit(vf.w, vo1.z, vo1.w);
+                }
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch0)]) = ko0;
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch1)]) = ko1;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch0)]) = vo0;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch1)]) = vo1;
+            }
+        } else {
+            for (int idx = tid; idx < 32 * 8; idx += THREADS) {
+                int r = idx >> 3;
+                int c16 = (idx & 7) << 4;
+                int ch0 = (idx & 7) * 2;
+                int ch1 = ch0 + 1;
+                uint4 ko0 = make_uint4(0, 0, 0, 0), ko1 = make_uint4(0, 0, 0, 0);
+                uint4 vo0 = make_uint4(0, 0, 0, 0), vo1 = make_uint4(0, 0, 0, 0);
+                if (r < valid_kv) {
+                    int kpos = kv_base + r;
+                    const __nv_fp8_e4m3* ks = k_cache;
+                    const __nv_fp8_e4m3* vs = v_cache;
+                    size_t off;
                     if (k_cur_fp8 != nullptr && kpos >= past_end) {
                         int ktok = b * q_len + (kpos - past_end);
-                        k_src_base = k_cur_fp8;
-                        v_src_base = v_cur_fp8;
-                        off = ((size_t)ktok * 8 + kv_head) * 128 + c8;
+                        ks = k_cur_fp8;
+                        vs = v_cur_fp8;
+                        off = ((size_t)ktok * 8 + kv_head) * 128 + c16;
                     } else {
                         int rpos = kpos & (Inkling2Config::SWA_WINDOW - 1);
-                        off = (((size_t)sslot * Inkling2Config::SWA_WINDOW + rpos) * 8 + kv_head) * 128 + c8;
+                        off = (((size_t)sslot * Inkling2Config::SWA_WINDOW + rpos) * 8 + kv_head) * 128 + c16;
                     }
-                } else {
-                    int pblk = bt[kpos >> 4];
-                    int poff = kpos & 15;
-                    off = (((size_t)pblk * 16 + poff) * 8 + kv_head) * 128 + c8;
+                    uint4 kf = __ldcg(reinterpret_cast<const uint4*>(ks + off));
+                    uint4 vf = __ldcg(reinterpret_cast<const uint4*>(vs + off));
+                    fp8x4_to_bf16x2_unit(kf.x, ko0.x, ko0.y); fp8x4_to_bf16x2_unit(kf.y, ko0.z, ko0.w);
+                    fp8x4_to_bf16x2_unit(kf.z, ko1.x, ko1.y); fp8x4_to_bf16x2_unit(kf.w, ko1.z, ko1.w);
+                    fp8x4_to_bf16x2_unit(vf.x, vo0.x, vo0.y); fp8x4_to_bf16x2_unit(vf.y, vo0.z, vo0.w);
+                    fp8x4_to_bf16x2_unit(vf.z, vo1.x, vo1.y); fp8x4_to_bf16x2_unit(vf.w, vo1.z, vo1.w);
                 }
-                uint2 kf = __ldg(reinterpret_cast<const uint2*>(k_src_base + off));
-                uint2 vf = __ldg(reinterpret_cast<const uint2*>(v_src_base + off));
-                uint4 ko, vo;
-                fp8x4_to_bf16x2_unit(kf.x, ko.x, ko.y);
-                fp8x4_to_bf16x2_unit(kf.y, ko.z, ko.w);
-                fp8x4_to_bf16x2_unit(vf.x, vo.x, vo.y);
-                fp8x4_to_bf16x2_unit(vf.y, vo.z, vo.w);
-                *reinterpret_cast<uint4*>(&sK[j][c8]) = ko;
-                *reinterpret_cast<uint4*>(&sV[j][c8]) = vo;
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch0)]) = ko0;
+                *reinterpret_cast<uint4*>(&sK[r][swz128(r, ch1)]) = ko1;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch0)]) = vo0;
+                *reinterpret_cast<uint4*>(&sV[r][swz128(r, ch1)]) = vo1;
             }
         }
         __syncthreads();
 
-        for (int j = 0; j < valid_kv; ++j) {
-            int kpos = kv_base + j;
-            int dist = qpos - kpos;
-            if (dist < 0) continue;
-            if constexpr (IS_LOCAL) {
-                if (dist >= Inkling2Config::SWA_WINDOW) continue;
+        // 1) S[16, 32] = sQ @ sK^T via ldmatrix.x4 + mma.m16n8k16
+        float s0[4] = {0, 0, 0, 0}, s1[4] = {0, 0, 0, 0};
+        float s2[4] = {0, 0, 0, 0}, s3[4] = {0, 0, 0, 0};
+
+        #pragma unroll 4
+        for (int kk = 0; kk < 128; kk += 16) {
+            int ch_base = kk >> 3;
+            uint32_t a0, a1, a2, a3;
+            uint32_t qa_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sQ[ld_q_row][swz128(ld_q_row, ch_base + ld_q_half)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3) : "r"(qa_addr));
+
+            uint32_t b0, b1, b2, b3;
+            int kr0 = ld_k_nt * 8 + ld_k_row;
+            uint32_t kb0_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sK[kr0][swz128(kr0, ch_base + ld_k_half)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(kb0_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[0]), "+f"(s1[0]), "+f"(s2[0]), "+f"(s3[0]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[1]), "+f"(s1[1]), "+f"(s2[1]), "+f"(s3[1]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+
+            int kr1 = 16 + ld_k_nt * 8 + ld_k_row;
+            uint32_t kb1_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sK[kr1][swz128(kr1, ch_base + ld_k_half)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(kb1_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[2]), "+f"(s1[2]), "+f"(s2[2]), "+f"(s3[2]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(s0[3]), "+f"(s1[3]), "+f"(s2[3]), "+f"(s3[3]) : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b2), "r"(b3));
+        }
+
+        // 2) RelBias + Causal/SWA mask + online softmax (zero-branch fast path for distant global tiles!)
+        float rmax_lo = -FLT_MAX, rmax_hi = -FLT_MAX;
+        bool distant_global = (!IS_LOCAL) && (valid_kv == 32) &&
+                              (q_pos_lo < 0 || kv_base + 31 <= q_pos_lo - Inkling2Config::REL_EXTENT) &&
+                              (q_pos_hi < 0 || kv_base + 31 <= q_pos_hi - Inkling2Config::REL_EXTENT);
+        if (distant_global) {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                rmax_lo = fmaxf(rmax_lo, fmaxf(s0[nt], s1[nt]));
+                rmax_hi = fmaxf(rmax_hi, fmaxf(s2[nt], s3[nt]));
             }
-            const __nv_bfloat162* sk2 = reinterpret_cast<const __nv_bfloat162*>(&sK[j][lane * 4]);
-            const __nv_bfloat162* sv2 = reinterpret_cast<const __nv_bfloat162*>(&sV[j][lane * 4]);
-            float2 k0 = __bfloat1622float2(sk2[0]);
-            float2 k1 = __bfloat1622float2(sk2[1]);
-            float dot = fmaf(qv0, k0.x, fmaf(qv1, k0.y, fmaf(qv2, k1.x, qv3 * k1.y)));
-            float score = warp_sum(dot);
-            if (dist < Inkling2Config::REL_EXTENT) {
-                score += __bfloat162float(__ldg(rb_row + dist));
+        } else {
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                int c0 = nt * 8 + 2 * t;
+                int c1 = c0 + 1;
+                int k0 = kv_base + c0;
+                int k1 = kv_base + c1;
+
+                int d_lo0 = q_pos_lo - k0;
+                int d_lo1 = q_pos_lo - k1;
+                if (c0 >= valid_kv || d_lo0 < 0 || (IS_LOCAL && d_lo0 >= Inkling2Config::SWA_WINDOW)) s0[nt] = -FLT_MAX;
+                else if (d_lo0 < Inkling2Config::REL_EXTENT) s0[nt] += __bfloat162float(__ldg(rb_lo + d_lo0)) * LOG2E;
+                if (c1 >= valid_kv || d_lo1 < 0 || (IS_LOCAL && d_lo1 >= Inkling2Config::SWA_WINDOW)) s1[nt] = -FLT_MAX;
+                else if (d_lo1 < Inkling2Config::REL_EXTENT) s1[nt] += __bfloat162float(__ldg(rb_lo + d_lo1)) * LOG2E;
+
+                int d_hi0 = q_pos_hi - k0;
+                int d_hi1 = q_pos_hi - k1;
+                if (c0 >= valid_kv || d_hi0 < 0 || (IS_LOCAL && d_hi0 >= Inkling2Config::SWA_WINDOW)) s2[nt] = -FLT_MAX;
+                else if (d_hi0 < Inkling2Config::REL_EXTENT) s2[nt] += __bfloat162float(__ldg(rb_hi + d_hi0)) * LOG2E;
+                if (c1 >= valid_kv || d_hi1 < 0 || (IS_LOCAL && d_hi1 >= Inkling2Config::SWA_WINDOW)) s3[nt] = -FLT_MAX;
+                else if (d_hi1 < Inkling2Config::REL_EXTENT) s3[nt] += __bfloat162float(__ldg(rb_hi + d_hi1)) * LOG2E;
+
+                rmax_lo = fmaxf(rmax_lo, fmaxf(s0[nt], s1[nt]));
+                rmax_hi = fmaxf(rmax_hi, fmaxf(s2[nt], s3[nt]));
             }
-            float m_new = fmaxf(m_val, score);
-            float alpha = (m_val == -FLT_MAX) ? 0.0f : __expf(m_val - m_new);
-            float p = __expf(score - m_new);
-            l_val = l_val * alpha + p;
-            float2 v0 = __bfloat1622float2(sv2[0]);
-            float2 v1 = __bfloat1622float2(sv2[1]);
-            o0 = fmaf(o0, alpha, p * v0.x);
-            o1 = fmaf(o1, alpha, p * v0.y);
-            o2 = fmaf(o2, alpha, p * v1.x);
-            o3 = fmaf(o3, alpha, p * v1.y);
-            m_val = m_new;
+        }
+        rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffff, rmax_lo, 1));
+        rmax_lo = fmaxf(rmax_lo, __shfl_xor_sync(0xffffffff, rmax_lo, 2));
+        rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffff, rmax_hi, 1));
+        rmax_hi = fmaxf(rmax_hi, __shfl_xor_sync(0xffffffff, rmax_hi, 2));
+
+        float m_new_lo = fmaxf(m_lo, rmax_lo);
+        float m_new_hi = fmaxf(m_hi, rmax_hi);
+        float alpha_lo = (rmax_lo == -FLT_MAX) ? 1.0f : ((m_lo == -FLT_MAX) ? 0.0f : exp2f(m_lo - m_new_lo));
+        float alpha_hi = (rmax_hi == -FLT_MAX) ? 1.0f : ((m_hi == -FLT_MAX) ? 0.0f : exp2f(m_hi - m_new_hi));
+
+        float p0[4], p1[4], p2[4], p3[4];
+        float rsum_lo = 0.0f, rsum_hi = 0.0f;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            p0[nt] = (s0[nt] == -FLT_MAX) ? 0.0f : exp2f(s0[nt] - m_new_lo);
+            p1[nt] = (s1[nt] == -FLT_MAX) ? 0.0f : exp2f(s1[nt] - m_new_lo);
+            p2[nt] = (s2[nt] == -FLT_MAX) ? 0.0f : exp2f(s2[nt] - m_new_hi);
+            p3[nt] = (s3[nt] == -FLT_MAX) ? 0.0f : exp2f(s3[nt] - m_new_hi);
+            rsum_lo += p0[nt] + p1[nt];
+            rsum_hi += p2[nt] + p3[nt];
+        }
+        rsum_lo += __shfl_xor_sync(0xffffffff, rsum_lo, 1);
+        rsum_lo += __shfl_xor_sync(0xffffffff, rsum_lo, 2);
+        rsum_hi += __shfl_xor_sync(0xffffffff, rsum_hi, 1);
+        rsum_hi += __shfl_xor_sync(0xffffffff, rsum_hi, 2);
+
+        l_lo = l_lo * alpha_lo + rsum_lo;
+        l_hi = l_hi * alpha_hi + rsum_hi;
+        m_lo = m_new_lo;
+        m_hi = m_new_hi;
+
+        #pragma unroll
+        for (int nt = 0; nt < N8_TILES; ++nt) {
+            o_acc[nt][0] *= alpha_lo; o_acc[nt][1] *= alpha_lo;
+            o_acc[nt][2] *= alpha_hi; o_acc[nt][3] *= alpha_hi;
+        }
+
+        // 3) O += P[16, 32] @ sV[32, 128] via ldmatrix.x4.trans + mma.m16n8k16
+        uint32_t pa0 = pack_bf16x2(p0[0], p1[0]), pa1 = pack_bf16x2(p2[0], p3[0]);
+        uint32_t pa2 = pack_bf16x2(p0[1], p1[1]), pa3 = pack_bf16x2(p2[1], p3[1]);
+        uint32_t pb0 = pack_bf16x2(p0[2], p1[2]), pb1 = pack_bf16x2(p2[2], p3[2]);
+        uint32_t pb2 = pack_bf16x2(p0[3], p1[3]), pb3 = pack_bf16x2(p2[3], p3[3]);
+
+        #pragma unroll
+        for (int nt = 0; nt < N8_TILES; ++nt) {
+            int v_ch = (d_base >> 3) + nt;
+            uint32_t b0, b1, b2, b3;
+            uint32_t vb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sV[lane][swz128(lane, v_ch)]));
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                         : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(vb_addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])
+                         : "r"(pa0), "r"(pa1), "r"(pa2), "r"(pa3), "r"(b0), "r"(b1));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                         : "+f"(o_acc[nt][0]), "+f"(o_acc[nt][1]), "+f"(o_acc[nt][2]), "+f"(o_acc[nt][3])
+                         : "r"(pb0), "r"(pb1), "r"(pb2), "r"(pb3), "r"(b2), "r"(b3));
         }
         __syncthreads();
     }
 
-    size_t o_base = (((size_t)tok * 24 + q_head) * num_splits + split_id) * 128 + lane * 4;
-    splitk_out[o_base + 0] = o0;
-    splitk_out[o_base + 1] = o1;
-    splitk_out[o_base + 2] = o2;
-    splitk_out[o_base + 3] = o3;
-    if (lane == 0) {
-        size_t l_base = (((size_t)tok * 24 + q_head) * num_splits + split_id) * 2;
-        splitk_lse[l_base + 0] = m_val;
-        splitk_lse[l_base + 1] = l_val;
-    }
+    // Store unnormalized o_acc and natural-log m_v + l_v (compatible with reduce_gate_sink_kernel!)
+    auto store_row = [&](int r, float m_v, float l_v, bool is_hi) {
+        if (r >= total_q_rows) return;
+        int qi = r / 3;
+        int gh = r - qi * 3;
+        int tok = b * q_len + qi;
+        int q_head = kv_head * 3 + gh;
+        size_t split_off = ((size_t)tok * 24 + q_head) * num_splits + split_id;
+        if (ds == 0 && t == 0) {
+            splitk_lse[split_off * 2 + 0] = (m_v == -FLT_MAX) ? -FLT_MAX : (m_v * LN2);
+            splitk_lse[split_off * 2 + 1] = l_v;
+        }
+        float* o_dst = splitk_out + split_off * 128;
+        #pragma unroll
+        for (int nt = 0; nt < N8_TILES; ++nt) {
+            int c0 = d_base + nt * 8 + 2 * t;
+            o_dst[c0]     = is_hi ? o_acc[nt][2] : o_acc[nt][0];
+            o_dst[c0 + 1] = is_hi ? o_acc[nt][3] : o_acc[nt][1];
+        }
+    };
+    store_row(r_lo, m_lo, l_lo, false);
+    store_row(r_hi, m_hi, l_hi, true);
 }
 
 // Split-K reduction + fused gate * sigmoid(lse - sink) -> BF16 [B * q_len, 3072]
@@ -1132,14 +1473,14 @@ void inkling2_attn_prefill_launch(
     cudaStream_t stream
 ) {
     if (B <= 0 || max_q_len <= 0) return;
-    dim3 grid((max_q_len + 15) / 16, Inkling2Config::NUM_Q_HEADS, B);
+    dim3 grid((max_q_len + 31) / 32, Inkling2Config::NUM_KV_HEADS, B);
     if (is_local) {
-        inkling2_attn_prefill_kernel<true><<<grid, 128, 0, stream>>>(
+        inkling2_attn_prefill_tc_kernel<true><<<grid, 192, 0, stream>>>(
             q, rel_bias, gate, gate_stride, sink, sink_stride,
             k_cache, v_cache, k_cur_bf16, v_cur_bf16,
             block_tables, state_slots, cu_seqlens, kv_lens, out, B, max_blocks_per_seq);
     } else {
-        inkling2_attn_prefill_kernel<false><<<grid, 128, 0, stream>>>(
+        inkling2_attn_prefill_tc_kernel<false><<<grid, 192, 0, stream>>>(
             q, rel_bias, gate, gate_stride, sink, sink_stride,
             k_cache, v_cache, nullptr, nullptr,
             block_tables, state_slots, cu_seqlens, kv_lens, out, B, max_blocks_per_seq);
@@ -1174,7 +1515,7 @@ void inkling2_attn_decode_launch(
     int eff_len = is_local ? min(max_seq_len_hint, Inkling2Config::SWA_WINDOW) : max_seq_len_hint;
     int num_splits = 1;
     if (eff_len > 256) {
-        int target_ctas = 70 * 2; // GA100 70 SMs x 2 waves
+        int target_ctas = (!is_local && eff_len >= 2048) ? (70 * 4) : (70 * 2);
         int base_ctas = B * Inkling2Config::NUM_KV_HEADS;
         int want = (target_ctas + base_ctas - 1) / base_ctas;
         int max_by_len = (eff_len + 63) / 64;
@@ -1182,15 +1523,26 @@ void inkling2_attn_decode_launch(
     }
 
     dim3 g_sk(num_splits, Inkling2Config::NUM_KV_HEADS, B);
-    int sk_threads = Inkling2Config::GQA_GROUP * q_len * 32; // 96 for q=1, 768 for q=8
-    if (is_local) {
-        inkling2_attn_decode_splitk_kernel<true><<<g_sk, sk_threads, 0, stream>>>(
-            q, rel_bias, k_cache, v_cache, k_cur_fp8, v_cur_fp8, block_tables, state_slots, seq_lens,
-            splitk_out, splitk_lse, B, q_len, max_blocks_per_seq, num_splits);
+    if (q_len <= 5) {
+        if (is_local) {
+            inkling2_attn_decode_tc_splitk_kernel<true, 1, 2><<<g_sk, 64, 0, stream>>>(
+                q, rel_bias, k_cache, v_cache, k_cur_fp8, v_cur_fp8, block_tables, state_slots, seq_lens,
+                splitk_out, splitk_lse, B, q_len, max_blocks_per_seq, num_splits);
+        } else {
+            inkling2_attn_decode_tc_splitk_kernel<false, 1, 2><<<g_sk, 64, 0, stream>>>(
+                q, rel_bias, k_cache, v_cache, nullptr, nullptr, block_tables, state_slots, seq_lens,
+                splitk_out, splitk_lse, B, q_len, max_blocks_per_seq, num_splits);
+        }
     } else {
-        inkling2_attn_decode_splitk_kernel<false><<<g_sk, sk_threads, 0, stream>>>(
-            q, rel_bias, k_cache, v_cache, nullptr, nullptr, block_tables, state_slots, seq_lens,
-            splitk_out, splitk_lse, B, q_len, max_blocks_per_seq, num_splits);
+        if (is_local) {
+            inkling2_attn_decode_tc_splitk_kernel<true, 2, 2><<<g_sk, 128, 0, stream>>>(
+                q, rel_bias, k_cache, v_cache, k_cur_fp8, v_cur_fp8, block_tables, state_slots, seq_lens,
+                splitk_out, splitk_lse, B, q_len, max_blocks_per_seq, num_splits);
+        } else {
+            inkling2_attn_decode_tc_splitk_kernel<false, 2, 2><<<g_sk, 128, 0, stream>>>(
+                q, rel_bias, k_cache, v_cache, nullptr, nullptr, block_tables, state_slots, seq_lens,
+                splitk_out, splitk_lse, B, q_len, max_blocks_per_seq, num_splits);
+        }
     }
     dim3 g_red(Inkling2Config::NUM_Q_HEADS, B * q_len);
     inkling2_attn_decode_reduce_gate_sink_kernel<<<g_red, 128, 0, stream>>>(

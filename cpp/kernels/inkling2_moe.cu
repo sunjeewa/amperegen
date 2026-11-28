@@ -21,16 +21,6 @@ __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
 }
 
-// 1-cycle PRMT exact E2M1 (2 nibbles in low byte of b) -> exact normal __half2 (used in prefill dequant)
-__device__ __forceinline__ __half2 e2m1_byte_to_half2(uint32_t b) {
-    constexpr uint32_t LUT_LO = 0x3E3C3800u;
-    constexpr uint32_t LUT_HI = 0x46444240u;
-    uint32_t sel = ((b & 0x07u) << 4) | ((b & 0x70u) << 8);
-    uint32_t bits = __byte_perm(LUT_LO, LUT_HI, sel)
-                  | ((b & 0x08u) << 12) | ((b & 0x80u) << 24);
-    return *reinterpret_cast<const __half2*>(&bits);
-}
-
 // Ultra-fast parallel 8-nibble E2M1 -> 4x exact IEEE FP16 __half2 (3.2x fewer INT32 ops!)
 // Every E2M1 nibble (sign, mag in 0..7) equals FP16(sign<<15 | mag<<9) * 2^14 bit-for-bit!
 // Output pairs match (0,4), (1,5), (2,6), (3,7) -> matches permuted 128-bit sX load!
@@ -780,6 +770,7 @@ __global__ void inkling2_moe_sum8_kernel(
 // ============================================================================
 // 4. Prefill Helpers: Dequant NVFP4 / MXFP8 expert -> BF16, Gather, SwiGLU, Scatter
 // ============================================================================
+// 100% 128B-coalesced NVFP4 -> BF16 expert dequant (1 thread = 8 nibbles -> 1 coalesced uint4 store!)
 __global__ void inkling2_dequant_nvfp4_expert_kernel(
     const uint8_t* __restrict__ w_packed,     // [N, K/2]
     const __nv_fp8_e4m3* __restrict__ w_scale,// [N, K/16]
@@ -788,29 +779,30 @@ __global__ void inkling2_dequant_nvfp4_expert_kernel(
     int N,
     int K
 ) {
-    int k_blks = K >> 4;
-    size_t total_blks = (size_t)N * k_blks;
+    size_t total_u32 = (size_t)N * (K >> 3); // K / 8 groups of 8 nibbles = 8 BF16 = 1 uint4!
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_blks) return;
+    if (idx >= total_u32) return;
 
-    float sc = fp8_e4m3_to_f32(__ldg(reinterpret_cast<const uint8_t*>(w_scale) + idx)) * outer_scale;
-    uint2 p = __ldg(reinterpret_cast<const uint2*>(w_packed) + idx);
-    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(out_bf16 + idx * 16);
+    float sc = fp8_e4m3_to_f32(__ldg(reinterpret_cast<const uint8_t*>(w_scale) + (idx >> 1))) * outer_scale;
+    uint32_t w = __ldg(reinterpret_cast<const uint32_t*>(w_packed) + idx);
 
-    auto write_u32 = [&](uint32_t w, __nv_bfloat162* d) {
-        float2 f0 = __half22float2(e2m1_byte_to_half2(w));
-        float2 f1 = __half22float2(e2m1_byte_to_half2(w >> 8));
-        float2 f2 = __half22float2(e2m1_byte_to_half2(w >> 16));
-        float2 f3 = __half22float2(e2m1_byte_to_half2(w >> 24));
-        d[0] = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
-        d[1] = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
-        d[2] = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
-        d[3] = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
-    };
-    write_u32(p.x, dst2);
-    write_u32(p.y, dst2 + 4);
+    __half2 h04, h15, h26, h37;
+    unpack_e2m1x8_to_h2x4(w, h04, h15, h26, h37);
+    float2 f04 = __half22float2(h04);
+    float2 f15 = __half22float2(h15);
+    float2 f26 = __half22float2(h26);
+    float2 f37 = __half22float2(h37);
+
+    uint4 out_u4;
+    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    dst2[0] = __floats2bfloat162_rn(f04.x * sc, f15.x * sc);
+    dst2[1] = __floats2bfloat162_rn(f26.x * sc, f37.x * sc);
+    dst2[2] = __floats2bfloat162_rn(f04.y * sc, f15.y * sc);
+    dst2[3] = __floats2bfloat162_rn(f26.y * sc, f37.y * sc);
+    reinterpret_cast<uint4*>(out_bf16)[idx] = out_u4;
 }
 
+// 100% 128B-coalesced MXFP8 -> BF16 expert dequant (1 thread = 8 FP8 -> 1 coalesced uint4 store!)
 __global__ void inkling2_dequant_mxfp8_expert_kernel(
     const __nv_fp8_e4m3* __restrict__ w_fp8, // [N, K]
     const uint8_t* __restrict__ w_scale,     // [N, K/32]
@@ -818,24 +810,28 @@ __global__ void inkling2_dequant_mxfp8_expert_kernel(
     int N,
     int K
 ) {
-    int k_hblks = K >> 4; // 16-byte chunks (uint4)
-    size_t total_hb = (size_t)N * k_hblks;
+    size_t total_g8 = (size_t)N * (K >> 3); // K / 8 groups of 8 FP8 = 8 BF16 = 1 uint4!
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_hb) return;
+    if (idx >= total_g8) return;
 
-    float sc = ue8m0_to_f32(w_scale[idx >> 1]);
-    uint4 v = reinterpret_cast<const uint4*>(w_fp8)[idx];
-    uint32_t ww[4] = {v.x, v.y, v.z, v.w};
-    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(out_bf16 + idx * 16);
-    #pragma unroll
-    for (int q = 0; q < 4; ++q) {
-        uint32_t w01, w23;
-        fp8x4_to_bf16x2_unit(ww[q], w01, w23);
-        float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w01));
-        float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w23));
-        dst2[2 * q] = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
-        dst2[2 * q + 1] = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
-    }
+    float sc = ue8m0_to_f32(__ldg(w_scale + (idx >> 2)));
+    uint2 v = __ldg(reinterpret_cast<const uint2*>(w_fp8) + idx);
+    uint32_t w01, w23, w45, w67;
+    fp8x4_to_bf16x2_unit(v.x, w01, w23);
+    fp8x4_to_bf16x2_unit(v.y, w45, w67);
+
+    float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w01));
+    float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w23));
+    float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w45));
+    float2 f3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w67));
+
+    uint4 out_u4;
+    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(&out_u4);
+    dst2[0] = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+    dst2[1] = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+    dst2[2] = __floats2bfloat162_rn(f2.x * sc, f2.y * sc);
+    dst2[3] = __floats2bfloat162_rn(f3.x * sc, f3.y * sc);
+    reinterpret_cast<uint4*>(out_bf16)[idx] = out_u4;
 }
 
 __global__ void inkling2_moe_gather_rows_kernel(
@@ -983,8 +979,8 @@ void inkling2_dequant_nvfp4_expert_launch(
     int K,
     cudaStream_t stream
 ) {
-    size_t total_blks = (size_t)N * (K >> 4);
-    int blocks = (int)((total_blks + 255) / 256);
+    size_t total_u32 = (size_t)N * (K >> 3);
+    int blocks = (int)((total_u32 + 255) / 256);
     inkling2_dequant_nvfp4_expert_kernel<<<blocks, 256, 0, stream>>>(
         w_packed, w_scale, outer_scale, out_bf16, N, K);
 }
@@ -997,8 +993,8 @@ void inkling2_dequant_mxfp8_expert_launch(
     int K,
     cudaStream_t stream
 ) {
-    size_t total_hb = (size_t)N * (K >> 4);
-    int blocks = (int)((total_hb + 255) / 256);
+    size_t total_g8 = (size_t)N * (K >> 3);
+    int blocks = (int)((total_g8 + 255) / 256);
     inkling2_dequant_mxfp8_expert_kernel<<<blocks, 256, 0, stream>>>(
         w_fp8, w_scale, out_bf16, N, K);
 }
