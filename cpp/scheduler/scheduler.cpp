@@ -64,7 +64,12 @@ void Scheduler::init(const EngineConfig& config) {
             size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
             bool compact_vram = (total_b < (48ULL * 1024 * 1024 * 1024));
-            if (compact_vram) {
+            bool ultra_compact = (total_b < (28ULL * 1024 * 1024 * 1024));
+            if (ultra_compact) {
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 1024) cfg.chunked_prefill_size = 1024;
+                if (!cfg.explicit_max_running && cfg.max_running_requests > 2) cfg.max_running_requests = 2;
+                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 2) cfg.prefix_cache_slots = 2;
+            } else if (compact_vram) {
                 if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) cfg.chunked_prefill_size = 2048;
                 if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
                 if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 4) cfg.prefix_cache_slots = 4;
@@ -82,7 +87,7 @@ void Scheduler::init(const EngineConfig& config) {
             size_t bytes_per_slot = swa_per_slot + sconv_per_slot + mtp_per_slot + logits_per_slot;
             size_t ws_est = (size_t)cfg.chunked_prefill_size * 262144ULL + (384ULL * 1024 * 1024);
             size_t mtp_fixed = enable_inkling2_mtp_ ? (960ULL * 1024 * 1024) : 0;
-            size_t headroom_b = compact_vram ? (1536ULL * 1024 * 1024) : (2048ULL * 1024 * 1024);
+            size_t headroom_b = ultra_compact ? (1024ULL * 1024 * 1024) : (compact_vram ? (1536ULL * 1024 * 1024) : (2048ULL * 1024 * 1024));
             size_t base_fixed = ws_est + mtp_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
 
@@ -117,7 +122,6 @@ void Scheduler::init(const EngineConfig& config) {
 
         int active_slots = cfg.max_running_requests + 2;
         int max_slots = active_slots + cfg.prefix_cache_slots;
-        max_blocks_per_seq_ = (cfg.context_length + Inkling2Config::KV_BLOCK_SIZE - 1) / Inkling2Config::KV_BLOCK_SIZE + 8;
 
         // Share --kv-pool-gb across 8 target global KV layers + 1 MTP global KV layer (9 total)
         size_t target_kv_bytes = enable_inkling2_mtp_ ? (cfg.kv_pool_bytes * 8 / 9) : cfg.kv_pool_bytes;
@@ -148,7 +152,12 @@ void Scheduler::init(const EngineConfig& config) {
             size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
             bool compact_vram = (total_b < (48ULL * 1024 * 1024 * 1024));
-            if (compact_vram) {
+            bool ultra_compact = (total_b < (28ULL * 1024 * 1024 * 1024));
+            if (ultra_compact) {
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 1024) cfg.chunked_prefill_size = 1024;
+                if (!cfg.explicit_max_running && cfg.max_running_requests > 2) cfg.max_running_requests = 2;
+                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 2) cfg.prefix_cache_slots = 2;
+            } else if (compact_vram) {
                 if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) cfg.chunked_prefill_size = 2048;
                 if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
                 if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 4) cfg.prefix_cache_slots = 4;
@@ -167,7 +176,7 @@ void Scheduler::init(const EngineConfig& config) {
             size_t ver_est = (size_t)cfg.max_running_requests * cfg.block_size * Qwen35Config::NUM_GDN_LAYERS * 82112ULL +
                              (32ULL * 1024 * 1024);
             size_t draft_fixed = cfg.enable_dflash ? (2600ULL * 1024 * 1024) : 0;
-            size_t headroom_b = compact_vram ? (1536ULL * 1024 * 1024) : (2048ULL * 1024 * 1024);
+            size_t headroom_b = ultra_compact ? (1024ULL * 1024 * 1024) : (compact_vram ? (1536ULL * 1024 * 1024) : (2048ULL * 1024 * 1024));
             size_t base_fixed = ws_est + ver_est + draft_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
 
@@ -202,7 +211,6 @@ void Scheduler::init(const EngineConfig& config) {
 
         int active_slots = cfg.max_running_requests + 2;
         int max_slots = active_slots + cfg.prefix_cache_slots;
-        max_blocks_per_seq_ = (cfg.context_length + Qwen35Config::KV_BLOCK_SIZE - 1) / Qwen35Config::KV_BLOCK_SIZE + 8;
 
         target.init_workspace_and_pools(
             cfg.chunked_prefill_size,
@@ -219,6 +227,13 @@ void Scheduler::init(const EngineConfig& config) {
     const int num_kv_blocks = active_num_kv_blocks();
     const int max_slots = cfg.max_running_requests + 2 + cfg.prefix_cache_slots;
     const int vocab_sz = active_vocab_size();
+    const int physical_max_ctx = std::max(64, num_kv_blocks * active_kv_block_size() - cfg.block_size);
+    if (cfg.context_length > physical_max_ctx) {
+        fprintf(stderr, "[scheduler] Clamping context_length %d -> %d to match KV pool capacity (%d blocks)\n",
+                cfg.context_length, physical_max_ctx, num_kv_blocks);
+        cfg.context_length = physical_max_ctx;
+    }
+    max_blocks_per_seq_ = (cfg.context_length + active_kv_block_size() - 1) / active_kv_block_size() + 8;
 
     // Initialize refcounted KV blocks & state slots free lists
     free_kv_blocks_.resize(num_kv_blocks);
@@ -707,8 +722,20 @@ void Scheduler::admit_waiting() {
         PrefixCheckpoint* cp = match_prefix(req->prompt_ids);
         uint64_t cp_id = cp ? cp->id : 0;
         int matched_len = cp ? (int)cp->tokens.size() : 0;
-        int shared_full = matched_len / Qwen35Config::KV_BLOCK_SIZE;
-        int total_needed_blocks = ((int)req->prompt_ids.size() + cfg.block_size + Qwen35Config::KV_BLOCK_SIZE - 1) / Qwen35Config::KV_BLOCK_SIZE;
+        const int kv_blk_sz = active_kv_block_size();
+        int shared_full = matched_len / kv_blk_sz;
+        int total_needed_blocks = ((int)req->prompt_ids.size() + cfg.block_size + kv_blk_sz - 1) / kv_blk_sz;
+        if (total_needed_blocks > active_num_kv_blocks()) {
+            std::lock_guard<std::mutex> lk(q_mu_);
+            if (!waiting_.empty() && waiting_.front() == req) {
+                waiting_.pop_front();
+                metrics.waiting_requests.store((int)waiting_.size());
+            }
+            fprintf(stderr, "[scheduler] Rejecting req=#%llu: prompt needs %d KV blocks > pool total %d\n",
+                    (unsigned long long)req->id, total_needed_blocks, active_num_kv_blocks());
+            req->push_finish("length");
+            continue;
+        }
         int new_blocks_needed = std::max(0, total_needed_blocks - shared_full);
 
         // Evict LRU checkpoints (excluding our matched cp!) if needed for state slot or KV blocks
