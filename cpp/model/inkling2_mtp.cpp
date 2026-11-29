@@ -1,4 +1,5 @@
 #include "model/inkling2_mtp.hpp"
+#include "kernels/bf16_gemm.cuh"
 #include "kernels/inkling2_kernels.cuh"
 #include "kernels/kernels.cuh"
 #include "loader/safetensors.hpp"
@@ -23,8 +24,8 @@ void gemm_bf16_tn_mtp(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if (M <= 8 && (K & 255) == 0) {
-        inkling2_bf16_gemv_tn_launch(A, B, C, nullptr, M, N, K, stream);
+    if (M <= 16 && (K & 63) == 0) {
+        bf16_tc_gemm_tn_launch(A, B, C, nullptr, M, N, K, stream);
         return;
     }
     CUBLAS_CHECK(cublasSetStream(cublas, stream));

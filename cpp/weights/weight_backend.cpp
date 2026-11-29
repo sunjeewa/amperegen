@@ -1,4 +1,5 @@
 #include "weights/weight_backend.hpp"
+#include "kernels/bf16_gemm.cuh"
 #include "loader/model_loader.hpp"
 #include "runtime/cuda_utils.cuh"
 
@@ -111,6 +112,14 @@ void launch_bf16_linear(
     bool accumulate
 ) {
     if (M == 0) return;
+    // Use custom sm_80 BF16 TC GEMM where it beats cuBLAS (small/medium N like in_proj_ba/W_o/conv,
+    // non-256-aligned K, or gate_up); leave huge 256-aligned lm_head/down (K>=4096) to cuBLAS SASS!
+    bool huge_cublas_sweetspot = (N >= 65536 && K >= 4096 && (K & 255) == 0) ||
+                                 (N >= 4096 && K >= 16384 && (K & 255) == 0);
+    if (M <= 16 && (K & 63) == 0 && N >= 32 && !huge_cublas_sweetspot) {
+        bf16_tc_gemm_tn_launch(X, W, Y, nullptr, M, N, K, stream, accumulate, 0.0f, 1);
+        return;
+    }
     CUBLAS_CHECK(cublasSetStream(cublas, stream));
     float alpha = 1.0f;
     float beta = accumulate ? 1.0f : 0.0f;

@@ -17,8 +17,6 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
 }
 
 __device__ __forceinline__ float block_reduce_sum_256(float v, float* smem_warp) {
-    // smem_warp has 9 floats: [0..7] hold warp partials, [8] holds broadcast total!
-    // Separating [8] from [0..7] eliminates any WAR race across consecutive calls without extra barriers.
     int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     v = warp_reduce_sum(v);
@@ -31,6 +29,26 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* smem_warp)
     }
     __syncthreads();
     return smem_warp[8];
+}
+
+// Single-barrier reduction of K <= 6 values across 256 threads (cuts __syncthreads() by Kx!)
+template <int K>
+__device__ __forceinline__ void block_reduce_sum_256_multi(const float* in, float* out, float (*smem)[8]) {
+    int wid = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        float v = warp_reduce_sum(in[k]);
+        if (lane == 0) smem[k][wid] = v;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int k = 0; k < K; ++k) {
+        float s = smem[k][0] + smem[k][1] + smem[k][2] + smem[k][3] +
+                  smem[k][4] + smem[k][5] + smem[k][6] + smem[k][7];
+        out[k] = s;
+    }
+    __syncthreads();
 }
 
 // ============================================================================
@@ -146,14 +164,13 @@ __global__ void inkling2_attn_res_kernel(
     float xv[M][EPT];
     float inv_rms[M];
     float scores[R][M];
-    __shared__ float sw[9];
+    __shared__ float sw_multi[R + 1][8];
 
     #pragma unroll
     for (int s = 0; s < M; ++s) {
-        float sq = 0.0f;
-        float dot[R];
+        float red_in[R + 1];
         #pragma unroll
-        for (int r = 0; r < R; ++r) dot[r] = 0.0f;
+        for (int k = 0; k < R + 1; ++k) red_in[k] = 0.0f;
 
         #pragma unroll
         for (int i = 0; i < EPT; ++i) {
@@ -170,17 +187,19 @@ __global__ void inkling2_attn_res_kernel(
                 v = srcs.p[s][off];
             }
             xv[s][i] = v;
-            sq += v * v;
+            red_in[0] += v * v;
             #pragma unroll
             for (int r = 0; r < R; ++r) {
-                dot[r] += v * qv[r][i];
+                red_in[1 + r] += v * qv[r][i];
             }
         }
-        float ir = rsqrtf(block_reduce_sum_256(sq, sw) * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
+        float red_out[R + 1];
+        block_reduce_sum_256_multi<R + 1>(red_in, red_out, sw_multi);
+        float ir = rsqrtf(red_out[0] * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
         inv_rms[s] = ir;
         #pragma unroll
         for (int r = 0; r < R; ++r) {
-            scores[r][s] = block_reduce_sum_256(dot[r], sw) * ir;
+            scores[r][s] = red_out[1 + r] * ir;
         }
     }
 
@@ -219,7 +238,10 @@ __global__ void inkling2_attn_res_kernel(
         }
 
         if constexpr (FUSE_NORM) {
-            float out_ir = rsqrtf(block_reduce_sum_256(acc_sq, sw) * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
+            float out_sq_arr[1] = {acc_sq};
+            float out_sq_res[1];
+            block_reduce_sum_256_multi<1>(out_sq_arr, out_sq_res, sw_multi);
+            float out_ir = rsqrtf(out_sq_res[0] * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
             const __nv_bfloat16* nw = norm_w.w[r];
             __nv_bfloat16* dst = out_bf16 + ((size_t)r * T + t) * D;
             #pragma unroll
@@ -233,6 +255,178 @@ __global__ void inkling2_attn_res_kernel(
             for (int i = 0; i < EPT; ++i) {
                 int c = tid + i * 256;
                 dst[c] = acc[i];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Fused Cross-Pass Pre-Controller: AttnRes(dest) + AttnRes(bank) + CtrlNormConcat
+// Collapses 3 launches -> 1 launch (saves 96 launches/step across 48 cross-pass calls!)
+// ============================================================================
+template <int M_DEST, int R_DEST, int NUM_M, bool HAS_ADDEND, bool HAS_REPLACE>
+__global__ void inkling2_attn_res_bank_concat_kernel(
+    SourcePtrs5 dest_srcs,
+    const __nv_bfloat16* __restrict__ last_addend,
+    const __nv_bfloat16* __restrict__ last_replace,
+    const float* __restrict__ dest_q,     // [R_DEST, 2304]
+    const float* __restrict__ bank0,      // [T, 2304]
+    const float* __restrict__ bank1,      // [T, 2304]
+    const float* __restrict__ bank_q,     // [NUM_M, 2304]
+    float* __restrict__ dest_out_fp32,    // [R_DEST, T, 2304]
+    float* __restrict__ msg_out_fp32,     // [NUM_M, T, 2304]
+    __nv_bfloat16* __restrict__ ctrl_cat, // [NUM_M, T, 4608]
+    int T
+) {
+    constexpr int D = Inkling2Config::HIDDEN_SIZE; // 2304 = 256 * 9
+    constexpr int EPT = D / 256;
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+
+    __shared__ float sw[6][8];
+
+    // --- Part A: Dest AttnRes (M_DEST sources, R_DEST queries -> 1 or 3) ---
+    float dest_vals[R_DEST][EPT];
+    float dest_ir[R_DEST];
+    {
+        float xv[M_DEST][EPT];
+        float inv_rms[M_DEST];
+        float scores[R_DEST][M_DEST];
+        #pragma unroll
+        for (int s = 0; s < M_DEST; ++s) {
+            float red_in[R_DEST + 1];
+            #pragma unroll
+            for (int k = 0; k < R_DEST + 1; ++k) red_in[k] = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                int c = tid + i * 256;
+                size_t off = (size_t)t * D + c;
+                float v;
+                if constexpr (HAS_REPLACE) {
+                    v = (s == M_DEST - 1) ? __bfloat162float(last_replace[off]) : dest_srcs.p[s][off];
+                } else if constexpr (HAS_ADDEND) {
+                    v = dest_srcs.p[s][off];
+                    if (s == M_DEST - 1) v += __bfloat162float(last_addend[off]);
+                } else {
+                    v = dest_srcs.p[s][off];
+                }
+                xv[s][i] = v;
+                red_in[0] += v * v;
+                #pragma unroll
+                for (int r = 0; r < R_DEST; ++r) {
+                    red_in[1 + r] += v * dest_q[(size_t)r * D + c];
+                }
+            }
+            float red_out[R_DEST + 1];
+            block_reduce_sum_256_multi<R_DEST + 1>(red_in, red_out, sw);
+            float ir = rsqrtf(red_out[0] * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
+            inv_rms[s] = ir;
+            #pragma unroll
+            for (int r = 0; r < R_DEST; ++r) scores[r][s] = red_out[1 + r] * ir;
+        }
+
+        float dsq[R_DEST];
+        #pragma unroll
+        for (int r = 0; r < R_DEST; ++r) {
+            float mx = scores[r][0];
+            #pragma unroll
+            for (int s = 1; s < M_DEST; ++s) mx = fmaxf(mx, scores[r][s]);
+            float ex[M_DEST];
+            float sum_e = 0.0f;
+            #pragma unroll
+            for (int s = 0; s < M_DEST; ++s) { ex[s] = expf(scores[r][s] - mx); sum_e += ex[s]; }
+            float inv_e = 1.0f / sum_e;
+            float w_eff[M_DEST];
+            #pragma unroll
+            for (int s = 0; s < M_DEST; ++s) w_eff[s] = (ex[s] * inv_e) * inv_rms[s];
+
+            float sq = 0.0f;
+            float* dst = dest_out_fp32 + ((size_t)r * T + t) * D;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                float a = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < M_DEST; ++s) a += w_eff[s] * xv[s][i];
+                dest_vals[r][i] = a;
+                dst[tid + i * 256] = a;
+                sq += a * a;
+            }
+            dsq[r] = sq;
+        }
+        float dsq_out[R_DEST];
+        block_reduce_sum_256_multi<R_DEST>(dsq, dsq_out, sw);
+        #pragma unroll
+        for (int r = 0; r < R_DEST; ++r) {
+            dest_ir[r] = rsqrtf(dsq_out[r] * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
+        }
+    }
+
+    // --- Part B: Bank AttnRes (2 sources, NUM_M queries) + fused norm-concat write ---
+    {
+        float bv[2][EPT];
+        float b_ir[2];
+        float scores[NUM_M][2];
+        const float* bptrs[2] = {bank0, bank1};
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            float red_in[NUM_M + 1];
+            #pragma unroll
+            for (int k = 0; k < NUM_M + 1; ++k) red_in[k] = 0.0f;
+            const float* bp = bptrs[s] + (size_t)t * D;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                int c = tid + i * 256;
+                float v = bp[c];
+                bv[s][i] = v;
+                red_in[0] += v * v;
+                #pragma unroll
+                for (int m = 0; m < NUM_M; ++m) {
+                    red_in[1 + m] += v * bank_q[(size_t)m * D + c];
+                }
+            }
+            float red_out[NUM_M + 1];
+            block_reduce_sum_256_multi<NUM_M + 1>(red_in, red_out, sw);
+            float ir = rsqrtf(red_out[0] * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
+            b_ir[s] = ir;
+            #pragma unroll
+            for (int m = 0; m < NUM_M; ++m) scores[m][s] = red_out[1 + m] * ir;
+        }
+
+        float msg_vals[NUM_M][EPT];
+        float msq[NUM_M];
+        #pragma unroll
+        for (int m = 0; m < NUM_M; ++m) {
+            float mx = fmaxf(scores[m][0], scores[m][1]);
+            float e0 = expf(scores[m][0] - mx);
+            float e1 = expf(scores[m][1] - mx);
+            float inv_e = 1.0f / (e0 + e1);
+            float w0 = (e0 * inv_e) * b_ir[0];
+            float w1 = (e1 * inv_e) * b_ir[1];
+            float sq = 0.0f;
+            float* mdst = msg_out_fp32 + ((size_t)m * T + t) * D;
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                float a = w0 * bv[0][i] + w1 * bv[1][i];
+                msg_vals[m][i] = a;
+                mdst[tid + i * 256] = a;
+                sq += a * a;
+            }
+            msq[m] = sq;
+        }
+        float msq_out[NUM_M];
+        block_reduce_sum_256_multi<NUM_M>(msq, msq_out, sw);
+        #pragma unroll
+        for (int m = 0; m < NUM_M; ++m) {
+            float mir = rsqrtf(msq_out[m] * (1.0f / (float)D) + Inkling2Config::RMS_NORM_EPS);
+            int dr = (R_DEST == 1) ? 0 : m;
+            float dir = dest_ir[dr];
+            __nv_bfloat16* cat_dst = ctrl_cat + ((size_t)m * T + t) * (2 * D);
+            #pragma unroll
+            for (int i = 0; i < EPT; ++i) {
+                int c = tid + i * 256;
+                cat_dst[c]     = __float2bfloat16(dest_vals[dr][i] * dir);
+                cat_dst[D + c] = __float2bfloat16(msg_vals[m][i] * mir);
             }
         }
     }
@@ -283,8 +477,9 @@ __global__ void inkling2_ctrl_norm_concat_kernel(
 }
 
 // ============================================================================
-// Cross-pass controller Step 2 (parallelized across 2304 cols -> high SM utilization!)
-// Stage 2a: 18 CTAs x 128 threads/CTA per (t, m) compute gain/forget dots & mix -> msg in-place!
+// Cross-pass controller Step 2 (coalesced 8-lane quarter-warp per col, tiled over T!)
+// Reads gain_w & forget_w [2304, 64] ONCE per <=16 tokens with 100% coalesced 128B loads!
+// Stage 2a: Grid (144, num_m, ceil(T/16)), Block 128 (16 cols/CTA) -> mix in-place into msg!
 // Stage 2b: 1 CTA per (t, m) applies RMSNorm -> out_bf16!
 // ============================================================================
 __global__ void inkling2_ctrl_mix_parallel_kernel(
@@ -297,44 +492,63 @@ __global__ void inkling2_ctrl_mix_parallel_kernel(
     int num_m,
     int T
 ) {
-    constexpr int D = Inkling2Config::HIDDEN_SIZE; // 2304 = 18 * 128
-    constexpr int R = Inkling2Config::GATE_RANK;   // 64
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    int t = blockIdx.y;
-    int m = blockIdx.z;
-    if (c >= D || t >= T || m >= num_m) return;
+    constexpr int D = Inkling2Config::HIDDEN_SIZE; // 2304 = 144 * 16
+    constexpr int R = Inkling2Config::GATE_RANK;   // 64 = 8 * 8
+    const int tid = threadIdx.x;
+    const int qw = tid >> 3;    // 0..15 (16 output cols per CTA)
+    const int qlane = tid & 7;  // 0..7  (8 lanes x 8 BF16s = 64 = 128B coalesced!)
+    const int c = blockIdx.x * 16 + qw;
+    const int m = blockIdx.y;
+    const int t_base = blockIdx.z * 16;
+    const int t_cnt = min(16, T - t_base);
+    if (c >= D || m >= num_m || t_cnt <= 0) return;
 
-    __shared__ float sh_h[R];
-    if (threadIdx.x < R) {
-        sh_h[threadIdx.x] = __bfloat162float(h_rank[((size_t)m * T + t) * R + threadIdx.x]);
+    __shared__ __nv_bfloat16 sH[16][R];
+    const int total_vec = t_cnt * 8; // 8 uint4s per token
+    if (tid < total_vec) {
+        int ti = tid >> 3;
+        int k8 = (tid & 7) << 3;
+        *reinterpret_cast<uint4*>(&sH[ti][k8]) =
+            *reinterpret_cast<const uint4*>(&h_rank[((size_t)m * T + (t_base + ti)) * R + k8]);
     }
     __syncthreads();
 
-    const uint4* gr4 = reinterpret_cast<const uint4*>(gain_w + ((size_t)m * D + c) * R);
-    const uint4* fr4 = reinterpret_cast<const uint4*>(forget_w + ((size_t)m * D + c) * R);
-    float g_acc = 0.0f;
-    float f_acc = 0.0f;
+    uint4 gv = __ldg(reinterpret_cast<const uint4*>(gain_w + ((size_t)m * D + c) * R) + qlane);
+    uint4 fv = __ldg(reinterpret_cast<const uint4*>(forget_w + ((size_t)m * D + c) * R) + qlane);
+    const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+    const __nv_bfloat162* f2 = reinterpret_cast<const __nv_bfloat162*>(&fv);
+    float2 gf[4], ff[4];
     #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        uint4 gv = __ldg(gr4 + k);
-        uint4 fv = __ldg(fr4 + k);
-        const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
-        const __nv_bfloat162* f2 = reinterpret_cast<const __nv_bfloat162*>(&fv);
-        int base = k * 8;
+    for (int u = 0; u < 4; ++u) {
+        gf[u] = __bfloat1622float2(g2[u]);
+        ff[u] = __bfloat1622float2(f2[u]);
+    }
+
+    const int k_off = qlane * 8;
+    for (int ti = 0; ti < t_cnt; ++ti) {
+        uint4 hv = *reinterpret_cast<const uint4*>(&sH[ti][k_off]);
+        const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        float g_acc = 0.0f;
+        float f_acc = 0.0f;
         #pragma unroll
         for (int u = 0; u < 4; ++u) {
-            float2 gf = __bfloat1622float2(g2[u]);
-            float2 ff = __bfloat1622float2(f2[u]);
-            float h0 = sh_h[base + 2 * u];
-            float h1 = sh_h[base + 2 * u + 1];
-            g_acc = fmaf(gf.x, h0, fmaf(gf.y, h1, g_acc));
-            f_acc = fmaf(ff.x, h0, fmaf(ff.y, h1, f_acc));
+            float2 hf = __bfloat1622float2(h2[u]);
+            g_acc = fmaf(gf[u].x, hf.x, fmaf(gf[u].y, hf.y, g_acc));
+            f_acc = fmaf(ff[u].x, hf.x, fmaf(ff[u].y, hf.y, f_acc));
+        }
+        #pragma unroll
+        for (int s = 4; s >= 1; s >>= 1) {
+            g_acc += __shfl_xor_sync(0xFFFFFFFFu, g_acc, s);
+            f_acc += __shfl_xor_sync(0xFFFFFFFFu, f_acc, s);
+        }
+        if (qlane == 0) {
+            int t = t_base + ti;
+            float d_val = dest[(size_t)m * dest_stride_elems + (size_t)t * D + c];
+            size_t m_idx = ((size_t)m * T + t) * D + c;
+            float m_val = msg_inout[m_idx];
+            msg_inout[m_idx] = (1.0f - tanhf(f_acc)) * d_val + tanhf(g_acc) * m_val;
         }
     }
-    float d_val = dest[(size_t)m * dest_stride_elems + (size_t)t * D + c];
-    size_t m_idx = ((size_t)m * T + t) * D + c;
-    float m_val = msg_inout[m_idx];
-    msg_inout[m_idx] = (1.0f - tanhf(f_acc)) * d_val + tanhf(g_acc) * m_val;
 }
 
 __global__ void inkling2_ctrl_post_rmsnorm_kernel(
@@ -541,6 +755,82 @@ void inkling2_ctrl_norm_concat_launch(
     inkling2_ctrl_norm_concat_kernel<<<grid, 256, 0, stream>>>(dest, dest_stride_elems, msg, out_bf16, num_m, T);
 }
 
+namespace {
+template <int M_DEST, int R_DEST, int NUM_M>
+void dispatch_bank_concat_m(
+    SourcePtrs5 srcs,
+    const __nv_bfloat16* addend,
+    const __nv_bfloat16* replace,
+    const float* dest_q,
+    const float* bank0,
+    const float* bank1,
+    const float* bank_q,
+    float* dest_out,
+    float* msg_out,
+    __nv_bfloat16* ctrl_cat,
+    int T,
+    cudaStream_t stream
+) {
+    if (replace != nullptr) {
+        inkling2_attn_res_bank_concat_kernel<M_DEST, R_DEST, NUM_M, false, true><<<T, 256, 0, stream>>>(
+            srcs, nullptr, replace, dest_q, bank0, bank1, bank_q, dest_out, msg_out, ctrl_cat, T);
+    } else if (addend != nullptr) {
+        inkling2_attn_res_bank_concat_kernel<M_DEST, R_DEST, NUM_M, true, false><<<T, 256, 0, stream>>>(
+            srcs, addend, nullptr, dest_q, bank0, bank1, bank_q, dest_out, msg_out, ctrl_cat, T);
+    } else {
+        inkling2_attn_res_bank_concat_kernel<M_DEST, R_DEST, NUM_M, false, false><<<T, 256, 0, stream>>>(
+            srcs, nullptr, nullptr, dest_q, bank0, bank1, bank_q, dest_out, msg_out, ctrl_cat, T);
+    }
+}
+} // namespace
+
+void inkling2_attn_res_bank_ctrl_concat_launch(
+    const float* const* h_dest_sources,
+    int M_dest,
+    const __nv_bfloat16* last_addend_bf16,
+    const __nv_bfloat16* last_replace_bf16,
+    const float* dest_queries,
+    int num_dest_queries,
+    const float* bank0,
+    const float* bank1,
+    const float* bank_queries,
+    int num_m,
+    float* dest_out_fp32,
+    float* msg_out_fp32,
+    __nv_bfloat16* ctrl_cat_bf16,
+    int T,
+    cudaStream_t stream
+) {
+    if (T <= 0 || M_dest <= 0 || M_dest > 5) return;
+    SourcePtrs5 srcs{};
+    for (int i = 0; i < M_dest; ++i) srcs.p[i] = h_dest_sources[i];
+    if (num_dest_queries == 1 && num_m == 1) {
+        switch (M_dest) {
+            case 2: dispatch_bank_concat_m<2, 1, 1>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 3: dispatch_bank_concat_m<3, 1, 1>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 4: dispatch_bank_concat_m<4, 1, 1>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 5: dispatch_bank_concat_m<5, 1, 1>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            default: dispatch_bank_concat_m<1, 1, 1>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+        }
+    } else if (num_dest_queries == 1 && num_m == 3) {
+        switch (M_dest) {
+            case 2: dispatch_bank_concat_m<2, 1, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 3: dispatch_bank_concat_m<3, 1, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 4: dispatch_bank_concat_m<4, 1, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 5: dispatch_bank_concat_m<5, 1, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            default: dispatch_bank_concat_m<1, 1, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+        }
+    } else if (num_dest_queries == 3 && num_m == 3) {
+        switch (M_dest) {
+            case 2: dispatch_bank_concat_m<2, 3, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 3: dispatch_bank_concat_m<3, 3, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 4: dispatch_bank_concat_m<4, 3, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            case 5: dispatch_bank_concat_m<5, 3, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+            default: dispatch_bank_concat_m<1, 3, 3>(srcs, last_addend_bf16, last_replace_bf16, dest_queries, bank0, bank1, bank_queries, dest_out_fp32, msg_out_fp32, ctrl_cat_bf16, T, stream); break;
+        }
+    }
+}
+
 void inkling2_ctrl_mix_norm_launch(
     const __nv_bfloat16* h_rank,
     const __nv_bfloat16* gain_w,
@@ -559,7 +849,7 @@ void inkling2_ctrl_mix_norm_launch(
     for (int m = 0; m < num_m; ++m) nw.w[m] = h_norm_w[m];
     // msg points to scratch buffer ws.loop_msg_tmp which is safe to overwrite in-place!
     float* msg_mut = const_cast<float*>(msg);
-    dim3 g_mix((Inkling2Config::HIDDEN_SIZE + 127) / 128, T, num_m);
+    dim3 g_mix((Inkling2Config::HIDDEN_SIZE + 15) / 16, num_m, (T + 15) / 16);
     inkling2_ctrl_mix_parallel_kernel<<<g_mix, 128, 0, stream>>>(
         h_rank, gain_w, forget_w, dest, dest_stride_elems, msg_mut, num_m, T);
     dim3 g_norm(T, num_m);

@@ -1,4 +1,5 @@
 #include "model/inkling2_model.hpp"
+#include "kernels/bf16_gemm.cuh"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -7,6 +8,7 @@ namespace amperegen {
 
 void Inkling2Model::init_context() {
     ctx.init();
+    bf16_gemm_ensure_scratch();
 }
 
 void Inkling2Model::init_workspace_and_pools(
@@ -286,8 +288,8 @@ void Inkling2Model::gemm_bf16_tn(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if (M <= 8 && (K & 255) == 0) {
-        inkling2_bf16_gemv_tn_launch(A, B, C, nullptr, M, N, K, stream);
+    if (M <= 16 && (K & 63) == 0) {
+        bf16_tc_gemm_tn_launch(A, B, C, nullptr, M, N, K, stream);
         return;
     }
     CUBLAS_CHECK(cublasSetStream(ctx.cublas, stream));
@@ -332,8 +334,8 @@ void Inkling2Model::gemm_bf16_tn_f32(
     cudaStream_t stream
 ) {
     if (M <= 0 || N <= 0 || K <= 0) return;
-    if (M <= 8 && (K & 255) == 0) {
-        inkling2_bf16_gemv_tn_launch(A, B, nullptr, C, M, N, K, stream);
+    if (M <= 16 && (K & 63) == 0) {
+        bf16_tc_gemm_tn_launch(A, B, nullptr, C, M, N, K, stream);
         return;
     }
     CUBLAS_CHECK(cublasSetStream(ctx.cublas, stream));
@@ -363,7 +365,7 @@ void Inkling2Model::run_moe(int phys_layer, int T, bool force_decode_path, cudaS
         CUDA_CHECK(cudaEventRecord(ev0, stream));
     }
 
-    // 1) Router logits [T, 128] FP32 + top-8 selection & logsigmoid renorm
+    // 1) Router logits [T, 128] FP32 (single-launch Warp-K BF16 TC GEMM for T <= 16) + top-8 selection
     gemm_bf16_tn_f32(ws.mlp_in, lw.gate_weight, ws.router_logits, T, E, H, stream);
     inkling2_moe_route_topk8_launch(ws.router_logits, lw.gate_bias, ws.topk_ids, ws.topk_weights, T, stream);
     if (prof) CUDA_CHECK(cudaEventRecord(ev1, stream));
@@ -550,28 +552,29 @@ void Inkling2Model::run_visit(
         }
     } else {
         // Cross-pass loop (pass 1 & 2, layers 6..17):
-        // Step A: AttnRes -> FP32 dest(s) into ws.attn_res_tmp
+        // Fused AttnRes(dest) + AttnRes(bank) + CtrlNormConcat -> 1 launch instead of 3!
         int nq = is_local ? 1 : 3;
-        inkling2_attn_res_launch(
+        int ci = phys_layer - Inkling2Config::CORE_START;
+        int dest_stride = is_local ? 0 : (total_T * H);
+        inkling2_attn_res_bank_ctrl_concat_launch(
             ar_srcs, M_attn, nullptr, nullptr,
             weights.attn_res_attn_q[phys_layer - 1], nq,
-            ws.attn_res_tmp, nullptr, nullptr, total_T, stream);
-        // Step B: Cross-pass messages from bank_buf[0..1] using loop_queries[core_idx, 0..2]
-        int ci = phys_layer - Inkling2Config::CORE_START;
-        const float* bank_srcs[2] = {ws.bank_buf[0], ws.bank_buf[1]};
-        inkling2_attn_res_launch(
-            bank_srcs, 2, nullptr, nullptr,
+            ws.bank_buf[0], ws.bank_buf[1],
             weights.loop_queries + ((size_t)ci * 4 + 0) * H, 3,
-            ws.loop_msg_tmp, nullptr, nullptr, total_T, stream);
-        // Step C: norm_concat -> down_weight GEMM -> fused mix + RMSNorm
-        int dest_stride = is_local ? 0 : (total_T * H);
-        inkling2_ctrl_norm_concat_launch(ws.attn_res_tmp, dest_stride, ws.loop_msg_tmp, ws.ctrl_cat, 3, total_T, stream);
-        for (int m = 0; m < 3; ++m) {
-            gemm_bf16_tn(
-                ws.ctrl_cat + (size_t)m * total_T * (2 * H),
-                lw.ctrl_down + (size_t)m * R * (2 * H),
-                ws.ctrl_rank + (size_t)m * total_T * R,
-                total_T, R, 2 * H, stream);
+            ws.attn_res_tmp, ws.loop_msg_tmp, ws.ctrl_cat,
+            total_T, stream);
+        if (total_T <= 16) {
+            bf16_tc_gemm_tn_launch(
+                ws.ctrl_cat, lw.ctrl_down, ws.ctrl_rank, nullptr,
+                total_T, R, 2 * H, stream, false, 0.0f, 3);
+        } else {
+            for (int m = 0; m < 3; ++m) {
+                gemm_bf16_tn(
+                    ws.ctrl_cat + (size_t)m * total_T * (2 * H),
+                    lw.ctrl_down + (size_t)m * R * (2 * H),
+                    ws.ctrl_rank + (size_t)m * total_T * R,
+                    total_T, R, 2 * H, stream);
+            }
         }
         const __nv_bfloat16* nw[3] = {
             is_local ? lw.attn_norm : lw.q_input_norm,
@@ -601,9 +604,16 @@ void Inkling2Model::run_visit(
         kv_raw_stride = Inkling2Config::QKV_PACKED_DIM;
     } else {
         qrgs_stride = Inkling2Config::QRGS_DIM;
-        gemm_bf16_tn(q_in, lw.w_qkv_packed, ws.qkv_packed, total_T, Inkling2Config::QRGS_DIM, H, stream);
-        gemm_bf16_tn(k_in, lw.w_qkv_packed + (size_t)Inkling2Config::OFF_K * H, ws.k_raw, total_T, Inkling2Config::KV_DIM, H, stream);
-        gemm_bf16_tn(v_in, lw.w_qkv_packed + (size_t)Inkling2Config::OFF_V * H, ws.v_raw, total_T, Inkling2Config::KV_DIM, H, stream);
+        if (total_T <= 16) {
+            bf16_tc_gemm_qkv3_launch(
+                q_in, k_in, v_in, lw.w_qkv_packed,
+                ws.qkv_packed, ws.k_raw, ws.v_raw,
+                total_T, Inkling2Config::QRGS_DIM, Inkling2Config::KV_DIM, Inkling2Config::KV_DIM, H, stream);
+        } else {
+            gemm_bf16_tn(q_in, lw.w_qkv_packed, ws.qkv_packed, total_T, Inkling2Config::QRGS_DIM, H, stream);
+            gemm_bf16_tn(k_in, lw.w_qkv_packed + (size_t)Inkling2Config::OFF_K * H, ws.k_raw, total_T, Inkling2Config::KV_DIM, H, stream);
+            gemm_bf16_tn(v_in, lw.w_qkv_packed + (size_t)Inkling2Config::OFF_V * H, ws.v_raw, total_T, Inkling2Config::KV_DIM, H, stream);
+        }
         k_raw_ptr = ws.k_raw;
         v_raw_ptr = ws.v_raw;
         kv_raw_stride = Inkling2Config::KV_DIM;
@@ -627,13 +637,13 @@ void Inkling2Model::run_visit(
                 v_raw_ptr, kv_raw_stride, lw.v_sconv_w, pools.v_sconv_state[visit],
                 d_state_slots, d_cu_seqlens, d_positions, ws.v_conv, B, total_T, Inkling2Config::KV_DIM, stream);
         } else {
-            inkling2_sconv_static_decode_launch(
-                k_raw_ptr, kv_raw_stride, lw.k_sconv_w, pools.k_sconv_state[visit],
-                d_state_slots, d_positions, ws.k_conv, B, max_q_len, Inkling2Config::KV_DIM, commit_inplace, stream,
-                commit_inplace ? nullptr : ws.sconv_verify_k[visit]);
-            inkling2_sconv_static_decode_launch(
-                v_raw_ptr, kv_raw_stride, lw.v_sconv_w, pools.v_sconv_state[visit],
-                d_state_slots, d_positions, ws.v_conv, B, max_q_len, Inkling2Config::KV_DIM, commit_inplace, stream,
+            inkling2_sconv_kv_static_decode_launch(
+                k_raw_ptr, v_raw_ptr, kv_raw_stride,
+                lw.k_sconv_w, lw.v_sconv_w,
+                pools.k_sconv_state[visit], pools.v_sconv_state[visit],
+                d_state_slots, d_positions, ws.k_conv, ws.v_conv,
+                B, max_q_len, commit_inplace, stream,
+                commit_inplace ? nullptr : ws.sconv_verify_k[visit],
                 commit_inplace ? nullptr : ws.sconv_verify_v[visit]);
         }
     } else {
@@ -647,13 +657,14 @@ void Inkling2Model::run_visit(
                 v_raw_ptr, kv_raw_stride, ws.v_dyn_w, lw.v_sconv_static_w, pools.v_sconv_state[visit],
                 d_state_slots, d_cu_seqlens, d_positions, ws.v_conv, B, total_T, stream);
         } else {
-            inkling2_sconv_dynamic_decode_launch(
-                k_raw_ptr, kv_raw_stride, ws.k_dyn_w, lw.k_sconv_static_w, pools.k_sconv_state[visit],
-                d_state_slots, d_positions, ws.k_conv, B, max_q_len, commit_inplace, stream,
-                commit_inplace ? nullptr : ws.sconv_verify_k[visit]);
-            inkling2_sconv_dynamic_decode_launch(
-                v_raw_ptr, kv_raw_stride, ws.v_dyn_w, lw.v_sconv_static_w, pools.v_sconv_state[visit],
-                d_state_slots, d_positions, ws.v_conv, B, max_q_len, commit_inplace, stream,
+            inkling2_sconv_kv_dynamic_decode_launch(
+                k_raw_ptr, v_raw_ptr, kv_raw_stride,
+                ws.k_dyn_w, ws.v_dyn_w,
+                lw.k_sconv_static_w, lw.v_sconv_static_w,
+                pools.k_sconv_state[visit], pools.v_sconv_state[visit],
+                d_state_slots, d_positions, ws.k_conv, ws.v_conv,
+                B, max_q_len, commit_inplace, stream,
+                commit_inplace ? nullptr : ws.sconv_verify_k[visit],
                 commit_inplace ? nullptr : ws.sconv_verify_v[visit]);
         }
     }
@@ -695,8 +706,8 @@ void Inkling2Model::run_visit(
         local_verify_stage ? ws.swa_verify_v[local_idx] : nullptr);
 
     // RelLogitsProj: [total_T * 24, 16] @ [16, 1024] -> [total_T * 24, 1024]
-    gemm_bf16_nn(ws.r_ready, lw.rel_proj, ws.rel_bias,
-                 total_T * Inkling2Config::NUM_Q_HEADS, Inkling2Config::REL_EXTENT, Inkling2Config::D_REL, stream);
+    bf16_tc_rel_proj_launch(ws.r_ready, lw.rel_proj, ws.rel_bias,
+                            total_T * Inkling2Config::NUM_Q_HEADS, stream);
 
     // ------------------------------------------------------------------------
     // 5) Attention (Prefill or Decode) with fused Gate + Sink -> wo_ud -> attn_sconv
@@ -766,17 +777,14 @@ void Inkling2Model::run_visit(
             weights.attn_res_mlp_q[phys_layer], 1,
             nullptr, nw, ws.mlp_in, total_T, stream);
     } else {
-        inkling2_attn_res_launch(
+        int ci = phys_layer - Inkling2Config::CORE_START;
+        inkling2_attn_res_bank_ctrl_concat_launch(
             mlp_srcs, M_mlp, addend_ptr, replace_ptr,
             weights.attn_res_mlp_q[phys_layer], 1,
-            ws.attn_res_tmp, nullptr, nullptr, total_T, stream);
-        int ci = phys_layer - Inkling2Config::CORE_START;
-        const float* bank_srcs[2] = {ws.bank_buf[0], ws.bank_buf[1]};
-        inkling2_attn_res_launch(
-            bank_srcs, 2, nullptr, nullptr,
+            ws.bank_buf[0], ws.bank_buf[1],
             weights.loop_queries + ((size_t)ci * 4 + 3) * H, 1,
-            ws.loop_msg_tmp, nullptr, nullptr, total_T, stream);
-        inkling2_ctrl_norm_concat_launch(ws.attn_res_tmp, 0, ws.loop_msg_tmp, ws.ctrl_cat, 1, total_T, stream);
+            ws.attn_res_tmp, ws.loop_msg_tmp, ws.ctrl_cat,
+            total_T, stream);
         gemm_bf16_tn(
             ws.ctrl_cat,
             lw.ctrl_down + (size_t)3 * R * (2 * H),
@@ -801,22 +809,31 @@ void Inkling2Model::run_visit(
         inkling2_sconv_static_prefill_launch(
             ws.mlp_raw, H, lw.mlp_sconv_w, pools.mlp_sconv_state[visit],
             d_state_slots, d_cu_seqlens, d_positions, ws.mlp_out, B, total_T, H, stream);
-    } else {
+        if (is_boundary) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                ws.blocks_buf[num_blocks], ws.partial,
+                (size_t)total_T * H * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+        inkling2_finalize_layer_launch(ws.partial, ws.attn_out, ws.mlp_out, is_boundary, total_T, stream);
+    } else if (dbg && dbg->on_visit) {
         inkling2_sconv_static_decode_launch(
             ws.mlp_raw, H, lw.mlp_sconv_w, pools.mlp_sconv_state[visit],
             d_state_slots, d_positions, ws.mlp_out, B, max_q_len, H, commit_inplace, stream,
             commit_inplace ? nullptr : ws.sconv_verify_mlp[visit]);
+        if (is_boundary) {
+            CUDA_CHECK(cudaMemcpyAsync(
+                ws.blocks_buf[num_blocks], ws.partial,
+                (size_t)total_T * H * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+        inkling2_finalize_layer_launch(ws.partial, ws.attn_out, ws.mlp_out, is_boundary, total_T, stream);
+    } else {
+        inkling2_mlp_sconv_finalize_decode_launch(
+            ws.mlp_raw, lw.mlp_sconv_w, pools.mlp_sconv_state[visit],
+            d_state_slots, d_positions, ws.attn_out, ws.partial,
+            is_boundary ? ws.blocks_buf[num_blocks] : nullptr,
+            B, max_q_len, is_boundary, commit_inplace, stream,
+            commit_inplace ? nullptr : ws.sconv_verify_mlp[visit]);
     }
-
-    // ------------------------------------------------------------------------
-    // 8) Finalize layer residual (caller records boundary block copy BEFORE overwrite!)
-    // ------------------------------------------------------------------------
-    if (is_boundary) {
-        CUDA_CHECK(cudaMemcpyAsync(
-            ws.blocks_buf[num_blocks], ws.partial,
-            (size_t)total_T * H * sizeof(float), cudaMemcpyDeviceToDevice, stream));
-    }
-    inkling2_finalize_layer_launch(ws.partial, ws.attn_out, ws.mlp_out, is_boundary, total_T, stream);
 
     if (prof) {
         CUDA_CHECK(cudaEventRecord(pe[9], stream));
@@ -1077,9 +1094,15 @@ void Inkling2Model::forward_decode(
     }
 
     if (d_logits_out != nullptr) {
-        gemm_bf16_tn_f32(ws.final_hidden, weights.unembed_weight, ws.logits_f32, total_T, V_UNPAD, H, stream);
-        inkling2_logit_softcap_launch(ws.logits_f32, d_logits_out, nullptr,
-                                      total_T, V_UNPAD, Inkling2Config::FINAL_LOGIT_SOFTCAP, stream);
+        if (total_T <= 16) {
+            bf16_tc_gemm_tn_launch(
+                ws.final_hidden, weights.unembed_weight, d_logits_out, nullptr,
+                total_T, V_UNPAD, H, stream, false, Inkling2Config::FINAL_LOGIT_SOFTCAP, 1);
+        } else {
+            gemm_bf16_tn_f32(ws.final_hidden, weights.unembed_weight, ws.logits_f32, total_T, V_UNPAD, H, stream);
+            inkling2_logit_softcap_launch(ws.logits_f32, d_logits_out, nullptr,
+                                          total_T, V_UNPAD, Inkling2Config::FINAL_LOGIT_SOFTCAP, stream);
+        }
     }
     if (prof) {
         CUDA_CHECK(cudaEventRecord(fe1, stream));

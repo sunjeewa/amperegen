@@ -118,6 +118,7 @@ add_library(amperegen_core STATIC
     cpp/loader/inkling2_loader.cpp
     ${AMPEREGEN_WEIGHT_SOURCES}
     cpp/kernels/norms_rope.cu
+    cpp/kernels/bf16_gemm.cu
     cpp/kernels/flash_attn.cu
     cpp/kernels/gdn_kernels.cu
     cpp/kernels/dflash_kernels.cu

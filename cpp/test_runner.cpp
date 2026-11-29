@@ -1,4 +1,5 @@
 #include "kernels/kernels.cuh"
+#include "kernels/bf16_gemm.cuh"
 #include "loader/inkling2_loader.hpp"
 #include "loader/model_loader.hpp"
 #include "model/dflash_model.hpp"
@@ -880,6 +881,77 @@ int run_weight_self_tests(const std::string& requested_backend) {
         ran = 1;
     }
 
+    // Shared sm_80 BF16 Tensor Core small-M GEMM self-test (all dispatch tiers, odd N, batch, softcap, qkv3, rel_proj)
+    {
+        printf("--- Testing shared kernel 'bf16_tc_gemm': sm_80 BF16 Tensor Core small-M GEMM ---\n");
+        bf16_gemm_ensure_scratch();
+        auto test_case = [&](const char* label, int M, int N, int K, int batch, bool accum, float softcap) {
+            size_t a_n = (size_t)batch * M * K;
+            size_t b_n = (size_t)batch * N * K;
+            size_t c_n = (size_t)batch * M * N;
+            std::vector<__nv_bfloat16> hA(a_n), hB(b_n), hC(c_n);
+            for (size_t i = 0; i < a_n; ++i) hA[i] = __float2bfloat16(0.25f * sinf((float)(i * 13 + 7) * 0.017f));
+            for (size_t i = 0; i < b_n; ++i) hB[i] = __float2bfloat16(0.25f * cosf((float)(i * 17 + 3) * 0.013f));
+            for (size_t i = 0; i < c_n; ++i) hC[i] = __float2bfloat16(accum ? (0.1f * sinf((float)i * 0.11f)) : 0.0f);
+
+            __nv_bfloat16 *dA = nullptr, *dB = nullptr, *dC = nullptr;
+            CUDA_CHECK(cudaMalloc(&dA, a_n * 2));
+            CUDA_CHECK(cudaMalloc(&dB, b_n * 2));
+            CUDA_CHECK(cudaMalloc(&dC, c_n * 2));
+            CUDA_CHECK(cudaMemcpy(dA, hA.data(), a_n * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dB, hB.data(), b_n * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(dC, hC.data(), c_n * 2, cudaMemcpyHostToDevice));
+            bf16_tc_gemm_tn_launch(dA, dB, dC, nullptr, M, N, K, ctx.stream, accum, softcap, batch);
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+            std::vector<__nv_bfloat16> got(c_n);
+            CUDA_CHECK(cudaMemcpy(got.data(), dC, c_n * 2, cudaMemcpyDeviceToHost));
+            cudaFree(dA); cudaFree(dB); cudaFree(dC);
+
+            // Spot-check up to 512 outputs across batch, M, and N (including tail rows!)
+            double err_sq = 0.0, ref_sq = 0.0;
+            int nans = 0;
+            int step_n = std::max(1, N / 64);
+            for (int bb = 0; bb < batch; ++bb) {
+                for (int m = 0; m < M; ++m) {
+                    for (int n = 0; n < N; n += step_n) {
+                        float acc = accum ? __bfloat162float(hC[((size_t)bb * M + m) * N + n]) : 0.0f;
+                        const __nv_bfloat16* ar = &hA[((size_t)bb * M + m) * K];
+                        const __nv_bfloat16* br = &hB[((size_t)bb * N + n) * K];
+                        for (int k = 0; k < K; ++k) acc += __bfloat162float(ar[k]) * __bfloat162float(br[k]);
+                        if (softcap > 0.0f) acc = softcap * tanhf(acc / softcap);
+                        float gv = __bfloat162float(got[((size_t)bb * M + m) * N + n]);
+                        if (std::isnan(gv) || std::isinf(gv)) ++nans;
+                        double d = (double)gv - (double)acc;
+                        err_sq += d * d;
+                        ref_sq += (double)acc * (double)acc;
+                    }
+                    // Also check last column N - 1 explicitly
+                    int n = N - 1;
+                    float acc = accum ? __bfloat162float(hC[((size_t)bb * M + m) * N + n]) : 0.0f;
+                    const __nv_bfloat16* ar = &hA[((size_t)bb * M + m) * K];
+                    const __nv_bfloat16* br = &hB[((size_t)bb * N + n) * K];
+                    for (int k = 0; k < K; ++k) acc += __bfloat162float(ar[k]) * __bfloat162float(br[k]);
+                    if (softcap > 0.0f) acc = softcap * tanhf(acc / softcap);
+                    float gv = __bfloat162float(got[((size_t)bb * M + m) * N + n]);
+                    if (std::isnan(gv) || std::isinf(gv)) ++nans;
+                    double d = (double)gv - (double)acc;
+                    err_sq += d * d;
+                    ref_sq += (double)acc * (double)acc;
+                }
+            }
+            double rel_l2 = sqrt(err_sq / (ref_sq + 1e-12));
+            bool ok = (nans == 0 && rel_l2 < 0.006);
+            printf("[self_test:bf16_tc] %-18s M=%2d N=%5d K=%4d B=%d | rel_L2=%.5f nan=%d -> %s\n",
+                   label, M, N, K, batch, rel_l2, nans, ok ? "PASS" : "FAIL");
+            if (!ok) all_ok = false;
+        };
+        test_case("small_batch3",   8,    64, 512, 3, false,  0.0f);
+        test_case("router_m1",      1,   128, 512, 1, false,  0.0f);
+        test_case("wo_accum_m8",    8,  2304, 512, 1, true,   0.0f);
+        test_case("qkv_m16",       16,  4128, 512, 1, false,  0.0f);
+        test_case("lmhead_odd_sc",  7, 16410, 512, 1, false, 30.0f);
+    }
+
     ctx.destroy();
     printf("=== WEIGHT SELF-TESTS: %d plugin(s) ran -> %s ===\n", ran, (all_ok && ran > 0) ? "ALL PASS" : "FAILED");
     return (all_ok && ran > 0) ? 0 : 1;
@@ -1699,6 +1771,11 @@ int run_test_inkling2_mtp(const std::string& model_dir, const std::string& ref_d
                    CTX_DEC, q1_ms / N, 1000.0 / (q1_ms / N),
                    d_ms / N, v8_ms / N, v8_prof.attn_core_ms, v8_prof.moe_nvfp4_ms, v8_prof.moe_mxfp8_ms,
                    (d_ms + v8_ms) / N, g38_ms / N);
+            printf("  [38K V8 PROF] res_ctrl=%.2f qkv=%.2f sconv=%.2f pro_rel=%.2f attn=%.2f wo=%.2f mlp_res=%.2f route=%.2f nvfp4=%.2f mxfp8=%.2f fin=%.2f lmhead=%.2f\n",
+                   v8_prof.attn_res_ctrl_ms, v8_prof.qkv_proj_ms, v8_prof.sconv_kv_ms,
+                   v8_prof.attn_prologue_rel_ms, v8_prof.attn_core_ms, v8_prof.wo_sconv_ms,
+                   v8_prof.mlp_res_ctrl_ms, v8_prof.moe_route_ms, v8_prof.moe_nvfp4_ms,
+                   v8_prof.moe_mxfp8_ms, v8_prof.mlp_sconv_fin_ms, v8_prof.final_unembed_ms);
             cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
         }
     }

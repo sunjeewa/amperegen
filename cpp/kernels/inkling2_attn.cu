@@ -169,11 +169,11 @@ __global__ void inkling2_sconv_static_decode_kernel(
     float h1 = has_init ? __bfloat162float(st[1 * D + col]) : 0.0f;
     float h2 = has_init ? __bfloat162float(st[2 * D + col]) : 0.0f;
 
-    const __nv_bfloat16* w_row = weight + (size_t)col * 4;
-    float w0 = __bfloat162float(w_row[0]);
-    float w1 = __bfloat162float(w_row[1]);
-    float w2 = __bfloat162float(w_row[2]);
-    float w3 = __bfloat162float(w_row[3]);
+    uint2 wv = __ldg(reinterpret_cast<const uint2*>(weight + (size_t)col * 4));
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    float2 w01 = __bfloat1622float2(w2[0]);
+    float2 w23 = __bfloat1622float2(w2[1]);
+    float w0 = w01.x, w1 = w01.y, w2f = w23.x, w3 = w23.y;
     constexpr float INV_SQRT5 = 0.44721359549995793f;
 
     for (int qi = 0; qi < q_len; ++qi) {
@@ -181,8 +181,134 @@ __global__ void inkling2_sconv_static_decode_kernel(
         __nv_bfloat16 raw_v = x[(size_t)tok * x_stride + col];
         if (raw_save_buf) raw_save_buf[(size_t)tok * D + col] = raw_v;
         float cur = __bfloat162float(raw_v);
-        float acc = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2, cur * w3)));
+        float acc = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2f, cur * w3)));
         out[(size_t)tok * D + col] = __float2bfloat16((acc + cur) * INV_SQRT5);
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+    if (commit_inplace && st != nullptr) {
+        st[0 * D + col] = __float2bfloat16(h0);
+        st[1 * D + col] = __float2bfloat16(h1);
+        st[2 * D + col] = __float2bfloat16(h2);
+    }
+}
+
+// Merged K+V Static Sconv decode (1 launch instead of 2 -> 2x SM grid, half launches!)
+__global__ void inkling2_sconv_kv_static_decode_kernel(
+    const __nv_bfloat16* __restrict__ k_x,
+    const __nv_bfloat16* __restrict__ v_x,
+    int x_stride,
+    const __nv_bfloat16* __restrict__ k_w,
+    const __nv_bfloat16* __restrict__ v_w,
+    __nv_bfloat16* __restrict__ k_state_pool,
+    __nv_bfloat16* __restrict__ v_state_pool,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ positions,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    __nv_bfloat16* __restrict__ k_raw_save,
+    __nv_bfloat16* __restrict__ v_raw_save,
+    int B,
+    int q_len,
+    bool commit_inplace
+) {
+    constexpr int D = Inkling2Config::KV_DIM; // 1024 = 16 * 64
+    const bool is_v = (blockIdx.x >= 16);
+    const int col = (blockIdx.x & 15) * 64 + threadIdx.x;
+    const int b = blockIdx.y;
+    if (col >= D || b >= B) return;
+
+    const __nv_bfloat16* x = is_v ? v_x : k_x;
+    const __nv_bfloat16* weight = is_v ? v_w : k_w;
+    __nv_bfloat16* state_pool = is_v ? v_state_pool : k_state_pool;
+    __nv_bfloat16* out = is_v ? v_out : k_out;
+    __nv_bfloat16* raw_save_buf = is_v ? v_raw_save : k_raw_save;
+
+    int slot = state_slots[b];
+    bool has_init = (positions[b * q_len] > 0) && (slot >= 0);
+    __nv_bfloat16* st = (slot >= 0) ? (state_pool + (size_t)slot * 3 * D) : nullptr;
+
+    float h0 = has_init ? __bfloat162float(st[0 * D + col]) : 0.0f;
+    float h1 = has_init ? __bfloat162float(st[1 * D + col]) : 0.0f;
+    float h2 = has_init ? __bfloat162float(st[2 * D + col]) : 0.0f;
+
+    uint2 wv = __ldg(reinterpret_cast<const uint2*>(weight + (size_t)col * 4));
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    float2 w01 = __bfloat1622float2(w2[0]);
+    float2 w23 = __bfloat1622float2(w2[1]);
+    float w0 = w01.x, w1 = w01.y, w2f = w23.x, w3 = w23.y;
+    constexpr float INV_SQRT5 = 0.44721359549995793f;
+
+    for (int qi = 0; qi < q_len; ++qi) {
+        int tok = b * q_len + qi;
+        __nv_bfloat16 raw_v = x[(size_t)tok * x_stride + col];
+        if (raw_save_buf) raw_save_buf[(size_t)tok * D + col] = raw_v;
+        float cur = __bfloat162float(raw_v);
+        float acc = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2f, cur * w3)));
+        out[(size_t)tok * D + col] = __float2bfloat16((acc + cur) * INV_SQRT5);
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+    if (commit_inplace && st != nullptr) {
+        st[0 * D + col] = __float2bfloat16(h0);
+        st[1 * D + col] = __float2bfloat16(h1);
+        st[2 * D + col] = __float2bfloat16(h2);
+    }
+}
+
+// Fused MLP Static Sconv + Optional Boundary Block Save + Finalize Layer Residual!
+__global__ void inkling2_mlp_sconv_finalize_decode_kernel(
+    const __nv_bfloat16* __restrict__ mlp_raw,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ state_pool,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ positions,
+    const __nv_bfloat16* __restrict__ attn_out,
+    float* __restrict__ partial,
+    float* __restrict__ boundary_block_dst,
+    __nv_bfloat16* __restrict__ raw_save_buf,
+    int B,
+    int q_len,
+    bool is_boundary,
+    bool commit_inplace
+) {
+    constexpr int D = Inkling2Config::HIDDEN_SIZE; // 2304
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (col >= D || b >= B) return;
+
+    int slot = state_slots[b];
+    bool has_init = (positions[b * q_len] > 0) && (slot >= 0);
+    __nv_bfloat16* st = (slot >= 0) ? (state_pool + (size_t)slot * 3 * D) : nullptr;
+
+    float h0 = has_init ? __bfloat162float(st[0 * D + col]) : 0.0f;
+    float h1 = has_init ? __bfloat162float(st[1 * D + col]) : 0.0f;
+    float h2 = has_init ? __bfloat162float(st[2 * D + col]) : 0.0f;
+
+    uint2 wv = __ldg(reinterpret_cast<const uint2*>(weight + (size_t)col * 4));
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    float2 w01 = __bfloat1622float2(w2[0]);
+    float2 w23 = __bfloat1622float2(w2[1]);
+    float w0 = w01.x, w1 = w01.y, w2f = w23.x, w3 = w23.y;
+    constexpr float INV_SQRT5 = 0.44721359549995793f;
+
+    for (int qi = 0; qi < q_len; ++qi) {
+        int tok = b * q_len + qi;
+        size_t idx = (size_t)tok * D + col;
+        __nv_bfloat16 raw_v = mlp_raw[idx];
+        if (raw_save_buf) raw_save_buf[idx] = raw_v;
+        float cur = __bfloat162float(raw_v);
+        float acc = fmaf(h0, w0, fmaf(h1, w1, fmaf(h2, w2f, cur * w3)));
+        __nv_bfloat16 mlp_bf16 = __float2bfloat16((acc + cur) * INV_SQRT5);
+        float sum = __bfloat162float(attn_out[idx]) + __bfloat162float(mlp_bf16);
+        if (is_boundary) {
+            if (boundary_block_dst) boundary_block_dst[idx] = partial[idx];
+            partial[idx] = sum;
+        } else {
+            partial[idx] += sum;
+        }
         h0 = h1;
         h1 = h2;
         h2 = cur;
@@ -306,9 +432,82 @@ __global__ void inkling2_sconv_dynamic_decode_kernel(
     }
 }
 
+// Merged K+V Dynamic Sconv decode (1 launch instead of 2 for global layers!)
+__global__ void inkling2_sconv_kv_dynamic_decode_kernel(
+    const __nv_bfloat16* __restrict__ k_x,
+    const __nv_bfloat16* __restrict__ v_x,
+    int x_stride,
+    const __nv_bfloat16* __restrict__ k_dyn_w,
+    const __nv_bfloat16* __restrict__ v_dyn_w,
+    const __nv_bfloat16* __restrict__ k_static_w,
+    const __nv_bfloat16* __restrict__ v_static_w,
+    __nv_bfloat16* __restrict__ k_state_pool,
+    __nv_bfloat16* __restrict__ v_state_pool,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ positions,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    __nv_bfloat16* __restrict__ k_raw_save,
+    __nv_bfloat16* __restrict__ v_raw_save,
+    int B,
+    int q_len,
+    bool commit_inplace
+) {
+    constexpr int D = Inkling2Config::KV_DIM; // 1024 = 16 * 64
+    const bool is_v = (blockIdx.x >= 16);
+    const int col = (blockIdx.x & 15) * 64 + threadIdx.x;
+    const int b = blockIdx.y;
+    if (col >= D || b >= B) return;
+
+    const __nv_bfloat16* x = is_v ? v_x : k_x;
+    const __nv_bfloat16* dyn_w = is_v ? v_dyn_w : k_dyn_w;
+    const __nv_bfloat16* static_w = is_v ? v_static_w : k_static_w;
+    __nv_bfloat16* state_pool = is_v ? v_state_pool : k_state_pool;
+    __nv_bfloat16* out = is_v ? v_out : k_out;
+    __nv_bfloat16* raw_save_buf = is_v ? v_raw_save : k_raw_save;
+
+    int slot = state_slots[b];
+    bool has_init = (positions[b * q_len] > 0) && (slot >= 0);
+    __nv_bfloat16* st = (slot >= 0) ? (state_pool + (size_t)slot * 3 * D) : nullptr;
+
+    float h0 = has_init ? __bfloat162float(st[0 * D + col]) : 0.0f;
+    float h1 = has_init ? __bfloat162float(st[1 * D + col]) : 0.0f;
+    float h2 = has_init ? __bfloat162float(st[2 * D + col]) : 0.0f;
+
+    float sw0 = __bfloat162float(static_w[0 * D + col]);
+    float sw1 = __bfloat162float(static_w[1 * D + col]);
+    float sw2 = __bfloat162float(static_w[2 * D + col]);
+    float sw3 = __bfloat162float(static_w[3 * D + col]);
+    int head = col >> 7;
+    constexpr float INV_3 = 1.0f / 3.0f;
+
+    for (int qi = 0; qi < q_len; ++qi) {
+        int tok = b * q_len + qi;
+        const __nv_bfloat16* dw = dyn_w + (size_t)tok * 32 + head * 4;
+        __nv_bfloat16 raw_v = x[(size_t)tok * x_stride + col];
+        if (raw_save_buf) raw_save_buf[(size_t)tok * D + col] = raw_v;
+        float cur = __bfloat162float(raw_v);
+        float w0 = sw0 + __bfloat162float(dw[0]);
+        float w1 = sw1 + __bfloat162float(dw[1]);
+        float w2 = sw2 + __bfloat162float(dw[2]);
+        float w3 = sw3 + __bfloat162float(dw[3]);
+        float acc = fmaf(cur, w0, fmaf(h2, w1, fmaf(h1, w2, h0 * w3)));
+        out[(size_t)tok * D + col] = __float2bfloat16((acc + cur) * INV_3);
+        h0 = h1;
+        h1 = h2;
+        h2 = cur;
+    }
+    if (commit_inplace && st != nullptr) {
+        st[0 * D + col] = __float2bfloat16(h0);
+        st[1 * D + col] = __float2bfloat16(h1);
+        st[2 * D + col] = __float2bfloat16(h2);
+    }
+}
+
 // ============================================================================
 // 3. Fused Attention Prologue: Q L2Clip+tau, K L2Clip+KV, V RMSNorm+KV, R L2Clip+tau
-//    Grid: (T), Block: 256 threads (8 warps)
+//    Grid: (8 KV groups, T), Block: 128 threads (4 warps: w0..2 = 3 GQA Q/R heads, w3 = KV head!)
+//    8x more CTAs for decode/verify (64 CTAs on 70 SMs instead of 8!), zero __syncthreads()!
 // ============================================================================
 __global__ void inkling2_attn_prologue_kernel(
     const __nv_bfloat16* __restrict__ q_raw,
@@ -334,10 +533,11 @@ __global__ void inkling2_attn_prologue_kernel(
     int q_len,
     int T
 ) {
-    int tok = blockIdx.x;
+    const int kvh = blockIdx.x; // 0..7
+    const int tok = blockIdx.y;
     if (tok >= T) return;
-    int wid = threadIdx.x >> 5;  // 0..7
-    int lane = threadIdx.x & 31; // 0..31
+    const int wid = threadIdx.x >> 5;  // 0..3
+    const int lane = threadIdx.x & 31; // 0..31
 
     int pos = positions[tok];
     float tau = 1.0f;
@@ -346,16 +546,19 @@ __global__ void inkling2_attn_prologue_kernel(
         tau = 1.0f + Inkling2Config::LOG_SCALING_ALPHA * logf(ratio);
     }
 
-    // 1) Q: 24 heads x 128 -> 8 warps x 3 heads/warp, 32 lanes x 4 dims/lane
-    const __nv_bfloat16* q_src_tok = q_raw + (size_t)tok * q_stride;
-    __nv_bfloat16* q_dst_tok = q_out + (size_t)tok * Inkling2Config::Q_DIM;
-    for (int h = wid; h < Inkling2Config::NUM_Q_HEADS; h += 8) {
+    if (wid < 3) {
+        // Warps 0..2: each handles 1 Q head (128 dims) + 1 R head (16 dims)
+        int h = kvh * 3 + wid;
+        const __nv_bfloat16* q_src_tok = q_raw + (size_t)tok * q_stride + h * 128;
+        __nv_bfloat16* q_dst_tok = q_out + (size_t)tok * Inkling2Config::Q_DIM + h * 128;
+        const __nv_bfloat16* qs = q_scale + h * 128;
+
         float v[4];
         float sq = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             int d = lane * 4 + i;
-            float x = __bfloat162float(q_src_tok[h * 128 + d]) * __bfloat162float(q_scale[h * 128 + d]);
+            float x = __bfloat162float(q_src_tok[d]) * __bfloat162float(qs[d]);
             v[i] = x;
             sq += x * x;
         }
@@ -366,29 +569,27 @@ __global__ void inkling2_attn_prologue_kernel(
             int d = lane * 4 + i;
             __nv_bfloat16 bv = __float2bfloat16(v[i] * coeff);
             if (is_global) bv = __float2bfloat16(__bfloat162float(bv) * tau);
-            q_dst_tok[h * 128 + d] = bv;
+            q_dst_tok[d] = bv;
         }
-    }
 
-    // 2) R: 24 heads x 16 -> 8 warps x 3 heads/warp, lanes 0..15 active
-    const __nv_bfloat16* r_src_tok = r_raw + (size_t)tok * r_stride;
-    __nv_bfloat16* r_dst_tok = r_out + (size_t)tok * Inkling2Config::R_DIM;
-    for (int h = wid; h < Inkling2Config::NUM_Q_HEADS; h += 8) {
-        float x = 0.0f;
+        const __nv_bfloat16* r_src_tok = r_raw + (size_t)tok * r_stride + h * 16;
+        __nv_bfloat16* r_dst_tok = r_out + (size_t)tok * Inkling2Config::R_DIM + h * 16;
+        const __nv_bfloat16* rs = r_scale + h * 16;
+        float rx = 0.0f;
         if (lane < 16) {
-            x = __bfloat162float(r_src_tok[h * 16 + lane]) * __bfloat162float(r_scale[h * 16 + lane]);
+            rx = __bfloat162float(r_src_tok[lane]) * __bfloat162float(rs[lane]);
         }
-        float norm = sqrtf(warp_sum(x * x));
-        float coeff = fminf(Inkling2Config::REL_L2_CLIP_THRESH / (norm + Inkling2Config::L2_CLIP_EPS), 1.0f);
+        float rnorm = sqrtf(warp_sum(rx * rx));
+        float rcoeff = fminf(Inkling2Config::REL_L2_CLIP_THRESH / (rnorm + Inkling2Config::L2_CLIP_EPS), 1.0f);
         if (lane < 16) {
-            __nv_bfloat16 bv = __float2bfloat16(x * coeff);
+            __nv_bfloat16 bv = __float2bfloat16(rx * rcoeff);
             if (is_global) bv = __float2bfloat16(__bfloat162float(bv) * tau);
-            r_dst_tok[h * 16 + lane] = bv;
+            r_dst_tok[lane] = bv;
         }
+        return;
     }
 
-    // 3) K & V: 8 heads x 128 -> 1 warp per KV head (wid = 0..7)!
-    int kvh = wid;
+    // Warp 3: K & V head kvh
     const __nv_bfloat16* k_src = k_raw + (size_t)tok * Inkling2Config::KV_DIM + kvh * 128;
     const __nv_bfloat16* v_src = v_raw + (size_t)tok * Inkling2Config::KV_DIM + kvh * 128;
 
@@ -405,11 +606,9 @@ __global__ void inkling2_attn_prologue_kernel(
     float k_coeff = fminf(Inkling2Config::QK_L2_CLIP_THRESH / (sqrtf(warp_sum(ksq)) + Inkling2Config::L2_CLIP_EPS), 1.0f);
     float v_ir = rsqrtf(warp_sum(vsq) * (1.0f / 128.0f) + Inkling2Config::RMS_NORM_EPS);
 
-    // Optional contiguous BF16 K/V output (used for SWA prefill)
     __nv_bfloat16* k_bf16_dst = k_out_bf16 ? (k_out_bf16 + (size_t)tok * Inkling2Config::KV_DIM + kvh * 128) : nullptr;
     __nv_bfloat16* v_bf16_dst = v_out_bf16 ? (v_out_bf16 + (size_t)tok * Inkling2Config::KV_DIM + kvh * 128) : nullptr;
 
-    // Optional FP8 cache destination (either verify staging buffer, global paged KV, or local SWA ring)
     __nv_fp8_e4m3* k_fp8_dst = nullptr;
     __nv_fp8_e4m3* v_fp8_dst = nullptr;
     if (k_verify_fp8 != nullptr) {
@@ -418,7 +617,6 @@ __global__ void inkling2_attn_prologue_kernel(
         v_fp8_dst = v_verify_fp8 + base;
     } else if (k_cache != nullptr) {
         if (slot_mapping != nullptr) {
-            // Global paged KV: [num_blocks, 16, 8, 128] -> linear slot = blk * 16 + off
             int pslot = slot_mapping[tok];
             if (pslot >= 0) {
                 size_t base = ((size_t)pslot * 8 + kvh) * 128;
@@ -426,7 +624,6 @@ __global__ void inkling2_attn_prologue_kernel(
                 v_fp8_dst = v_cache + base;
             }
         } else if (state_slots != nullptr && q_len > 0) {
-            // Local decode SWA ring: [max_slots, 1024, 8, 128]
             int b = tok / q_len;
             int sslot = state_slots[b];
             if (sslot >= 0) {
@@ -1347,8 +1544,8 @@ void inkling2_sconv_static_decode_launch(
     __nv_bfloat16* raw_save_buf
 ) {
     if (B <= 0 || q_len <= 0) return;
-    dim3 grid((D + 255) / 256, B);
-    inkling2_sconv_static_decode_kernel<<<grid, 256, 0, stream>>>(
+    dim3 grid((D + 63) / 64, B);
+    inkling2_sconv_static_decode_kernel<<<grid, 64, 0, stream>>>(
         x, x_stride, weight, state_pool, state_slots, positions, out, raw_save_buf, B, q_len, D, commit_inplace);
 }
 
@@ -1398,6 +1595,87 @@ void inkling2_sconv_dynamic_decode_launch(
         x, x_stride, dyn_w, static_w, state_pool, state_slots, positions, out, raw_save_buf, B, q_len, commit_inplace);
 }
 
+void inkling2_sconv_kv_static_decode_launch(
+    const __nv_bfloat16* k_x,
+    const __nv_bfloat16* v_x,
+    int x_stride,
+    const __nv_bfloat16* k_w,
+    const __nv_bfloat16* v_w,
+    __nv_bfloat16* k_state_pool,
+    __nv_bfloat16* v_state_pool,
+    const int32_t* state_slots,
+    const int32_t* positions,
+    __nv_bfloat16* k_out,
+    __nv_bfloat16* v_out,
+    int B,
+    int q_len,
+    bool commit_inplace,
+    cudaStream_t stream,
+    __nv_bfloat16* k_raw_save,
+    __nv_bfloat16* v_raw_save
+) {
+    if (B <= 0 || q_len <= 0) return;
+    dim3 grid(32, B); // blocks 0..15 = K (1024/64), blocks 16..31 = V (1024/64)
+    inkling2_sconv_kv_static_decode_kernel<<<grid, 64, 0, stream>>>(
+        k_x, v_x, x_stride, k_w, v_w, k_state_pool, v_state_pool,
+        state_slots, positions, k_out, v_out, k_raw_save, v_raw_save,
+        B, q_len, commit_inplace);
+}
+
+void inkling2_sconv_kv_dynamic_decode_launch(
+    const __nv_bfloat16* k_x,
+    const __nv_bfloat16* v_x,
+    int x_stride,
+    const __nv_bfloat16* k_dyn_w,
+    const __nv_bfloat16* v_dyn_w,
+    const __nv_bfloat16* k_static_w,
+    const __nv_bfloat16* v_static_w,
+    __nv_bfloat16* k_state_pool,
+    __nv_bfloat16* v_state_pool,
+    const int32_t* state_slots,
+    const int32_t* positions,
+    __nv_bfloat16* k_out,
+    __nv_bfloat16* v_out,
+    int B,
+    int q_len,
+    bool commit_inplace,
+    cudaStream_t stream,
+    __nv_bfloat16* k_raw_save,
+    __nv_bfloat16* v_raw_save
+) {
+    if (B <= 0 || q_len <= 0) return;
+    dim3 grid(32, B); // blocks 0..15 = K (1024/64), blocks 16..31 = V (1024/64)
+    inkling2_sconv_kv_dynamic_decode_kernel<<<grid, 64, 0, stream>>>(
+        k_x, v_x, x_stride, k_dyn_w, v_dyn_w, k_static_w, v_static_w,
+        k_state_pool, v_state_pool, state_slots, positions, k_out, v_out,
+        k_raw_save, v_raw_save, B, q_len, commit_inplace);
+}
+
+void inkling2_mlp_sconv_finalize_decode_launch(
+    const __nv_bfloat16* mlp_raw,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* state_pool,
+    const int32_t* state_slots,
+    const int32_t* positions,
+    const __nv_bfloat16* attn_out,
+    float* partial,
+    float* boundary_block_dst,
+    int B,
+    int q_len,
+    bool is_boundary,
+    bool commit_inplace,
+    cudaStream_t stream,
+    __nv_bfloat16* raw_save_buf
+) {
+    if (B <= 0 || q_len <= 0) return;
+    constexpr int D = Inkling2Config::HIDDEN_SIZE;
+    dim3 grid((D + 63) / 64, B); // 36 CTAs per seq (4x SM utilization!)
+    inkling2_mlp_sconv_finalize_decode_kernel<<<grid, 64, 0, stream>>>(
+        mlp_raw, weight, state_pool, state_slots, positions,
+        attn_out, partial, boundary_block_dst, raw_save_buf,
+        B, q_len, is_boundary, commit_inplace);
+}
+
 void inkling2_attn_prologue_launch(
     const __nv_bfloat16* q_raw,
     int q_stride,
@@ -1426,7 +1704,8 @@ void inkling2_attn_prologue_launch(
     __nv_fp8_e4m3* v_verify_fp8
 ) {
     if (T <= 0) return;
-    inkling2_attn_prologue_kernel<<<T, 256, 0, stream>>>(
+    dim3 grid(Inkling2Config::NUM_KV_HEADS, T);
+    inkling2_attn_prologue_kernel<<<grid, 128, 0, stream>>>(
         q_raw, q_stride, k_raw, v_raw, r_raw, r_stride,
         q_scale, r_scale, positions, is_global,
         q_out, k_out_bf16, v_out_bf16, r_out,

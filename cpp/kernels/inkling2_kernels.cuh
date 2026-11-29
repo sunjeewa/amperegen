@@ -59,6 +59,24 @@ void inkling2_ctrl_norm_concat_launch(
     int T,
     cudaStream_t stream);
 
+// Fused cross-pass pre-controller: AttnRes(dest) + AttnRes(bank) + CtrlNormConcat in 1 launch!
+void inkling2_attn_res_bank_ctrl_concat_launch(
+    const float* const* h_dest_sources,
+    int M_dest,
+    const __nv_bfloat16* last_addend_bf16,
+    const __nv_bfloat16* last_replace_bf16,
+    const float* dest_queries,
+    int num_dest_queries,
+    const float* bank0,
+    const float* bank1,
+    const float* bank_queries,
+    int num_m,
+    float* dest_out_fp32,
+    float* msg_out_fp32,
+    __nv_bfloat16* ctrl_cat_bf16,
+    int T,
+    cudaStream_t stream);
+
 // Looped cross-pass message controller Step 2 (fused gain/forget projections + mix + RMSNorm!):
 // Given h [num_m, T, 64] BF16, gain_w [num_m, 2304, 64] BF16, forget_w [num_m, 2304, 64] BF16,
 // computes (1 - tanh(h @ forget^T)) * dest + tanh(h @ gain^T) * msg, then RMSNorm -> BF16 [num_m, T, 2304]!
@@ -195,6 +213,65 @@ void inkling2_sconv_dynamic_decode_launch(
     __nv_bfloat16* out,             // [B * q_len, 1024]
     int B,
     int q_len,
+    bool commit_inplace,
+    cudaStream_t stream,
+    __nv_bfloat16* raw_save_buf = nullptr);
+
+// Merged K+V Static Sconv decode (1 launch for both K and V, D=1024)
+void inkling2_sconv_kv_static_decode_launch(
+    const __nv_bfloat16* k_x,
+    const __nv_bfloat16* v_x,
+    int x_stride,
+    const __nv_bfloat16* k_w,
+    const __nv_bfloat16* v_w,
+    __nv_bfloat16* k_state_pool,
+    __nv_bfloat16* v_state_pool,
+    const int32_t* state_slots,
+    const int32_t* positions,
+    __nv_bfloat16* k_out,
+    __nv_bfloat16* v_out,
+    int B,
+    int q_len,
+    bool commit_inplace,
+    cudaStream_t stream,
+    __nv_bfloat16* k_raw_save = nullptr,
+    __nv_bfloat16* v_raw_save = nullptr);
+
+// Merged K+V Dynamic Sconv decode (1 launch for both K and V, D=1024)
+void inkling2_sconv_kv_dynamic_decode_launch(
+    const __nv_bfloat16* k_x,
+    const __nv_bfloat16* v_x,
+    int x_stride,
+    const __nv_bfloat16* k_dyn_w,
+    const __nv_bfloat16* v_dyn_w,
+    const __nv_bfloat16* k_static_w,
+    const __nv_bfloat16* v_static_w,
+    __nv_bfloat16* k_state_pool,
+    __nv_bfloat16* v_state_pool,
+    const int32_t* state_slots,
+    const int32_t* positions,
+    __nv_bfloat16* k_out,
+    __nv_bfloat16* v_out,
+    int B,
+    int q_len,
+    bool commit_inplace,
+    cudaStream_t stream,
+    __nv_bfloat16* k_raw_save = nullptr,
+    __nv_bfloat16* v_raw_save = nullptr);
+
+// Fused MLP Static Sconv + Optional Boundary Block Save + Finalize Layer Residual (decode)
+void inkling2_mlp_sconv_finalize_decode_launch(
+    const __nv_bfloat16* mlp_raw,
+    const __nv_bfloat16* weight,
+    __nv_bfloat16* state_pool,
+    const int32_t* state_slots,
+    const int32_t* positions,
+    const __nv_bfloat16* attn_out,
+    float* partial,
+    float* boundary_block_dst,
+    int B,
+    int q_len,
+    bool is_boundary,
     bool commit_inplace,
     cudaStream_t stream,
     __nv_bfloat16* raw_save_buf = nullptr);

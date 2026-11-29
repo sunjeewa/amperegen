@@ -1,4 +1,5 @@
 #include "model/qwen35_model.hpp"
+#include "kernels/bf16_gemm.cuh"
 #include <cstdio>
 #include <cstring>
 
@@ -6,6 +7,7 @@ namespace amperegen {
 
 void Qwen35Model::init_context() {
     ctx.init();
+    bf16_gemm_ensure_scratch();
 }
 
 void Qwen35Model::init_workspace_and_pools(
