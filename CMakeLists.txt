@@ -6,7 +6,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_EXTENSIONS OFF)
-set(CMAKE_CUDA_ARCHITECTURES 80)
+
+# Default to native GPU architecture on CMake >= 3.24 (auto-detects sm_80, sm_86, sm_89, sm_90, sm_120, etc.).
+# Override with e.g. -DCMAKE_CUDA_ARCHITECTURES=120 or -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120".
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.24")
+        set(CMAKE_CUDA_ARCHITECTURES native)
+    else()
+        set(CMAKE_CUDA_ARCHITECTURES 80)
+    endif()
+endif()
+message(STATUS "amperegen CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
 
 option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=native" OFF)
 

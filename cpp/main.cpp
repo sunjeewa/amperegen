@@ -38,12 +38,21 @@ int main(int argc, char** argv) {
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
         else if (a == "--context-length" && i + 1 < argc) cfg.context_length = atoi(argv[++i]);
-        else if (a == "--max-running-requests" && i + 1 < argc) cfg.max_running_requests = atoi(argv[++i]);
-        else if (a == "--chunked-prefill-size" && i + 1 < argc) cfg.chunked_prefill_size = atoi(argv[++i]);
+        else if (a == "--max-running-requests" && i + 1 < argc) { cfg.max_running_requests = atoi(argv[++i]); cfg.explicit_max_running = true; }
+        else if (a == "--chunked-prefill-size" && i + 1 < argc) { cfg.chunked_prefill_size = atoi(argv[++i]); cfg.explicit_chunk_size = true; }
         else if (a == "--block-size" && i + 1 < argc) cfg.block_size = atoi(argv[++i]);
-        else if (a == "--kv-pool-gb" && i + 1 < argc) cfg.kv_pool_bytes = (size_t)atof(argv[++i]) * 1024ULL * 1024 * 1024;
-        else if (a == "--prefix-cache-slots" && i + 1 < argc) cfg.prefix_cache_slots = atoi(argv[++i]);
-        else if (a == "--no-prefix-cache") cfg.prefix_cache_slots = 0;
+        else if (a == "--kv-pool-gb" && i + 1 < argc) {
+            std::string v = argv[++i];
+            if (v == "auto" || atof(v.c_str()) <= 0.0) {
+                cfg.kv_pool_bytes = 0;
+                cfg.explicit_kv_pool = false;
+            } else {
+                cfg.kv_pool_bytes = (size_t)(atof(v.c_str()) * 1024.0 * 1024.0 * 1024.0);
+                cfg.explicit_kv_pool = true;
+            }
+        }
+        else if (a == "--prefix-cache-slots" && i + 1 < argc) { cfg.prefix_cache_slots = atoi(argv[++i]); cfg.explicit_prefix_cache = true; }
+        else if (a == "--no-prefix-cache") { cfg.prefix_cache_slots = 0; cfg.explicit_prefix_cache = true; }
         else if (a == "--decode-log-interval" && i + 1 < argc) cfg.decode_log_interval = atoi(argv[++i]);
         else if (a == "--no-spec") cfg.enable_dflash = false;
         else if (a == "--draft-bf16") cfg.draft_fp8 = false;
@@ -51,7 +60,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-cuda-graph") cfg.enable_cuda_graph = false;
         else if (a == "--no-auto-truncate") cfg.allow_auto_truncate = false;
         else if (a == "-h" || a == "--help") {
-            printf("amperegen — Dedicated CUDA C++20 Inference Engine for Ampere sm_80 (Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
+            printf("amperegen — Bare-metal C++20/CUDA inference engine (sm_80+: Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
                    "Options:\n"
                    "  --model-path PATH           Target checkpoint (auto-detects Qwen3.8 or Inkling-2-Mini; default: %s)\n"
                    "  --draft-path PATH           DFlash2 draft checkpoint for Qwen3.8 (default: %s)\n"
@@ -60,10 +69,11 @@ int main(int argc, char** argv) {
                    "  --list-weight-backends      List compiled curated weight plugins and exit\n"
                    "  --host HOST --port PORT     Bind address (default: 0.0.0.0:8000)\n"
                    "  --context-length N          Max sequence length (default: 200000)\n"
-                   "  --max-running-requests N    Max concurrent requests (default: 16)\n"
+                   "  --max-running-requests N    Max concurrent requests (default: 16 on >=48GB, 4 on <48GB)\n"
+                   "  --chunked-prefill-size N    Prefill chunk size (default: 8192 on >=48GB, 2048 on <48GB)\n"
                    "  --block-size N              Speculative block size 6..8 (default: 8)\n"
-                   "  --kv-pool-gb GB             FP8 KV cache pool size in GB (default: 18)\n"
-                   "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24, 0=off)\n"
+                   "  --kv-pool-gb GB|auto        FP8 KV cache pool size in GB (supports decimals or 'auto'; default: 18 on >=48GB, auto on <48GB)\n"
+                   "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24 on >=48GB, 4 on <48GB, 0=off)\n"
                    "  --no-spec                   Disable speculative decoding\n"
                    "  --draft-bf16                Keep draft weights in BF16 instead of FP8\n"
                    "  --bf16-lm-draft             Use BF16 lm_head for draft instead of FP8\n"

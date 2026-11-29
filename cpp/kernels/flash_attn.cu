@@ -626,7 +626,7 @@ void launch_paged_attn_decode_fp8(
     }
 
     int total_tiles32 = max(1, (max_seq_len_hint + 31) / 32);
-    int target_ctas = 140; // Exactly 2 CTAs/SM on 70 SMs -> minimal wave tail!
+    int target_ctas = gpu_sm_count() * 2; // 2 CTAs/SM across sm_80..sm_120 (70 -> 140, 170 -> 340)
     int base_ctas = B * 4;
     int num_splits = max(1, min(64, min(total_tiles32, (target_ctas + base_ctas - 1) / base_ctas)));
 
@@ -667,7 +667,7 @@ void launch_paged_attn_prefill_fp8(
     if (!prefill_smem_configured) {
         CUDA_CHECK(cudaFuncSetAttribute(
             paged_attn_prefill_tc_fp8_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
+            cudaFuncAttributeMaxDynamicSharedMemorySize, 81920));
         CUDA_CHECK(cudaFuncSetAttribute(
             paged_attn_prefill_tc_fp8_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100));

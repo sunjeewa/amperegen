@@ -114,9 +114,13 @@ struct EngineConfig {
     bool draft_fp8 = true;     // 100% lossless for target!
     bool fp8_lm_draft = true;  // 100% lossless for target!
     bool enable_cuda_graph = true;
-    size_t kv_pool_bytes = 18ULL * 1024 * 1024 * 1024; // ~589K FP8 KV tokens (~3x SGLang!)
-    int prefix_cache_slots = 24; // Hybrid KV + GDN + DFlash2 cached prefix checkpoints in VRAM (0 = disabled)
+    size_t kv_pool_bytes = 18ULL * 1024 * 1024 * 1024; // ~589K FP8 KV tokens on 64GB (auto-sized on <48GB)
+    int prefix_cache_slots = 24; // Hybrid KV + GDN/SWA + draft cached prefix checkpoints in VRAM (0 = disabled)
     int decode_log_interval = 40; // SGLang-style periodic decode telemetry log interval (steps)
+    bool explicit_max_running = false;
+    bool explicit_chunk_size = false;
+    bool explicit_kv_pool = false;
+    bool explicit_prefix_cache = false;
 };
 
 struct EngineMetrics {

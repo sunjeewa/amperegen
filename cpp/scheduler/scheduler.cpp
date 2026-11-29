@@ -58,12 +58,18 @@ void Scheduler::init(const EngineConfig& config) {
         inkling2.init_context();
         load_inkling2_weights(cfg.model_dir, inkling2.weights, inkling2.ctx.stream);
 
-        int active_slots = cfg.max_running_requests + 2;
         if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
         {
             size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            bool compact_vram = (total_b < (48ULL * 1024 * 1024 * 1024));
+            if (compact_vram) {
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) cfg.chunked_prefill_size = 2048;
+                if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
+                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 4) cfg.prefix_cache_slots = 4;
+            }
+            int active_slots = cfg.max_running_requests + 2;
             size_t swa_per_slot = (size_t)Inkling2Config::NUM_LOCAL_VISITS * 2 *
                                   Inkling2Config::SWA_WINDOW * Inkling2Config::KV_DIM;
             size_t sconv_per_slot = (size_t)Inkling2Config::NUM_VISITS * 3 *
@@ -75,18 +81,41 @@ void Scheduler::init(const EngineConfig& config) {
             size_t logits_per_slot = (size_t)Inkling2Config::UNPADDED_VOCAB_SIZE * 2;
             size_t bytes_per_slot = swa_per_slot + sconv_per_slot + mtp_per_slot + logits_per_slot;
             size_t ws_est = (size_t)cfg.chunked_prefill_size * 262144ULL + (384ULL * 1024 * 1024);
-            size_t mtp_fixed = enable_inkling2_mtp_ ? (1100ULL * 1024 * 1024) : 0;
-            size_t fixed_est = ws_est + mtp_fixed + cfg.kv_pool_bytes +
-                               (size_t)active_slots * bytes_per_slot +
-                               (2048ULL * 1024 * 1024);
-            int max_safe_cache = (free_b > fixed_est) ? (int)((free_b - fixed_est) / bytes_per_slot) : 0;
-            if (cfg.prefix_cache_slots > max_safe_cache) {
-                fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve >=2 GiB VRAM headroom (free=%.2f GB)\n",
-                        cfg.prefix_cache_slots, max_safe_cache, free_b / 1e9);
-                cfg.prefix_cache_slots = max_safe_cache;
+            size_t mtp_fixed = enable_inkling2_mtp_ ? (960ULL * 1024 * 1024) : 0;
+            size_t headroom_b = compact_vram ? (1536ULL * 1024 * 1024) : (2048ULL * 1024 * 1024);
+            size_t base_fixed = ws_est + mtp_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
+
+            if ((!cfg.explicit_kv_pool && compact_vram) || cfg.kv_pool_bytes == 0) {
+                size_t max_cache_b = avail_pools / 4;
+                int fit_cache = (int)(max_cache_b / bytes_per_slot);
+                if (cfg.prefix_cache_slots > fit_cache) cfg.prefix_cache_slots = fit_cache;
+                size_t kv_auto = (avail_pools > (size_t)cfg.prefix_cache_slots * bytes_per_slot)
+                    ? (avail_pools - (size_t)cfg.prefix_cache_slots * bytes_per_slot) : 0;
+                kv_auto = (kv_auto / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                cfg.kv_pool_bytes = std::max<size_t>(kv_auto, 256ULL * 1024 * 1024);
+                fprintf(stderr, "[scheduler] Auto-sized for %.1f GiB GPU: kv_pool=%.2f GiB, prefix_cache=%d, max_running=%d, chunk=%d (free=%.2f GiB)\n",
+                        total_b / 1073741824.0, cfg.kv_pool_bytes / 1073741824.0,
+                        cfg.prefix_cache_slots, cfg.max_running_requests, cfg.chunked_prefill_size, free_b / 1073741824.0);
+            } else {
+                if (cfg.kv_pool_bytes > avail_pools) {
+                    size_t clamped_kv = (avail_pools / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                    clamped_kv = std::max<size_t>(clamped_kv, 256ULL * 1024 * 1024);
+                    fprintf(stderr, "[scheduler] Clamping kv_pool %.2f -> %.2f GiB to fit free VRAM (free=%.2f GiB)\n",
+                            cfg.kv_pool_bytes / 1073741824.0, clamped_kv / 1073741824.0, free_b / 1073741824.0);
+                    cfg.kv_pool_bytes = clamped_kv;
+                }
+                int max_safe_cache = (avail_pools > cfg.kv_pool_bytes)
+                    ? (int)((avail_pools - cfg.kv_pool_bytes) / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > max_safe_cache) {
+                    fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve VRAM headroom (free=%.2f GiB)\n",
+                            cfg.prefix_cache_slots, max_safe_cache, free_b / 1073741824.0);
+                    cfg.prefix_cache_slots = max_safe_cache;
+                }
             }
         }
 
+        int active_slots = cfg.max_running_requests + 2;
         int max_slots = active_slots + cfg.prefix_cache_slots;
         max_blocks_per_seq_ = (cfg.context_length + Inkling2Config::KV_BLOCK_SIZE - 1) / Inkling2Config::KV_BLOCK_SIZE + 8;
 
@@ -112,13 +141,19 @@ void Scheduler::init(const EngineConfig& config) {
             cfg.model_dir, target.weights, cfg.enable_dflash && cfg.fp8_lm_draft,
             target.ctx.stream, cfg.weight_backend);
 
-        int active_slots = cfg.max_running_requests + 2;
         if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
-        // Auto-cap prefix_cache_slots against live free VRAM so we always keep >= 2.0 GiB headroom
+        // Auto-size / auto-cap KV pool & prefix_cache_slots against live free VRAM (32 GB RTX 5090 -> 96 GB PRO 6000)
         {
             size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            bool compact_vram = (total_b < (48ULL * 1024 * 1024 * 1024));
+            if (compact_vram) {
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) cfg.chunked_prefill_size = 2048;
+                if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
+                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 4) cfg.prefix_cache_slots = 4;
+            }
+            int active_slots = cfg.max_running_requests + 2;
             size_t bytes_per_slot = (size_t)Qwen35Config::NUM_GDN_LAYERS *
                 ((size_t)48 * 128 * 128 + (size_t)10240 * 3) * 2;
             if (cfg.enable_dflash) {
@@ -126,18 +161,46 @@ void Scheduler::init(const EngineConfig& config) {
                     DFlash2Config::SLIDING_WINDOW * DFlash2Config::NUM_KV_HEADS * DFlash2Config::HEAD_DIM * 2;
             }
             bytes_per_slot += (size_t)Qwen35Config::VOCAB_SIZE * 2; // cached exact-hit logits
-            size_t fixed_est = (size_t)(4.3e9) + cfg.kv_pool_bytes +
-                (cfg.enable_dflash ? (size_t)(2.8e9) : 0) +
-                (size_t)active_slots * bytes_per_slot +
-                (2048ULL * 1024 * 1024);
-            int max_safe_cache = (free_b > fixed_est) ? (int)((free_b - fixed_est) / bytes_per_slot) : 0;
-            if (cfg.prefix_cache_slots > max_safe_cache) {
-                fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve >=2 GiB VRAM headroom (free=%.2f GB)\n",
-                        cfg.prefix_cache_slots, max_safe_cache, free_b / 1e9);
-                cfg.prefix_cache_slots = max_safe_cache;
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 355000ULL +
+                            (size_t)cfg.max_running_requests * cfg.block_size * 1650000ULL +
+                            (600ULL * 1024 * 1024);
+            size_t ver_est = (size_t)cfg.max_running_requests * cfg.block_size * Qwen35Config::NUM_GDN_LAYERS * 82112ULL +
+                             (32ULL * 1024 * 1024);
+            size_t draft_fixed = cfg.enable_dflash ? (2600ULL * 1024 * 1024) : 0;
+            size_t headroom_b = compact_vram ? (1536ULL * 1024 * 1024) : (2048ULL * 1024 * 1024);
+            size_t base_fixed = ws_est + ver_est + draft_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
+
+            if ((!cfg.explicit_kv_pool && compact_vram) || cfg.kv_pool_bytes == 0) {
+                size_t max_cache_b = avail_pools / 4;
+                int fit_cache = (int)(max_cache_b / bytes_per_slot);
+                if (cfg.prefix_cache_slots > fit_cache) cfg.prefix_cache_slots = fit_cache;
+                size_t kv_auto = (avail_pools > (size_t)cfg.prefix_cache_slots * bytes_per_slot)
+                    ? (avail_pools - (size_t)cfg.prefix_cache_slots * bytes_per_slot) : 0;
+                kv_auto = (kv_auto / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                cfg.kv_pool_bytes = std::max<size_t>(kv_auto, 256ULL * 1024 * 1024);
+                fprintf(stderr, "[scheduler] Auto-sized for %.1f GiB GPU: kv_pool=%.2f GiB, prefix_cache=%d, max_running=%d, chunk=%d (free=%.2f GiB)\n",
+                        total_b / 1073741824.0, cfg.kv_pool_bytes / 1073741824.0,
+                        cfg.prefix_cache_slots, cfg.max_running_requests, cfg.chunked_prefill_size, free_b / 1073741824.0);
+            } else {
+                if (cfg.kv_pool_bytes > avail_pools) {
+                    size_t clamped_kv = (avail_pools / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                    clamped_kv = std::max<size_t>(clamped_kv, 256ULL * 1024 * 1024);
+                    fprintf(stderr, "[scheduler] Clamping kv_pool %.2f -> %.2f GiB to fit free VRAM (free=%.2f GiB)\n",
+                            cfg.kv_pool_bytes / 1073741824.0, clamped_kv / 1073741824.0, free_b / 1073741824.0);
+                    cfg.kv_pool_bytes = clamped_kv;
+                }
+                int max_safe_cache = (avail_pools > cfg.kv_pool_bytes)
+                    ? (int)((avail_pools - cfg.kv_pool_bytes) / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > max_safe_cache) {
+                    fprintf(stderr, "[scheduler] Clamping prefix_cache_slots %d -> %d to preserve VRAM headroom (free=%.2f GiB)\n",
+                            cfg.prefix_cache_slots, max_safe_cache, free_b / 1073741824.0);
+                    cfg.prefix_cache_slots = max_safe_cache;
+                }
             }
         }
 
+        int active_slots = cfg.max_running_requests + 2;
         int max_slots = active_slots + cfg.prefix_cache_slots;
         max_blocks_per_seq_ = (cfg.context_length + Qwen35Config::KV_BLOCK_SIZE - 1) / Qwen35Config::KV_BLOCK_SIZE + 8;
 

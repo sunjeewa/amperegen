@@ -3,7 +3,7 @@
 [![CI](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml/badge.svg)](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A standalone C++20 and CUDA (`sm_80`) inference engine for running **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**) and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**) on **NVIDIA Ampere 64GB+ GPUs** (CMP 170HX 64GB, A100 80GB). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary.
+A bare-metal C++20/CUDA inference engine (`sm_80+`: Ampere, Ada, Hopper, Blackwell) for **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**) and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary with zero Python runtime.
 
 Compared to SGLang 0.5.20 on a CMP 170HX 64GB, `amperegen` boots faster (~20s vs ~34s warm), decodes faster, fits up to 3× more KV cache, and handles 16 concurrent requests instead of 7. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for measured numbers.
 
@@ -20,19 +20,22 @@ Compared to SGLang 0.5.20 on a CMP 170HX 64GB, `amperegen` boots faster (~20s vs
 - **Qwen3.8-27B** uses compile-time weight plugins under `cpp/weights/` (`--weight-backend auto | qwen_fp8 | redhat_int4`) with an external DFlash2 draft checkpoint (`--draft-path`).
 - **Inkling-2-Mini** (`inkling2_loop`, 24 physical layers → 48 looped visits, 128-expert top-8 MoE, SWA-1024 + global attention, 1M max context) runs text-only natively with its built-in 3-layer BF16 + folded RNN Markov DSpark drafter (`mtp.safetensors`, auto-enabled unless `--no-spec` is passed).
 
-## Recipes (64GB GPU)
+## Recipes
 
-Tested configurations for a 64GB Ampere GPU (`--context-length 200000 --max-running-requests 16 --block-size 8`):
+Tested / sized configurations across 32 GB (RTX 5090) and 64 GB+ (CMP 170HX, A100, H100, RTX PRO 6000) GPUs (`--block-size 8`):
 
-| Recipe | Backend | `--kv-pool-gb` | `--prefix-cache-slots` | KV Capacity | Total VRAM | Use Case |
-|---|---|---:|---:|---:|---:|---|
-| **FP8 Default** | `qwen_fp8` | `18` | `24` | 589k tok | ~59 GB | Reference Qwen3.8 FP8 quality |
-| **INT4 Max Cache** | `redhat_int4` | `18` | `48` | 589k tok | ~52 GB | Fastest Qwen3.8 decode + heavy prefix caching |
-| **INT4 2× 200k Agents** | `redhat_int4` | `13` | `48` | 426k tok | ~47 GB | Two parallel 200k-context Qwen3.8 agents |
-| **Inkling-2-Mini 1M KV** | `inkling2_nvfp4_mxfp8` | `18` | `16` | 1.05M tok | ~44 GB | Looped MoE + built-in DSpark MTP + 1M KV pool |
+| Recipe | Target GPU | Backend | `--kv-pool-gb` | `--prefix-cache-slots` | KV Capacity | Total VRAM | Use Case |
+|---|---|---|---:|---:|---:|---:|---|
+| **FP8 Default** | 64GB+ | `qwen_fp8` | `18` | `24` | 589k tok | ~59 GB | Reference Qwen3.8 FP8 quality |
+| **INT4 Max Cache** | 64GB+ | `redhat_int4` | `18` | `48` | 589k tok | ~52 GB | Fastest Qwen3.8 decode + heavy prefix caching |
+| **INT4 2× 200k Agents** | 64GB+ | `redhat_int4` | `13` | `48` | 426k tok | ~47 GB | Two parallel 200k-context Qwen3.8 agents |
+| **Inkling-2-Mini 1M KV** | 64GB+ | `inkling2_nvfp4_mxfp8` | `18` | `16` | 1.05M tok | ~44 GB | Looped MoE + built-in DSpark MTP + 1M KV pool |
+| **RTX 5090 Qwen INT4** | 32GB (`sm_120`) | `redhat_int4` | `auto` (~4.5) | `4` | ~147k tok | ~30 GB | Single/4-req 128K agent on RTX 5090 (`--chunked-prefill-size 2048`) |
+| **RTX 5090 Inkling-2** | 32GB (`sm_120`) | `inkling2_nvfp4_mxfp8` | `auto` (~8) | `4` | ~465k tok | ~29 GB | Inkling-2-Mini + DSpark MTP on RTX 5090 (`--chunked-prefill-size 2048`) |
 
 Quick sizing guide:
-- **KV cache (`--kv-pool-gb`)**: 1 GB holds ~32,768 tokens for Qwen3.8 (16 full-attn layers) or ~58,254 tokens for Inkling-2-Mini with DSpark MTP (8 target + 1 MTP global layers).
+- **Automatic `< 48 GB` sizing**: On 24–32 GB GPUs (e.g., RTX 5090), omitted flags automatically default to `--chunked-prefill-size 2048`, `--max-running-requests 4`, `--prefix-cache-slots 4`, and `--kv-pool-gb auto`.
+- **KV cache (`--kv-pool-gb`)**: Accepts integers, decimals (e.g., `4.5`), or `auto`. 1 GB holds ~32,768 tokens for Qwen3.8 (16 full-attn layers) or ~58,254 tokens for Inkling-2-Mini with DSpark MTP (8 target + 1 MTP global layers).
 - **Prefix cache (`--prefix-cache-slots`)**: caches KV, recurrent/SWA, and draft states across turns (~121 MB/slot for Qwen3.8; ~95 MB/slot for Inkling-2-Mini + MTP) and auto-clamps if VRAM is tight.
 - **Concurrency (`--max-running-requests`)**: max simultaneous active requests (up to 16); extra requests wait in the queue.
 
@@ -46,15 +49,24 @@ Quick sizing guide:
 
 ## Requirements
 
-- NVIDIA Ampere GPU (`sm_80`) with ≥ 64 GB VRAM (CMP 170HX 64GB, A100 80GB)
-- CUDA Toolkit 12.x, C++20 compiler, CMake ≥ 3.22, Ninja, `pkg-config`
+- NVIDIA GPU with Compute Capability ≥ `sm_80` (Ampere `sm_80`/`sm_86`, Ada `sm_89`, Hopper `sm_90`, Blackwell `sm_100`/`sm_120`; ≥ 32 GB VRAM for Qwen3.8 INT4 / Inkling-2-Mini, ≥ 64 GB for Qwen3.8 FP8)
+- CUDA Toolkit 12.x (12.8+ required for Blackwell `sm_120` / RTX 5090), C++20 compiler, CMake ≥ 3.24 (for `native` arch detection; ≥ 3.22 with explicit `-DCMAKE_CUDA_ARCHITECTURES`), Ninja, `pkg-config`
 - `libpcre2-8` and `libutf8proc` development headers (`dnf install pcre2-devel utf8proc-devel` on Fedora, `apt install libpcre2-dev libutf8proc-dev` on Ubuntu/Debian)
 
 ## Build
 
+By default, CMake auto-detects the local GPU architecture (`CMAKE_CUDA_ARCHITECTURES=native`):
+
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests
+```
+
+To target a specific GPU (for example RTX 5090 `sm_120`, or a multi-arch binary):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=120
+# or multi-arch: -DCMAKE_CUDA_ARCHITECTURES="80;86;89;90;120"
 ```
 
 To build with only one weight plugin (for example INT4 only):

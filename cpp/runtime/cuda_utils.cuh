@@ -82,6 +82,22 @@ private:
     size_t offset_ = 0;
 };
 
+inline int gpu_sm_count() {
+    static int cached = 0;
+    if (cached <= 0) {
+        int dev = 0;
+        int count = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+            count > 0) {
+            cached = count;
+        } else {
+            cached = 70;
+        }
+    }
+    return cached;
+}
+
 struct CudaContext {
     cublasHandle_t cublas = nullptr;
     cublasLtHandle_t cublas_lt = nullptr;
@@ -89,9 +105,22 @@ struct CudaContext {
     cudaStream_t aux_stream = nullptr;
     void* cublas_workspace = nullptr;
     size_t cublas_workspace_bytes = 32 * 1024 * 1024; // 32 MB
+    int sm_count = 70;
+    int cc_major = 8;
+    int cc_minor = 0;
+    size_t total_vram_bytes = 0;
 
     void init() {
         CUDA_CHECK(cudaSetDevice(0));
+        cudaDeviceProp prop{};
+        CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+        sm_count = prop.multiProcessorCount;
+        cc_major = prop.major;
+        cc_minor = prop.minor;
+        total_vram_bytes = prop.totalGlobalMem;
+        fprintf(stderr, "[cuda] GPU: %s (sm_%d%d, %d SMs, %.2f GiB VRAM)\n",
+                prop.name, cc_major, cc_minor, sm_count,
+                (double)total_vram_bytes / (1024.0 * 1024.0 * 1024.0));
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream, cudaStreamNonBlocking));
         CUBLAS_CHECK(cublasCreate(&cublas));

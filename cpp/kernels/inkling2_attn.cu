@@ -1515,7 +1515,8 @@ void inkling2_attn_decode_launch(
     int eff_len = is_local ? min(max_seq_len_hint, Inkling2Config::SWA_WINDOW) : max_seq_len_hint;
     int num_splits = 1;
     if (eff_len > 256) {
-        int target_ctas = (!is_local && eff_len >= 2048) ? (70 * 4) : (70 * 2);
+        int sm = gpu_sm_count();
+        int target_ctas = (!is_local && eff_len >= 2048) ? (sm * 4) : (sm * 2);
         int base_ctas = B * Inkling2Config::NUM_KV_HEADS;
         int want = (target_ctas + base_ctas - 1) / base_ctas;
         int max_by_len = (eff_len + 63) / 64;
