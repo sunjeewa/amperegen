@@ -43,8 +43,118 @@ inline std::string local_timestamp() {
 void Scheduler::init(const EngineConfig& config) {
     cfg = config;
 
-    auto ink_probe = probe_inkling2_checkpoint(cfg.model_dir);
-    if (ink_probe.is_inkling2) {
+    auto q4_probe = probe_qwen4_checkpoint(cfg.model_dir);
+    auto ink_probe = q4_probe.is_qwen4 ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);
+    if (q4_probe.is_qwen4) {
+        if (!q4_probe.ok) {
+            throw std::runtime_error("Qwen4 checkpoint qualification failed: " + q4_probe.reason);
+        }
+        model_family_ = ModelFamily::QWEN4_MOE;
+        qwen4_has_mtp_ = q4_probe.has_mtp;
+        enable_qwen4_mtp_ = q4_probe.has_mtp && config.enable_dflash;
+        cfg.enable_dflash = false; // Qwen4 uses native 1-layer BF16 MTP
+        if (enable_qwen4_mtp_) {
+            if (!cfg.explicit_block_size) {
+                cfg.block_size = Qwen4Config::MTP_DEFAULT_BLOCK_SIZE; // 4 (1 anchor + 3 drafts)
+            } else {
+                cfg.block_size = std::max(2, std::min(Qwen4Config::MTP_MAX_BLOCK_SIZE, cfg.block_size));
+            }
+        } else {
+            cfg.block_size = 1;
+        }
+        qwen4.init_context();
+        qwen4.load_weights(cfg.model_dir, cfg.ple_offload);
+
+        if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
+
+        {
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            bool compact_vram = (total_b < (48ULL * 1024 * 1024 * 1024));
+            bool ultra_compact = (total_b < (28ULL * 1024 * 1024 * 1024));
+            if (ultra_compact) {
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 1024) cfg.chunked_prefill_size = 1024;
+                if (!cfg.explicit_max_running && cfg.max_running_requests > 2) cfg.max_running_requests = 2;
+                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 2) cfg.prefix_cache_slots = 2;
+            } else if (compact_vram) {
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) cfg.chunked_prefill_size = 2048;
+                if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
+                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 6) cfg.prefix_cache_slots = 6;
+            } else {
+                // Default 4096 prefill chunk on 64GB+ saturates Tensor Cores while keeping workspace compact
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 4096) cfg.chunked_prefill_size = 4096;
+            }
+
+            int active_slots = cfg.max_running_requests + 2;
+            size_t gdn_per_slot = (size_t)Qwen4Config::NUM_GDN_LAYERS *
+                                  ((size_t)Qwen4Config::GDN_V_HEADS * 128 * 128 * sizeof(float) +
+                                   (size_t)Qwen4Config::GDN_CONV_DIM * 3 * 2);
+            size_t ple_qsa_per_slot = (size_t)Qwen4Config::NUM_QSA_LAYERS * 3 * 128 * 2 +
+                                      (size_t)Qwen4Config::PLE_CONV_STATE_LEN * Qwen4Config::HC_HIDDEN_SIZE * 2;
+            size_t mtp_per_slot = enable_qwen4_mtp_
+                ? ((size_t)3 * 128 * 2 + (size_t)Qwen4Config::HC_HIDDEN_SIZE * 2)
+                : 0;
+            size_t logits_per_slot = (size_t)Qwen4Config::VOCAB_SIZE * 2;
+            size_t bytes_per_slot = gdn_per_slot + ple_qsa_per_slot + mtp_per_slot + logits_per_slot;
+
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 260000ULL +
+                            (size_t)cfg.max_running_requests * std::max(1, cfg.block_size) * 3200000ULL +
+                            (256ULL * 1024 * 1024);
+            size_t mtp_fixed = enable_qwen4_mtp_ ? (2048ULL * 1024 * 1024) : 0;
+            size_t headroom_b = ultra_compact ? (768ULL * 1024 * 1024)
+                              : (compact_vram ? (1024ULL * 1024 * 1024) : (1280ULL * 1024 * 1024));
+            size_t base_fixed = ws_est + mtp_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
+
+            if ((!cfg.explicit_kv_pool && (compact_vram || cfg.kv_pool_bytes > avail_pools)) || cfg.kv_pool_bytes == 0) {
+                size_t max_cache_b = avail_pools / 3;
+                int fit_cache = (int)(max_cache_b / bytes_per_slot);
+                if (cfg.prefix_cache_slots > fit_cache) cfg.prefix_cache_slots = fit_cache;
+                size_t kv_auto = (avail_pools > (size_t)cfg.prefix_cache_slots * bytes_per_slot)
+                    ? (avail_pools - (size_t)cfg.prefix_cache_slots * bytes_per_slot) : 0;
+                kv_auto = (kv_auto / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                cfg.kv_pool_bytes = std::max<size_t>(kv_auto, 256ULL * 1024 * 1024);
+                fprintf(stderr, "[scheduler] Auto-sized Qwen4 for %.1f GiB GPU: kv_pool=%.2f GiB, prefix_cache=%d, max_running=%d, chunk=%d (free=%.2f GiB)\n",
+                        total_b / 1073741824.0, cfg.kv_pool_bytes / 1073741824.0,
+                        cfg.prefix_cache_slots, cfg.max_running_requests, cfg.chunked_prefill_size, free_b / 1073741824.0);
+            } else {
+                if (cfg.kv_pool_bytes > avail_pools) {
+                    size_t clamped_kv = (avail_pools / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                    clamped_kv = std::max<size_t>(clamped_kv, 256ULL * 1024 * 1024);
+                    fprintf(stderr, "[scheduler] Clamping Qwen4 kv_pool %.2f -> %.2f GiB to fit free VRAM (free=%.2f GiB)\n",
+                            cfg.kv_pool_bytes / 1073741824.0, clamped_kv / 1073741824.0, free_b / 1073741824.0);
+                    cfg.kv_pool_bytes = clamped_kv;
+                }
+                int max_safe_cache = (avail_pools > cfg.kv_pool_bytes)
+                    ? (int)((avail_pools - cfg.kv_pool_bytes) / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > max_safe_cache) {
+                    fprintf(stderr, "[scheduler] Clamping Qwen4 prefix_cache_slots %d -> %d to preserve VRAM headroom (free=%.2f GiB)\n",
+                            cfg.prefix_cache_slots, max_safe_cache, free_b / 1073741824.0);
+                    cfg.prefix_cache_slots = max_safe_cache;
+                }
+            }
+        }
+
+        int active_slots = cfg.max_running_requests + 2;
+        int max_slots = active_slots + cfg.prefix_cache_slots;
+        int rope_max_pos = std::max(262144, cfg.context_length + 1024);
+
+        // Share --kv-pool-gb across 10 target QSA layers + 1 MTP QSA layer (11 total)
+        size_t target_kv_bytes = enable_qwen4_mtp_ ? (cfg.kv_pool_bytes * 10 / 11) : cfg.kv_pool_bytes;
+        qwen4.init_workspace_and_pools(
+            cfg.chunked_prefill_size,
+            max_slots,
+            cfg.max_running_requests,
+            std::max(1, cfg.block_size),
+            target_kv_bytes,
+            rope_max_pos);
+
+        if (enable_qwen4_mtp_) {
+            qwen4_mtp.init(
+                cfg.model_dir, qwen4, max_slots, cfg.max_running_requests,
+                cfg.block_size, cfg.chunked_prefill_size, qwen4.ctx.stream);
+        }
+    } else if (ink_probe.is_inkling2) {
         if (!ink_probe.ok) {
             throw std::runtime_error("Inkling-2-Mini checkpoint qualification failed: " + ink_probe.reason);
         }
@@ -292,7 +402,7 @@ void Scheduler::init(const EngineConfig& config) {
     CUDA_CHECK(cudaMallocHost(&h_out_, (size_t)MAX_BS * (cfg.block_size + 4) * sizeof(int32_t)));
 
     fprintf(stderr, "[scheduler] Ready (%s): max_running=%d ctx=%d spec=%s block_size=%d kv_blocks=%d (%d tokens) prefix_cache=%d slots\n",
-            is_inkling2() ? "inkling2_loop" : "qwen3_5",
+            model_family_name(),
             cfg.max_running_requests, cfg.context_length, spec_algorithm_name().c_str(), cfg.block_size,
             num_kv_blocks, num_kv_blocks * active_kv_block_size(),
             cfg.prefix_cache_slots);
@@ -339,7 +449,10 @@ void Scheduler::stop() {
     dfree(d_cached_logits_);
     checkpoints_.clear();
 
-    if (is_inkling2()) {
+    if (is_qwen4()) {
+        if (enable_qwen4_mtp_) qwen4_mtp.destroy();
+        qwen4.destroy();
+    } else if (is_inkling2()) {
         if (enable_inkling2_mtp_) inkling2_mtp.destroy();
         inkling2.destroy();
     } else {
@@ -512,6 +625,7 @@ void Scheduler::save_prefix_checkpoint(
     if ((int)req->kv_blocks.size() < n_full + (has_tail ? 1 : 0)) return;
 
     int32_t tail_blk = -1;
+    int32_t cow_last_full = -1;
     if (has_tail) {
         if (transfer_slot_on_finish) {
             // Request is done writing; safe to share its tail block directly (refcount will become 1 after release_request)
@@ -522,6 +636,12 @@ void Scheduler::save_prefix_checkpoint(
             if (tail_blk < 0) return;
             active_copy_kv_block(tail_blk, req->kv_blocks[n_full], st);
         }
+    } else if (!transfer_slot_on_finish && n_full > 0 && is_qwen4() && enable_qwen4_mtp_) {
+        // For Qwen4 MTP, pos L-1 (offset 15 of block n_full-1) is written on the next step/extend!
+        // Make a private CoW copy of block n_full-1 so req cannot mutate the checkpoint's MTP KV!
+        cow_last_full = alloc_kv_block();
+        if (cow_last_full < 0) return;
+        active_copy_kv_block(cow_last_full, req->kv_blocks[n_full - 1], st);
     }
 
     int cp_slot = -1;
@@ -539,7 +659,12 @@ void Scheduler::save_prefix_checkpoint(
     cp.last_used_tick = ++cache_clock_;
     cp.tokens.assign(tok_data, tok_data + L);
     cp.full_kv_blocks.assign(req->kv_blocks.begin(), req->kv_blocks.begin() + n_full);
-    for (int32_t blk : cp.full_kv_blocks) incref_kv_block(blk);
+    if (cow_last_full >= 0) {
+        for (int i = 0; i < n_full - 1; ++i) incref_kv_block(cp.full_kv_blocks[i]);
+        cp.full_kv_blocks[n_full - 1] = cow_last_full; // already refcnt=1 from alloc_kv_block
+    } else {
+        for (int32_t blk : cp.full_kv_blocks) incref_kv_block(blk);
+    }
     cp.tail_kv_block = tail_blk;
     cp.state_slot = cp_slot;
 
@@ -737,6 +862,9 @@ void Scheduler::admit_waiting() {
             continue;
         }
         int new_blocks_needed = std::max(0, total_needed_blocks - shared_full);
+        if (is_qwen4() && enable_qwen4_mtp_ && matched_len > 0 && (matched_len % kv_blk_sz == 0)) {
+            new_blocks_needed += 1; // CoW copy of last shared full block for MTP pos matched_len-1
+        }
 
         // Evict LRU checkpoints (excluding our matched cp!) if needed for state slot or KV blocks
         while (free_state_slots_.empty()) {
@@ -787,6 +915,15 @@ void Scheduler::admit_waiting() {
                 int32_t new_tail = alloc_kv_block(cp_id);
                 active_copy_kv_block(new_tail, cp_tail_blk, st);
                 req->kv_blocks.push_back(new_tail);
+            } else if (is_qwen4() && enable_qwen4_mtp_ && !req->kv_blocks.empty()) {
+                // Qwen4 MTP will write offset 15 (MTP pos matched_len-1) into the last block!
+                int32_t old_last = req->kv_blocks.back();
+                int32_t new_last = alloc_kv_block(cp_id);
+                if (new_last >= 0) {
+                    active_copy_kv_block(new_last, old_last, st);
+                    decref_kv_block(old_last);
+                    req->kv_blocks.back() = new_last;
+                }
             }
             // Restore recurrent/SWA/DFlash state (~0.15 ms GPU-to-GPU!)
             active_copy_state_slot(req->state_slot, cp_state_slot, st);
@@ -874,7 +1011,19 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, &sslot, 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
-    if (is_inkling2()) {
+    if (is_qwen4()) {
+        qwen4.forward_prefill(
+            d_tok_, d_pos_, d_slots_, d_bt_, d_sslots_, d_cu_, d_kvlen_,
+            d_last_idx_, nullptr,
+            1, chunk, chunk, off + chunk, max_blocks_per_seq_, st,
+            /*compute_logits=*/is_last, nullptr);
+        if (enable_qwen4_mtp_) {
+            qwen4_mtp.materialize_prefill(
+                qwen4, d_tok_, qwen4.ws.hc_hidden,
+                req->kv_blocks.data(), d_bt_, d_sslots_,
+                sslot, off, chunk, max_blocks_per_seq_, st);
+        }
+    } else if (is_inkling2()) {
         inkling2.forward_prefill(
             d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
             1, chunk, chunk, max_blocks_per_seq_,
@@ -1017,8 +1166,8 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         if (!r->sampling.is_greedy()) { all_greedy = false; break; }
     }
 
-    // Use DSpark MTP (Inkling-2-Mini) or DFlash2 (Qwen3.8) speculative decoding when enabled!
-    bool run_spec = is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash;
+    // Use Qwen4 MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) speculative decoding when enabled!
+    bool run_spec = is_qwen4() ? enable_qwen4_mtp_ : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash);
     int q_len = run_spec ? cfg.block_size : 1;
 
     // Ensure KV blocks for q_len tokens for every request in batch
@@ -1061,6 +1210,22 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
     CUDA_CHECK(cudaMemcpyAsync(d_kvlen_, h_kv.data(), B * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, h_ss.data(), B * 4, cudaMemcpyHostToDevice, st));
 
+    // Bucketed QSA hint & graph key for Qwen4 (dense <= 2051 skips indexer completely!)
+    int q4_bucket = 0;
+    int q4_seq_hint = 2051;
+    if (is_qwen4()) {
+        if (max_seq_hint <= Qwen4Config::INDEX_BUDGET + Qwen4Config::INDEX_TAIL_MAX) {
+            q4_bucket = 0; q4_seq_hint = Qwen4Config::INDEX_BUDGET + Qwen4Config::INDEX_TAIL_MAX;
+        } else if (max_seq_hint <= 16384) {
+            q4_bucket = 1; q4_seq_hint = 16384;
+        } else if (max_seq_hint <= 65536) {
+            q4_bucket = 2; q4_seq_hint = 65536;
+        } else {
+            q4_bucket = 3; q4_seq_hint = std::max(262144, max_seq_hint);
+        }
+    }
+    const int graph_key = is_qwen4() ? (B * 4 + q4_bucket) : B;
+
     if (run_spec) {
         CUDA_CHECK(cudaMemcpyAsync(d_anchor_, h_anchor.data(), B * 4, cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_prefix_len_, h_prefix.data(), B * 4, cudaMemcpyHostToDevice, st));
@@ -1090,7 +1255,36 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         }
 
         auto enqueue_spec = [&]() {
-            if (is_inkling2()) {
+            if (is_qwen4()) {
+                qwen4_mtp.propose_candidates(
+                    qwen4, d_anchor_, d_prefix_len_, d_sslots_,
+                    d_bt_, max_blocks_per_seq_, q4_seq_hint,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_pos_, d_candidates_,
+                    B, q_len, st);
+                qwen4.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_sslots_, d_kvlen_,
+                    B, q_len, max_blocks_per_seq_, q4_seq_hint,
+                    /*commit_inplace=*/false, st);
+                if (all_greedy) {
+                    launch_argmax(qwen4.ws.logits, d_top1_, B * q_len, Qwen4Config::VOCAB_SIZE, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        B, q_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        qwen4.ws.logits, d_candidates_, qwen4_mtp.ws.topk_ids, qwen4_mtp.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        B, q_len, Qwen4Config::VOCAB_SIZE, st);
+                }
+                qwen4.commit_verify(d_sslots_, d_prefix_len_, d_commit_, B, q_len, st);
+                qwen4_mtp.commit_verify(
+                    qwen4, d_candidates_, qwen4.ws.hc_hidden, d_prefix_len_, d_commit_,
+                    d_sslots_, d_bt_, B, q_len, max_blocks_per_seq_, st);
+            } else if (is_inkling2()) {
                 inkling2_mtp.propose_candidates(
                     inkling2, d_anchor_, d_prefix_len_, d_sslots_,
                     d_bt_, max_blocks_per_seq_, 65536,
@@ -1153,11 +1347,11 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
 
         auto& gmap = all_greedy ? greedy_spec_graphs_ : sampling_spec_graphs_;
         if (cfg.enable_cuda_graph) {
-            auto it = gmap.find(B);
+            auto it = gmap.find(graph_key);
             if (it == gmap.end()) {
                 enqueue_spec();
                 CUDA_CHECK(cudaStreamSynchronize(st));
-                gmap[B] = GraphEntry{nullptr, nullptr};
+                gmap[graph_key] = GraphEntry{nullptr, nullptr};
             } else if (it->second.exec == nullptr) {
                 CUDA_CHECK(cudaStreamSynchronize(st));
                 CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
@@ -1298,7 +1492,12 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_meta_, B * 4, cudaMemcpyHostToDevice, st));
 
         auto enqueue_dec = [&]() {
-            if (is_inkling2()) {
+            if (is_qwen4()) {
+                qwen4.forward_decode(
+                    d_tok_, d_pos_, d_slots_, d_bt_, d_sslots_, d_kvlen_,
+                    B, 1, max_blocks_per_seq_, q4_seq_hint,
+                    /*commit_inplace=*/true, st);
+            } else if (is_inkling2()) {
                 inkling2.forward_decode(
                     d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
                     B, 1, max_blocks_per_seq_, 65536,
@@ -1316,11 +1515,11 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         };
 
         if (cfg.enable_cuda_graph) {
-            auto it = nospec_graphs_.find(B);
+            auto it = nospec_graphs_.find(graph_key);
             if (it == nospec_graphs_.end()) {
                 enqueue_dec();
                 CUDA_CHECK(cudaStreamSynchronize(st));
-                nospec_graphs_[B] = GraphEntry{nullptr, nullptr};
+                nospec_graphs_[graph_key] = GraphEntry{nullptr, nullptr};
             } else if (it->second.exec == nullptr) {
                 CUDA_CHECK(cudaStreamSynchronize(st));
                 CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));

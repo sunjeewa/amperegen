@@ -74,4 +74,27 @@ private:
     std::unordered_map<std::string, TensorInfo> tensors_;
 };
 
+// Multi-shard mmap reader supporting model.safetensors.index.json (or single model.safetensors).
+class SafetensorsShards {
+public:
+    SafetensorsShards() = default;
+    ~SafetensorsShards() { close(); }
+
+    SafetensorsShards(const SafetensorsShards&) = delete;
+    SafetensorsShards& operator=(const SafetensorsShards&) = delete;
+
+    void open_dir(const std::string& model_dir, const std::string& index_filename = "model.safetensors.index.json");
+    void close();
+
+    bool has(const std::string& name) const { return tensor_to_shard_.count(name) > 0; }
+    const TensorInfo& info(const std::string& name) const;
+    const uint8_t* data_ptr(const std::string& name) const;
+    size_t num_shards() const { return shards_.size(); }
+    size_t num_tensors() const { return tensor_to_shard_.size(); }
+
+private:
+    std::vector<SafetensorsFile> shards_;
+    std::unordered_map<std::string, size_t> tensor_to_shard_;
+};
+
 } // namespace amperegen

@@ -116,6 +116,7 @@ add_library(amperegen_core STATIC
     cpp/loader/safetensors.cpp
     cpp/loader/model_loader.cpp
     cpp/loader/inkling2_loader.cpp
+    cpp/loader/qwen4_loader.cpp
     ${AMPEREGEN_WEIGHT_SOURCES}
     cpp/kernels/norms_rope.cu
     cpp/kernels/bf16_gemm.cu
@@ -126,11 +127,17 @@ add_library(amperegen_core STATIC
     cpp/kernels/inkling2_attn.cu
     cpp/kernels/inkling2_moe.cu
     cpp/kernels/inkling2_mtp.cu
+    cpp/kernels/qwen4_hc_ple.cu
+    cpp/kernels/qwen4_gdn.cu
+    cpp/kernels/qwen4_qsa.cu
+    cpp/kernels/qwen4_moe.cu
     cpp/kernels/sampling.cu
     cpp/model/qwen35_model.cpp
     cpp/model/dflash_model.cpp
     cpp/model/inkling2_model.cpp
     cpp/model/inkling2_mtp.cpp
+    cpp/model/qwen4_model.cpp
+    cpp/model/qwen4_mtp.cpp
 )
 
 target_compile_definitions(amperegen_core PUBLIC

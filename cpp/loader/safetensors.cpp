@@ -1,11 +1,15 @@
 #include "loader/safetensors.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
+#include <set>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace amperegen {
@@ -257,6 +261,110 @@ const TensorInfo& SafetensorsFile::info(const std::string& name) const {
 const uint8_t* SafetensorsFile::data_ptr(const std::string& name) const {
     const auto& ti = info(name);
     return static_cast<const uint8_t*>(mapped_) + data_base_offset_ + ti.data_offset_begin;
+}
+
+void SafetensorsShards::open_dir(const std::string& model_dir, const std::string& index_filename) {
+    close();
+    std::string sep = (!model_dir.empty() && model_dir.back() == '/') ? "" : "/";
+    std::string idx_path = model_dir + sep + index_filename;
+    std::vector<std::string> shard_paths;
+
+    std::ifstream ifs(idx_path, std::ios::binary | std::ios::ate);
+    if (ifs) {
+        std::streamsize sz = ifs.tellg();
+        ifs.seekg(0, std::ios::beg);
+        std::string raw(static_cast<size_t>(sz), '\0');
+        if (sz > 0) ifs.read(raw.data(), sz);
+
+        // Parse top-level JSON and collect unique shard filenames from "weight_map"
+        JsonCursor cur{raw.data(), raw.size(), 0};
+        std::set<std::string> unique_files;
+        cur.expect('{');
+        if (cur.peek() != '}') {
+            while (true) {
+                std::string k = cur.parse_string();
+                cur.expect(':');
+                if (k == "weight_map") {
+                    cur.expect('{');
+                    if (cur.peek() != '}') {
+                        while (true) {
+                            (void)cur.parse_string();
+                            cur.expect(':');
+                            unique_files.insert(cur.parse_string());
+                            if (cur.peek() == ',') { ++cur.pos; continue; }
+                            break;
+                        }
+                    }
+                    cur.expect('}');
+                } else {
+                    cur.skip_value();
+                }
+                if (cur.peek() == ',') { ++cur.pos; continue; }
+                break;
+            }
+        }
+        for (const auto& fn : unique_files) {
+            shard_paths.push_back(model_dir + sep + fn);
+        }
+    } else {
+        std::string single = model_dir + sep + "model.safetensors";
+        if (access(single.c_str(), R_OK) != 0) {
+            throw std::runtime_error("Missing " + idx_path + " and " + single);
+        }
+        shard_paths.push_back(single);
+    }
+
+    if (shard_paths.empty()) {
+        throw std::runtime_error("No safetensors shards found in " + model_dir);
+    }
+
+    shards_.resize(shard_paths.size());
+    std::vector<std::exception_ptr> errs(shard_paths.size(), nullptr);
+    std::vector<std::thread> workers;
+    workers.reserve(shard_paths.size());
+    for (size_t i = 0; i < shard_paths.size(); ++i) {
+        workers.emplace_back([&, i]() {
+            try {
+                shards_[i].open(shard_paths[i]);
+            } catch (...) {
+                errs[i] = std::current_exception();
+            }
+        });
+    }
+    for (auto& w : workers) w.join();
+    for (auto& ep : errs) {
+        if (ep) std::rethrow_exception(ep);
+    }
+
+    size_t total_t = 0;
+    for (const auto& sh : shards_) total_t += sh.tensors().size();
+    tensor_to_shard_.reserve(total_t * 2);
+    for (size_t i = 0; i < shards_.size(); ++i) {
+        for (const auto& kv : shards_[i].tensors()) {
+            tensor_to_shard_[kv.first] = i;
+        }
+    }
+}
+
+void SafetensorsShards::close() {
+    tensor_to_shard_.clear();
+    shards_.clear();
+}
+
+const TensorInfo& SafetensorsShards::info(const std::string& name) const {
+    auto it = tensor_to_shard_.find(name);
+    if (it == tensor_to_shard_.end()) {
+        throw std::runtime_error("Tensor not found across shards: " + name);
+    }
+    return shards_[it->second].info(name);
+}
+
+const uint8_t* SafetensorsShards::data_ptr(const std::string& name) const {
+    auto it = tensor_to_shard_.find(name);
+    if (it == tensor_to_shard_.end()) {
+        throw std::runtime_error("Tensor not found across shards: " + name);
+    }
+    return shards_[it->second].data_ptr(name);
 }
 
 } // namespace amperegen

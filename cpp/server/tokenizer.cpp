@@ -1026,15 +1026,26 @@ NativeTokenizer& NativeTokenizer::operator=(NativeTokenizer&&) noexcept = defaul
 
 bool NativeTokenizer::load_from_model_dir(const std::string& model_dir, std::string* err_out) {
     std::string sep = (!model_dir.empty() && model_dir.back() == '/') ? "" : "/";
+    std::string base = model_dir + sep;
     std::string tok_data;
-    if (!read_file_all(model_dir + sep + "tokenizer.json", tok_data)) {
-        set_err(err_out, "could not read " + model_dir + sep + "tokenizer.json");
-        return false;
+    if (!read_file_all(base + "tokenizer.json", tok_data)) {
+        // Qwen4 checkpoints place standard HuggingFace ByteLevel BPE files in tokenizer-compat/
+        std::string compat = base + "tokenizer-compat/";
+        if (read_file_all(compat + "tokenizer.json", tok_data)) {
+            base = compat;
+        } else {
+            set_err(err_out, "could not read " + base + "tokenizer.json (or tokenizer-compat/tokenizer.json)");
+            return false;
+        }
     }
     std::string cfg_data;
-    read_file_all(model_dir + sep + "tokenizer_config.json", cfg_data); // optional
+    if (!read_file_all(base + "tokenizer_config.json", cfg_data)) {
+        read_file_all(model_dir + sep + "tokenizer_config.json", cfg_data);
+    }
     std::string tpl_data;
-    read_file_all(model_dir + sep + "chat_template.jinja", tpl_data);   // optional (fallback to tokenizer_config.json)
+    if (!read_file_all(base + "chat_template.jinja", tpl_data)) {
+        read_file_all(model_dir + sep + "chat_template.jinja", tpl_data);
+    }
     return load_from_strings(tok_data, cfg_data, tpl_data, err_out);
 }
 
@@ -1313,9 +1324,16 @@ ChatRenderResult NativeTokenizer::render_chat(
     constexpr std::string_view kInkSysStart = "<|message_system|>";
     constexpr std::string_view kInkEnd = "<|end_message|>";
     if (res.rendered_text.compare(0, kSysStart.size(), kSysStart) == 0) {
-        size_t end_idx = res.rendered_text.find(kSysEnd);
-        if (end_idx != std::string::npos) {
-            std::string_view sys_str(res.rendered_text.data(), end_idx + kSysEnd.size());
+        // Capture all consecutive leading <|im_start|>system\n...<|im_end|>\n blocks
+        // (covers both Qwen3 single system block and Qwen4 effort+tools + user system blocks).
+        size_t pos = 0;
+        while (res.rendered_text.compare(pos, kSysStart.size(), kSysStart) == 0) {
+            size_t end_idx = res.rendered_text.find(kSysEnd, pos);
+            if (end_idx == std::string::npos) break;
+            pos = end_idx + kSysEnd.size();
+        }
+        if (pos > 0) {
+            std::string_view sys_str(res.rendered_text.data(), pos);
             auto sys_ids = impl_->encode(sys_str, false);
             if (sys_ids.size() >= 256 && sys_ids.size() < res.token_ids.size() &&
                 std::equal(sys_ids.begin(), sys_ids.end(), res.token_ids.begin())) {

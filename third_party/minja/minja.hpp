@@ -2895,6 +2895,75 @@ inline std::shared_ptr<Context> Context::builtins() {
     }
     return res;
   }));
+  globals.set("sort", simple_function("sort", { "value", "reverse", "case_sensitive", "attribute" }, [](const std::shared_ptr<Context> &, Value & args) {
+    auto & value = args.at("value");
+    if (value.is_null()) return Value::array();
+    if (!value.is_array()) throw std::runtime_error("sort expects an array, got: " + value.dump());
+    bool reverse = args.contains("reverse") && args.at("reverse").to_bool();
+    bool case_sensitive = args.contains("case_sensitive") && args.at("case_sensitive").to_bool();
+    bool has_attr = args.contains("attribute") && !args.at("attribute").is_null();
+    std::vector<std::string> attr_parts;
+    if (has_attr) {
+      std::string attr_s = args.at("attribute").to_str();
+      size_t start = 0;
+      while (start <= attr_s.size()) {
+        size_t dot = attr_s.find('.', start);
+        if (dot == std::string::npos) {
+          attr_parts.push_back(attr_s.substr(start));
+          break;
+        }
+        attr_parts.push_back(attr_s.substr(start, dot - start));
+        start = dot + 1;
+      }
+    }
+    auto extract_key = [&](const Value & item) -> Value {
+      if (!has_attr) return item;
+      Value cur = item;
+      for (const auto & part : attr_parts) {
+        if (cur.is_object() && cur.contains(part)) {
+          cur = cur.at(part);
+        } else if (cur.is_array()) {
+          try {
+            size_t idx = std::stoull(part);
+            cur = (idx < cur.size()) ? cur.at(idx) : Value();
+          } catch (...) {
+            return Value();
+          }
+        } else {
+          return Value();
+        }
+      }
+      return cur;
+    };
+    auto norm_str = [&](const Value & v) -> std::string {
+      std::string s = v.to_str();
+      if (!case_sensitive) {
+        std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return (char)std::tolower(c); });
+      }
+      return s;
+    };
+    auto key_less = [&](const Value & ka, const Value & kb) -> bool {
+      if (ka.is_null() && kb.is_null()) return false;
+      if (ka.is_null()) return true;
+      if (kb.is_null()) return false;
+      if (ka.is_string() && kb.is_string()) return norm_str(ka) < norm_str(kb);
+      if (ka.is_number() && kb.is_number()) return ka.to_double() < kb.to_double();
+      return ka < kb;
+    };
+    std::vector<std::pair<Value, Value>> items;
+    items.reserve(value.size());
+    for (size_t i = 0, n = value.size(); i < n; ++i) {
+      Value el = value.at(i);
+      Value k = extract_key(el);
+      items.emplace_back(std::move(k), std::move(el));
+    }
+    std::stable_sort(items.begin(), items.end(), [&](const auto & a, const auto & b) {
+      return reverse ? key_less(b.first, a.first) : key_less(a.first, b.first);
+    });
+    auto res = Value::array();
+    for (auto & kv : items) res.push_back(std::move(kv.second));
+    return res;
+  }));
   globals.set("join", simple_function("join", { "items", "d" }, [](const std::shared_ptr<Context> &, Value & args) {
     auto do_join = [](Value & items, const std::string & sep) {
       if (!items.is_array()) throw std::runtime_error("object is not iterable: " + items.dump());

@@ -2,10 +2,13 @@
 #include "kernels/bf16_gemm.cuh"
 #include "loader/inkling2_loader.hpp"
 #include "loader/model_loader.hpp"
+#include "loader/qwen4_loader.hpp"
 #include "model/dflash_model.hpp"
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
 #include "model/qwen35_model.hpp"
+#include "model/qwen4_model.hpp"
+#include "model/qwen4_mtp.hpp"
 #include "runtime/cuda_utils.cuh"
 
 #include <algorithm>
@@ -1791,6 +1794,553 @@ int run_test_inkling2_mtp(const std::string& model_dir, const std::string& ref_d
     return all_pass ? 0 : 1;
 }
 
+// ============================================================================
+// QWEN4-35B-A3B-NVFP4 STAGE-1 PARITY & LAYER-3 QSA SPARSE (T=2200) TEST
+// ============================================================================
+std::vector<float> download_bf16_as_f32(const __nv_bfloat16* d_ptr, size_t n, cudaStream_t st) {
+    std::vector<__nv_bfloat16> h_bf(n);
+    CUDA_CHECK(cudaMemcpyAsync(h_bf.data(), d_ptr, n * 2, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i) out[i] = __bfloat162float(h_bf[i]);
+    return out;
+}
+
+int run_test_qwen4(
+    const std::string& model_dir,
+    const std::string& ref_dir,
+    const std::string& ple_offload,
+    int max_new
+) {
+    printf("=== QWEN4-35B-A3B-NVFP4 STAGE-1 PARITY & QSA-SPARSE TEST ===\n");
+    printf("Model: %s | Ref: %s | PLE offload: %s\n",
+           model_dir.c_str(), ref_dir.c_str(), ple_offload.c_str());
+
+    auto probe = probe_qwen4_checkpoint(model_dir);
+    if (!probe.is_qwen4 || !probe.ok) {
+        printf("[FAIL] probe_qwen4_checkpoint: is_qwen4=%d ok=%d reason=%s\n",
+               probe.is_qwen4, probe.ok, probe.reason.c_str());
+        return 1;
+    }
+    printf("[PASS] probe_qwen4_checkpoint qualified (has_mtp=%d)\n", probe.has_mtp);
+
+    Qwen4Model model;
+    model.init_context();
+    model.load_weights(model_dir, ple_offload);
+    model.init_workspace_and_pools(
+        /*max_prefill_chunk=*/4096,
+        /*max_state_slots=*/4,
+        /*max_verify_bs=*/4,
+        /*max_block_size=*/8,
+        /*kv_pool_bytes=*/2ULL * 1024 * 1024 * 1024);
+
+    cudaStream_t st = model.ctx.stream;
+    bool all_pass = true;
+
+    // 1) T=17 Prefill + 3 Decode Steps vs PyTorch Stage-1 Reference
+    auto tok_ids = read_i32_file(ref_dir + "/tok_ids.bin");
+    auto ref_gen = read_i32_file(ref_dir + "/gen_ids.bin");
+    int T0 = (int)tok_ids.size();
+    printf("[1] Running 40L prefill (T=%d) + layer-by-layer parity check...\n", T0);
+
+    constexpr int MAX_BLKS = 512;
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kvlen = nullptr, *d_sslots = nullptr, *d_last_idx = nullptr;
+    int32_t *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, MAX_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kvlen, 4));
+    CUDA_CHECK(cudaMalloc(&d_sslots, 4));
+    CUDA_CHECK(cudaMalloc(&d_last_idx, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 4));
+
+    std::vector<int32_t> h_pos(T0), h_slots(T0), h_bt(MAX_BLKS);
+    for (int i = 0; i < MAX_BLKS; ++i) h_bt[i] = i;
+    for (int i = 0; i < T0; ++i) { h_pos[i] = i; h_slots[i] = i; }
+    int32_t h_cu[2] = {0, T0}, h_kv = T0, h_ss = 0, h_last = T0 - 1;
+
+    model.reset_state_slot(0, st);
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, tok_ids.data(), T0 * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), T0 * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, h_slots.data(), T0 * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), MAX_BLKS * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_sslots, &h_ss, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+
+    Qwen4DebugCallback dbg;
+    dbg.on_embed = [&](const __nv_bfloat16* p, int T) {
+        auto got = download_bf16_as_f32(p, (size_t)T * Qwen4Config::HC_HIDDEN_SIZE, st);
+        auto ref = read_f32_file(ref_dir + "/after_embed.bin");
+        all_pass &= compare_f32("after_embed", got, ref, 0.01);
+    };
+    dbg.on_ple = [&](const __nv_bfloat16* p, int T) {
+        auto got = download_bf16_as_f32(p, (size_t)T * Qwen4Config::HC_HIDDEN_SIZE, st);
+        auto ref = read_f32_file(ref_dir + "/after_L1_ple_only.bin");
+        all_pass &= compare_f32("after_L1_ple_only", got, ref, 0.03);
+    };
+    dbg.on_layer = [&](int l, const __nv_bfloat16* p, int T) {
+        if (l == 0 || l == 1 || l == 2 || l == 3 || l == 39) {
+            auto got = download_bf16_as_f32(p, (size_t)T * Qwen4Config::HC_HIDDEN_SIZE, st);
+            std::string name = "after_L" + std::to_string(l);
+            auto ref = read_f32_file(ref_dir + "/" + name + ".bin");
+            all_pass &= compare_f32(name.c_str(), got, ref, (l == 39) ? 0.20 : 0.03);
+        }
+    };
+    dbg.on_final_mixer = [&](const __nv_bfloat16* p, int T) {
+        auto got = download_bf16_as_f32(p, (size_t)T * Qwen4Config::HIDDEN_SIZE, st);
+        auto ref = read_f32_file(ref_dir + "/after_final_mixer.bin");
+        all_pass &= compare_f32("after_final_mixer", got, ref, 0.22);
+    };
+
+    __nv_bfloat16* logits = model.forward_prefill(
+        d_tok, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, d_last_idx, nullptr,
+        1, T0, T0, T0, MAX_BLKS, st, true, &dbg);
+    auto got_lg0 = download_bf16_as_f32(logits, Qwen4Config::VOCAB_SIZE, st);
+    auto ref_lg0 = read_f32_file(ref_dir + "/prefill_logits_last.bin");
+    all_pass &= compare_f32("prefill_logits_last", got_lg0, ref_lg0, 0.22);
+
+    int top0 = (int)(std::max_element(got_lg0.begin(), got_lg0.end()) - got_lg0.begin());
+    printf("  Prefill top1=%d (ref=%d, logit=%.4f vs ref=%.4f)\n",
+           top0, ref_gen[0], got_lg0[top0], ref_lg0[ref_gen[0]]);
+    if (top0 != ref_gen[0]) { printf("[FAIL] Prefill top1 mismatch!\n"); all_pass = false; }
+
+    // Decode 3 steps and compare against ref_gen[1..3] + decode0_logits/hc
+    std::vector<int32_t> got_gen = {top0};
+    for (int step = 0; step < 3; ++step) {
+        int32_t tok = got_gen.back();
+        int32_t pos = T0 + step;
+        int32_t slen = pos + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &tok, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &slen, 4, cudaMemcpyHostToDevice, st));
+        __nv_bfloat16* lg = model.forward_decode(
+            d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen,
+            1, 1, MAX_BLKS, slen, true, st);
+        if (step == 0) {
+            auto got_d0_hc = download_bf16_as_f32(model.ws.hc_hidden, Qwen4Config::HC_HIDDEN_SIZE, st);
+            auto ref_d0_hc = read_f32_file(ref_dir + "/decode0_hc.bin");
+            all_pass &= compare_f32("decode0_hc", got_d0_hc, ref_d0_hc, 0.26);
+            auto got_d0_lg = download_bf16_as_f32(lg, Qwen4Config::VOCAB_SIZE, st);
+            auto ref_d0_lg = read_f32_file(ref_dir + "/decode0_logits.bin");
+            all_pass &= compare_f32("decode0_logits", got_d0_lg, ref_d0_lg, 0.22);
+        }
+        launch_argmax(lg, d_top1, 1, Qwen4Config::VOCAB_SIZE, st);
+        int32_t nxt = -1;
+        CUDA_CHECK(cudaMemcpyAsync(&nxt, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        got_gen.push_back(nxt);
+        printf("  Decode step %d: in=%d -> got=%d (ref=%d)\n", step, tok, nxt, ref_gen[step + 1]);
+        if (nxt != ref_gen[step + 1]) {
+            printf("[FAIL] Decode step %d token mismatch!\n", step);
+            all_pass = false;
+        }
+    }
+
+    // 2) Long-context Layer-3 QSA Sparse Indexer Test (T=2200 + decode@2200)
+    printf("[2] Running Layer-3 QSA Sparse Indexer test (T=2200 prefill + decode@2200)...\n");
+    {
+        auto x_long_bf = read_bf16_file(ref_dir + "/qsa_long_in_bf16.bin");
+        auto ref_pf16 = read_f32_file(ref_dir + "/qsa_long_pf_tail16.bin");
+        auto ref_dec = read_f32_file(ref_dir + "/qsa_long_dec2200.bin");
+        auto ref_tk2199 = read_i32_file(ref_dir + "/qsa_long_topk_2199.bin");
+        auto ref_tk2200 = read_i32_file(ref_dir + "/qsa_long_topk_2200.bin");
+
+        constexpr int T_LONG = 2200;
+        __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
+        int32_t* d_tg = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, (size_t)(T_LONG + 1) * Qwen4Config::HIDDEN_SIZE * 2));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)T_LONG * Qwen4Config::HIDDEN_SIZE * 2));
+        CUDA_CHECK(cudaMalloc(&d_tg, (size_t)T_LONG * Qwen4Config::INDEX_GROUP_BUDGET * 4));
+        CUDA_CHECK(cudaMemcpyAsync(d_x, x_long_bf.data(), x_long_bf.size() * 2, cudaMemcpyHostToDevice, st));
+
+        std::vector<int32_t> h_lp(T_LONG), h_ls(T_LONG);
+        for (int i = 0; i < T_LONG; ++i) { h_lp[i] = i; h_ls[i] = i; }
+        int32_t h_cu_l[2] = {0, T_LONG}, h_kv_l = T_LONG, h_ss1 = 1;
+        model.reset_state_slot(1, st);
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, h_lp.data(), T_LONG * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, h_ls.data(), T_LONG * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu_l, 8, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv_l, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_sslots, &h_ss1, 4, cudaMemcpyHostToDevice, st));
+
+        model.forward_qsa_layer_debug(
+            3, d_x, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, nullptr,
+            d_out, d_tg, 1, T_LONG, T_LONG, MAX_BLKS, true, st);
+        auto got_pf16 = download_bf16_as_f32(
+            d_out + (size_t)(T_LONG - 16) * Qwen4Config::HIDDEN_SIZE,
+            16 * Qwen4Config::HIDDEN_SIZE, st);
+        all_pass &= compare_f32("qsa_long_pf_tail16", got_pf16, ref_pf16, 0.04);
+
+        // Compare top-512 group token set at pos 2199
+        std::vector<int32_t> h_g2199(512);
+        CUDA_CHECK(cudaMemcpyAsync(h_g2199.data(), d_tg + (size_t)(T_LONG - 1) * 512, 512 * 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<int32_t> got_tk2199;
+        got_tk2199.reserve(2048);
+        for (int g : h_g2199) for (int k = 0; k < 4; ++k) got_tk2199.push_back(g * 4 + k);
+        std::sort(got_tk2199.begin(), got_tk2199.end());
+        int overlap_2199 = 0;
+        {
+            size_t i = 0, j = 0;
+            while (i < got_tk2199.size() && j < ref_tk2199.size()) {
+                if (got_tk2199[i] == ref_tk2199[j]) { ++overlap_2199; ++i; ++j; }
+                else if (got_tk2199[i] < ref_tk2199[j]) ++i;
+                else ++j;
+            }
+        }
+        printf("  QSA pos=2199 top-2048 overlap: %d/2048 (%.2f%%)\n", overlap_2199, 100.0 * overlap_2199 / 2048.0);
+        if (overlap_2199 < 2000) { printf("[FAIL] QSA pos=2199 topk overlap too low!\n"); all_pass = false; }
+
+        // Decode at pos=2200 (1 tail token!)
+        int32_t p2200 = T_LONG, kv2201 = T_LONG + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &p2200, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &p2200, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv2201, 4, cudaMemcpyHostToDevice, st));
+        model.forward_qsa_layer_debug(
+            3, d_x + (size_t)T_LONG * Qwen4Config::HIDDEN_SIZE,
+            d_pos, d_slots, d_bt, d_sslots, nullptr, d_kvlen, nullptr,
+            d_out, d_tg, 1, 1, kv2201, MAX_BLKS, false, st);
+        auto got_dec = download_bf16_as_f32(d_out, Qwen4Config::HIDDEN_SIZE, st);
+        all_pass &= compare_f32("qsa_long_dec2200", got_dec, ref_dec, 0.04);
+
+        std::vector<int32_t> h_g2200(512);
+        CUDA_CHECK(cudaMemcpyAsync(h_g2200.data(), d_tg, 512 * 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<int32_t> got_tk2200;
+        got_tk2200.reserve(2049);
+        for (int g : h_g2200) for (int k = 0; k < 4; ++k) got_tk2200.push_back(g * 4 + k);
+        got_tk2200.push_back(2200);
+        std::sort(got_tk2200.begin(), got_tk2200.end());
+        int overlap_2200 = 0;
+        {
+            size_t i = 0, j = 0;
+            while (i < got_tk2200.size() && j < ref_tk2200.size()) {
+                if (got_tk2200[i] == ref_tk2200[j]) { ++overlap_2200; ++i; ++j; }
+                else if (got_tk2200[i] < ref_tk2200[j]) ++i;
+                else ++j;
+            }
+        }
+        printf("  QSA pos=2200 top-2049 overlap: %d/2049 (%.2f%%)\n", overlap_2200, 100.0 * overlap_2200 / 2049.0);
+        if (overlap_2200 < 2000) { printf("[FAIL] QSA pos=2200 topk overlap too low!\n"); all_pass = false; }
+
+        cudaFree(d_x); cudaFree(d_out); cudaFree(d_tg);
+    }
+
+    (void)max_new;
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kvlen); cudaFree(d_sslots); cudaFree(d_last_idx); cudaFree(d_top1);
+    model.destroy();
+    printf("=== QWEN4 STAGE-1 TEST: %s ===\n", all_pass ? "ALL PASS" : "FAILED");
+    return all_pass ? 0 : 1;
+}
+
+// ============================================================================
+// QWEN4-35B-A3B-NVFP4 MTP SPECULATIVE PARITY (SHORT + LONG >2048) & BENCHMARK
+// ============================================================================
+int run_test_qwen4_mtp(
+    const std::string& model_dir,
+    const std::string& ref_dir,
+    const std::string& ple_offload,
+    int block_size,
+    int max_new,
+    bool use_graph
+) {
+    if (block_size < 2 || block_size > Qwen4Config::MTP_MAX_BLOCK_SIZE) {
+        block_size = Qwen4Config::MTP_DEFAULT_BLOCK_SIZE;
+    }
+    printf("=== QWEN4-35B-A3B-NVFP4 MTP SPECULATIVE TEST (block_size=%d, max_new=%d, graph=%d, ple=%s) ===\n",
+           block_size, max_new, use_graph, ple_offload.c_str());
+
+    Qwen4Model model;
+    model.init_context();
+    model.load_weights(model_dir, ple_offload);
+    model.init_workspace_and_pools(4096, 4, 4, Qwen4Config::MTP_MAX_BLOCK_SIZE, 2ULL * 1024 * 1024 * 1024);
+
+    Qwen4MTPModel mtp;
+    mtp.init(model_dir, model, 4, 4, Qwen4Config::MTP_MAX_BLOCK_SIZE, 4096, model.ctx.stream);
+
+    cudaStream_t st = model.ctx.stream;
+    bool all_pass = true;
+    constexpr int MAX_BLKS = 512;
+    constexpr int VOCAB = Qwen4Config::VOCAB_SIZE;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kvlen = nullptr, *d_sslots = nullptr, *d_last_idx = nullptr;
+    int32_t *d_top1 = nullptr, *d_anchor = nullptr, *d_prefix_len = nullptr;
+    int32_t *d_draft_pos = nullptr, *d_candidates = nullptr;
+    int32_t *d_accept = nullptr, *d_commit = nullptr, *d_bonus = nullptr, *d_out_toks = nullptr;
+    __nv_bfloat16* d_step0_lg = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_tok, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, MAX_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kvlen, 4));
+    CUDA_CHECK(cudaMalloc(&d_sslots, 4));
+    CUDA_CHECK(cudaMalloc(&d_last_idx, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+    CUDA_CHECK(cudaMalloc(&d_prefix_len, 4));
+    CUDA_CHECK(cudaMalloc(&d_draft_pos, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_candidates, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_accept, 4));
+    CUDA_CHECK(cudaMalloc(&d_commit, 4));
+    CUDA_CHECK(cudaMalloc(&d_bonus, 4));
+    CUDA_CHECK(cudaMalloc(&d_out_toks, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_step0_lg, (size_t)VOCAB * 2));
+
+    std::vector<int32_t> h_bt(MAX_BLKS);
+    for (int i = 0; i < MAX_BLKS; ++i) h_bt[i] = i;
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), MAX_BLKS * 4, cudaMemcpyHostToDevice, st));
+
+    auto tok_ids = read_i32_file(ref_dir + "/tok_ids.bin");
+    auto ref_mtp_lg = read_f32_file(ref_dir + "/mtp_prefill_logits_last.bin");
+    auto ref_mtp_draft = read_i32_file(ref_dir + "/mtp_draft_ids.bin");
+    int T0 = (int)tok_ids.size();
+
+    // 1) MTP Step-0 Logits + Chained 3-Draft Reference Parity!
+    printf("[1] Testing MTP prefill + 3-step chained draft vs PyTorch reference...\n");
+    {
+        std::vector<int32_t> hp(T0);
+        for (int i = 0; i < T0; ++i) hp[i] = i;
+        int32_t h_cu[2] = {0, T0}, h_kv = T0, h_ss = 0, h_last = T0 - 1;
+        model.reset_state_slot(0, st);
+        mtp.reset_state_slot(0, st);
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, tok_ids.data(), T0 * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), T0 * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), T0 * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_sslots, &h_ss, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+
+        __nv_bfloat16* lg0 = model.forward_prefill(
+            d_tok, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, d_last_idx, nullptr,
+            1, T0, T0, T0, MAX_BLKS, st, true, nullptr);
+        mtp.materialize_prefill(model, d_tok, model.ws.hc_hidden, h_bt.data(), d_bt, d_sslots, 0, 0, T0, MAX_BLKS, st);
+        launch_argmax(lg0, d_anchor, 1, VOCAB, st);
+        CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &h_kv, 4, cudaMemcpyHostToDevice, st));
+
+        mtp.propose_candidates(
+            model, d_anchor, d_prefix_len, d_sslots, d_bt, MAX_BLKS, 2051,
+            nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, 4, st, d_step0_lg);
+        auto got_mtp_lg = download_bf16_as_f32(d_step0_lg, VOCAB, st);
+        all_pass &= compare_f32("mtp_prefill_logits_last", got_mtp_lg, ref_mtp_lg, 0.20);
+
+        int32_t h_cand[4] = {};
+        CUDA_CHECK(cudaMemcpyAsync(h_cand, d_candidates, 4 * 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        printf("  MTP candidates=[%d, %d, %d, %d] vs ref drafts=[%d, %d, %d]\n",
+               h_cand[0], h_cand[1], h_cand[2], h_cand[3],
+               ref_mtp_draft[0], ref_mtp_draft[1], ref_mtp_draft[2]);
+        for (int k = 0; k < 3; ++k) {
+            if (h_cand[k + 1] != ref_mtp_draft[k]) {
+                printf("[WARN] MTP draft %d differs from CPU fp32 ref (%d vs %d)\n", k, h_cand[k + 1], ref_mtp_draft[k]);
+            }
+        }
+    }
+
+    // Helper: run base (q=1) vs MTP (block_size) greedy parity on any prompt!
+    auto run_parity_suite = [&](const char* label, const std::vector<int32_t>& prompt, int n_gen, int seq_hint) {
+        int P = (int)prompt.size();
+        printf("[%s] Parity + Speed test (prompt=%d tokens, gen=%d tokens, bs=%d, hint=%d)...\n",
+               label, P, n_gen, block_size, seq_hint);
+
+        // --- A) Baseline q=1 autoregressive decode ---
+        model.reset_state_slot(0, st);
+        int32_t h_ss = 0;
+        CUDA_CHECK(cudaMemcpyAsync(d_sslots, &h_ss, 4, cudaMemcpyHostToDevice, st));
+
+        // Chunked prefill if P > 1024
+        __nv_bfloat16* pf_lg = nullptr;
+        for (int off = 0; off < P; off += 1024) {
+            int ch = std::min(1024, P - off);
+            std::vector<int32_t> hp(ch);
+            for (int i = 0; i < ch; ++i) hp[i] = off + i;
+            int32_t h_cu[2] = {0, ch}, h_kv = off + ch, h_last = ch - 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data() + off, ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+            pf_lg = model.forward_prefill(
+                d_tok, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, d_last_idx, nullptr,
+                1, ch, ch, off + ch, MAX_BLKS, st, (off + ch == P), nullptr);
+        }
+        launch_argmax(pf_lg, d_top1, 1, VOCAB, st);
+        int32_t a0 = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&a0, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<int32_t> base_toks = {a0};
+        cudaGraph_t g_base = nullptr; cudaGraphExec_t ge_base = nullptr;
+        auto t_b0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < n_gen - 1; ++s) {
+            int32_t tok = base_toks.back();
+            int32_t pos = P + s;
+            int32_t kv = pos + 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, &tok, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv, 4, cudaMemcpyHostToDevice, st));
+            auto run_b = [&]() {
+                __nv_bfloat16* lg = model.forward_decode(
+                    d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                    1, 1, MAX_BLKS, seq_hint, true, st);
+                launch_argmax(lg, d_top1, 1, VOCAB, st);
+            };
+            if (use_graph && s == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                run_b();
+                CUDA_CHECK(cudaStreamEndCapture(st, &g_base));
+                CUDA_CHECK(cudaGraphInstantiate(&ge_base, g_base, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge_base, st));
+            } else if (use_graph && ge_base) {
+                CUDA_CHECK(cudaGraphLaunch(ge_base, st));
+            } else {
+                run_b();
+            }
+            int32_t nxt = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&nxt, d_top1, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            base_toks.push_back(nxt);
+        }
+        double base_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_b0).count();
+        if (ge_base) cudaGraphExecDestroy(ge_base);
+        if (g_base) cudaGraphDestroy(g_base);
+
+        // --- B) MTP Speculative Decode (block_size, CUDA-graphed!) ---
+        model.reset_state_slot(0, st);
+        mtp.reset_state_slot(0, st);
+        for (int off = 0; off < P; off += 1024) {
+            int ch = std::min(1024, P - off);
+            std::vector<int32_t> hp(ch);
+            for (int i = 0; i < ch; ++i) hp[i] = off + i;
+            int32_t h_cu[2] = {0, ch}, h_kv = off + ch, h_last = ch - 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data() + off, ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+            pf_lg = model.forward_prefill(
+                d_tok, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, d_last_idx, nullptr,
+                1, ch, ch, off + ch, MAX_BLKS, st, (off + ch == P), nullptr);
+            mtp.materialize_prefill(model, d_tok, model.ws.hc_hidden, h_bt.data(), d_bt, d_sslots, 0, off, ch, MAX_BLKS, st);
+        }
+        launch_argmax(pf_lg, d_top1, 1, VOCAB, st);
+        int32_t m_anchor = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&m_anchor, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<int32_t> mtp_toks = {m_anchor};
+        int cur_len = P;
+        int steps = 0, total_committed = 0;
+        cudaGraph_t g_spec = nullptr; cudaGraphExec_t ge_spec = nullptr;
+        auto t_m0 = std::chrono::steady_clock::now();
+        while ((int)mtp_toks.size() < n_gen) {
+            int32_t h_sl[8];
+            for (int k = 0; k < block_size; ++k) h_sl[k] = cur_len + k;
+            int32_t kv_after = cur_len + block_size;
+            CUDA_CHECK(cudaMemcpyAsync(d_anchor, &m_anchor, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &cur_len, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv_after, 4, cudaMemcpyHostToDevice, st));
+
+            auto run_s = [&]() {
+                mtp.propose_candidates(
+                    model, d_anchor, d_prefix_len, d_sslots, d_bt, MAX_BLKS, seq_hint,
+                    nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, block_size, st);
+                model.forward_decode(
+                    d_candidates, d_draft_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                    1, block_size, MAX_BLKS, seq_hint, false, st);
+                launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+                launch_dflash_accept_greedy(
+                    d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+                model.commit_verify(d_sslots, d_prefix_len, d_commit, 1, block_size, st);
+                mtp.commit_verify(model, d_candidates, model.ws.hc_hidden, d_prefix_len, d_commit,
+                                  d_sslots, d_bt, 1, block_size, MAX_BLKS, st);
+            };
+            if (use_graph && steps == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                run_s();
+                CUDA_CHECK(cudaStreamEndCapture(st, &g_spec));
+                CUDA_CHECK(cudaGraphInstantiate(&ge_spec, g_spec, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge_spec, st));
+            } else if (use_graph && ge_spec) {
+                CUDA_CHECK(cudaGraphLaunch(ge_spec, st));
+            } else {
+                run_s();
+            }
+
+            int32_t c_len = 0, bonus = 0, out_t[8] = {};
+            CUDA_CHECK(cudaMemcpyAsync(&c_len, d_commit, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(&bonus, d_bonus, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(out_t, d_out_toks, block_size * 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            for (int k = 0; k < c_len && (int)mtp_toks.size() < n_gen; ++k) mtp_toks.push_back(out_t[k]);
+            cur_len += c_len;
+            m_anchor = bonus;
+            total_committed += c_len;
+            ++steps;
+        }
+        double mtp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_m0).count();
+        if (ge_spec) cudaGraphExecDestroy(ge_spec);
+        if (g_spec) cudaGraphDestroy(g_spec);
+
+        int mismatches = 0;
+        for (int i = 0; i < n_gen; ++i) {
+            if (base_toks[i] != mtp_toks[i]) {
+                if (mismatches < 5) {
+                    printf("  [MISMATCH] idx=%d: base=%d vs mtp=%d\n", i, base_toks[i], mtp_toks[i]);
+                }
+                ++mismatches;
+            }
+        }
+        double base_tps = (n_gen - 1) / std::max(1e-6, base_sec);
+        double mtp_tps  = total_committed / std::max(1e-6, mtp_sec);
+        double tau = (double)total_committed / std::max(1, steps);
+        printf("  [%s] Parity: %d/%d EXACT | Base q=1: %.1f tok/s (%.2f ms/tok) | MTP b=%d: %.1f tok/s (%.2f ms/step, tau=%.2f, %.2fx speedup)\n",
+               label, n_gen - mismatches, n_gen,
+               base_tps, 1000.0 / base_tps,
+               block_size, mtp_tps, 1000.0 * mtp_sec / std::max(1, steps), tau, mtp_tps / base_tps);
+        if (mismatches > 0) all_pass = false;
+    };
+
+    // 2) Short prompt parity (dense QSA <= 2051)
+    run_parity_suite("2-SHORT", tok_ids, max_new, 2051);
+
+    // 3) Long prompt parity (> 2051 sparse QSA + chunked prefill!)
+    std::vector<int32_t> long_prompt;
+    long_prompt.reserve(2300);
+    while ((int)long_prompt.size() < 2280) {
+        long_prompt.insert(long_prompt.end(), tok_ids.begin(), tok_ids.end());
+    }
+    run_parity_suite("3-LONG-SPARSE", long_prompt, std::min(max_new, 48), 4096);
+
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kvlen); cudaFree(d_sslots); cudaFree(d_last_idx);
+    cudaFree(d_top1); cudaFree(d_anchor); cudaFree(d_prefix_len);
+    cudaFree(d_draft_pos); cudaFree(d_candidates);
+    cudaFree(d_accept); cudaFree(d_commit); cudaFree(d_bonus); cudaFree(d_out_toks);
+    cudaFree(d_step0_lg);
+    mtp.destroy();
+    model.destroy();
+    printf("=== QWEN4 MTP TEST: %s ===\n", all_pass ? "ALL PASS" : "FAILED");
+    return all_pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1802,8 +2352,10 @@ int main(int argc, char** argv) {
     std::string prompt_dir = "ref/prompts";
     std::string out_ids;
     std::string weight_backend = "auto";
+    std::string ple_offload = "auto";
     int max_new = 256;
     int block_size = 8;
+    bool explicit_bs = false;
     bool use_dflash = false;
     bool draft_fp8 = true;
     bool fp8_lm_draft = true;
@@ -1819,15 +2371,18 @@ int main(int argc, char** argv) {
         else if (a == "--probe-weights") mode = "probe_weights";
         else if (a == "--test-inkling2") mode = "test_inkling2";
         else if (a == "--test-inkling2-mtp") mode = "test_inkling2_mtp";
+        else if (a == "--test-qwen4") mode = "test_qwen4";
+        else if (a == "--test-qwen4-mtp") mode = "test_qwen4_mtp";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
+        else if (a == "--ple-offload" && i + 1 < argc) ple_offload = argv[++i];
         else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
         else if (a == "--prompt-ids" && i + 1 < argc) prompt_ids = argv[++i];
         else if (a == "--prompt-dir" && i + 1 < argc) prompt_dir = argv[++i];
         else if (a == "--out-ids" && i + 1 < argc) out_ids = argv[++i];
         else if (a == "--max-new" && i + 1 < argc) max_new = atoi(argv[++i]);
-        else if (a == "--block-size" && i + 1 < argc) block_size = atoi(argv[++i]);
+        else if (a == "--block-size" && i + 1 < argc) { block_size = atoi(argv[++i]); explicit_bs = true; }
         else if (a == "--draft-bf16") draft_fp8 = false;
         else if (a == "--bf16-lm-draft") fp8_lm_draft = false;
         else if (a == "--no-graph") use_graph = false;
@@ -1840,6 +2395,11 @@ int main(int argc, char** argv) {
             return run_test_inkling2(model_dir, ref_dir, max_new, use_graph);
         } else if (mode == "test_inkling2_mtp") {
             return run_test_inkling2_mtp(model_dir, ref_dir, max_new, use_graph);
+        } else if (mode == "test_qwen4") {
+            return run_test_qwen4(model_dir, ref_dir, ple_offload, max_new);
+        } else if (mode == "test_qwen4_mtp") {
+            int q4_bs = explicit_bs ? block_size : Qwen4Config::MTP_DEFAULT_BLOCK_SIZE;
+            return run_test_qwen4_mtp(model_dir, ref_dir, ple_offload, q4_bs, max_new, use_graph);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

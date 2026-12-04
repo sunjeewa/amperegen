@@ -427,7 +427,7 @@ void HttpServer::handle_server_info(int fd) {
     Json resp;
     resp["engine"] = "amperegen";
     resp["version"] = "1.0.0";
-    resp["model_family"] = sched_.is_inkling2() ? "inkling2_loop" : "qwen3_5";
+    resp["model_family"] = sched_.model_family_name();
     resp["model_path"] = sched_.cfg.model_dir;
     resp["served_model_name"] = sched_.cfg.served_model_name;
     resp["context_length"] = sched_.cfg.context_length;
@@ -638,8 +638,10 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
             return send_sse_chunk(fd, chunk.dump());
         };
 
-        // Inkling-2-Mini chat emits special control tokens (<|content_thinking|>, <|content_text|>, etc.)
-        BpeDetokenizer::StreamDecoder stream_dec(tok_.detokenizer(), !is_inkling2_chat);
+        // Inkling-2-Mini chat emits special control tokens (<|content_thinking|>, <|content_text|>, etc.);
+        // Qwen4 marks structural reasoning/tool XML tags (<think>, </think>, <tool_call>, </tool_call>) as
+        // special=true, so skip real special tokens (<|im_end|>, <|endoftext|>) while keeping XML tags intact!
+        BpeDetokenizer::StreamDecoder stream_dec(tok_.detokenizer(), !is_inkling2_chat, is_chat && !is_inkling2_chat);
 
         std::vector<TokenEvent> batch;
         bool done = false;
@@ -834,7 +836,7 @@ void HttpServer::handle_completions(int fd, const std::string& body, bool is_cha
             all_ids.push_back(ev.token_id);
         }
         const bool is_inkling2_chat = is_chat && sched_.is_inkling2();
-        std::string full_text = tok_.decode(all_ids, !is_inkling2_chat);
+        std::string full_text = tok_.detokenizer().decode(all_ids, !is_inkling2_chat, is_chat && !is_inkling2_chat);
         for (const auto& st : sp.stop_strings) {
             size_t p = full_text.find(st);
             if (p != std::string::npos) {

@@ -40,7 +40,8 @@ int main(int argc, char** argv) {
         else if (a == "--context-length" && i + 1 < argc) cfg.context_length = atoi(argv[++i]);
         else if (a == "--max-running-requests" && i + 1 < argc) { cfg.max_running_requests = atoi(argv[++i]); cfg.explicit_max_running = true; }
         else if (a == "--chunked-prefill-size" && i + 1 < argc) { cfg.chunked_prefill_size = atoi(argv[++i]); cfg.explicit_chunk_size = true; }
-        else if (a == "--block-size" && i + 1 < argc) cfg.block_size = atoi(argv[++i]);
+        else if (a == "--block-size" && i + 1 < argc) { cfg.block_size = atoi(argv[++i]); cfg.explicit_block_size = true; }
+        else if (a == "--ple-offload" && i + 1 < argc) cfg.ple_offload = argv[++i];
         else if (a == "--kv-pool-gb" && i + 1 < argc) {
             std::string v = argv[++i];
             if (v == "auto" || atof(v.c_str()) <= 0.0) {
@@ -60,18 +61,19 @@ int main(int argc, char** argv) {
         else if (a == "--no-cuda-graph") cfg.enable_cuda_graph = false;
         else if (a == "--no-auto-truncate") cfg.allow_auto_truncate = false;
         else if (a == "-h" || a == "--help") {
-            printf("amperegen — Bare-metal C++20/CUDA inference engine (sm_80+: Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
+            printf("amperegen — Bare-metal C++20/CUDA inference engine (sm_80+: Qwen4-35B-A3B-NVFP4, Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
                    "Options:\n"
-                   "  --model-path PATH           Target checkpoint (auto-detects Qwen3.8 or Inkling-2-Mini; default: %s)\n"
+                   "  --model-path PATH           Target checkpoint (auto-detects Qwen4, Inkling-2-Mini, or Qwen3.8; default: %s)\n"
                    "  --draft-path PATH           DFlash2 draft checkpoint for Qwen3.8 (default: %s)\n"
                    "  --served-model-name NAME    Model name in API (default: basename of --model-path)\n"
-                   "  --weight-backend ID         Curated Qwen weight plugin: auto | %s (default: auto)\n"
+                   "  --weight-backend ID         Curated Qwen3.8 weight plugin: auto | %s (default: auto)\n"
+                   "  --ple-offload MODE          Qwen4 PLE n-gram table placement: auto | gpu | cpu (default: auto; GPU on >=56GB, pinned host on <56GB)\n"
                    "  --list-weight-backends      List compiled curated weight plugins and exit\n"
                    "  --host HOST --port PORT     Bind address (default: 0.0.0.0:8000)\n"
                    "  --context-length N          Max sequence length (default: 200000)\n"
                    "  --max-running-requests N    Max concurrent requests (default: 16 on >=48GB, 4 on <48GB)\n"
                    "  --chunked-prefill-size N    Prefill chunk size (default: 8192 on >=48GB, 2048 on <48GB)\n"
-                   "  --block-size N              Speculative block size 6..8 (default: 8)\n"
+                   "  --block-size N              Speculative block size (Qwen4 MTP: 2..8 default 4; Qwen3.8/Inkling2: 6..8 default 8)\n"
                    "  --kv-pool-gb GB|auto        FP8 KV cache pool size in GB (supports decimals or 'auto'; default: 18 on >=48GB, auto on <48GB)\n"
                    "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24 on >=48GB, 4 on <48GB, 0=off)\n"
                    "  --no-spec                   Disable speculative decoding\n"

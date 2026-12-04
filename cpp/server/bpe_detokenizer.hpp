@@ -52,9 +52,10 @@ inline constexpr std::array<int16_t, 512> kByteLevelTable = make_bytelevel_table
 
 class BpeDetokenizer {
 public:
-    static constexpr uint8_t kFlagValid   = 1u << 0;
-    static constexpr uint8_t kFlagAdded   = 1u << 1;
-    static constexpr uint8_t kFlagSpecial = 1u << 2;
+    static constexpr uint8_t kFlagValid         = 1u << 0;
+    static constexpr uint8_t kFlagAdded         = 1u << 1;
+    static constexpr uint8_t kFlagSpecial       = 1u << 2;
+    static constexpr uint8_t kFlagStructuralTag = 1u << 3;
 
     struct TokenEntry {
         uint32_t offset = 0;
@@ -64,14 +65,15 @@ public:
 
     class StreamDecoder {
     public:
-        explicit StreamDecoder(const BpeDetokenizer& detok, bool skip_special_tokens = true)
-            : detok_(detok), skip_special_(skip_special_tokens) {}
+        explicit StreamDecoder(const BpeDetokenizer& detok, bool skip_special_tokens = true, bool keep_structural_tags = false)
+            : detok_(detok), skip_special_(skip_special_tokens), keep_structural_tags_(keep_structural_tags) {}
 
         void push(int32_t token_id, std::string& out) {
             if (token_id < 0 || static_cast<size_t>(token_id) >= detok_.entries_.size()) return;
             const TokenEntry& e = detok_.entries_[static_cast<size_t>(token_id)];
             if ((e.flags & kFlagValid) == 0) return;
-            if (skip_special_ && (e.flags & kFlagSpecial) != 0) return;
+            if (skip_special_ && (e.flags & kFlagSpecial) != 0 &&
+                !(keep_structural_tags_ && (e.flags & kFlagStructuralTag) != 0)) return;
 
             const char* data = detok_.arena_.data() + e.offset;
             size_t len = e.length;
@@ -108,6 +110,7 @@ public:
     private:
         const BpeDetokenizer& detok_;
         bool skip_special_ = true;
+        bool keep_structural_tags_ = false;
         uint8_t pending_[4] = {};
         uint8_t pending_len_ = 0;
         uint8_t expected_len_ = 0;
@@ -376,18 +379,18 @@ public:
         return entries_.capacity() * sizeof(TokenEntry) + arena_.capacity();
     }
 
-    std::string decode(const int32_t* ids, size_t count, bool skip_special_tokens = true) const {
+    std::string decode(const int32_t* ids, size_t count, bool skip_special_tokens = true, bool keep_structural_tags = false) const {
         std::string out;
         if (count == 0 || !loaded_) return out;
         out.reserve(count * 4);
-        StreamDecoder dec(*this, skip_special_tokens);
+        StreamDecoder dec(*this, skip_special_tokens, keep_structural_tags);
         dec.push_batch(ids, count, out);
         dec.finish(out);
         return out;
     }
 
-    std::string decode(const std::vector<int32_t>& ids, bool skip_special_tokens = true) const {
-        return decode(ids.data(), ids.size(), skip_special_tokens);
+    std::string decode(const std::vector<int32_t>& ids, bool skip_special_tokens = true, bool keep_structural_tags = false) const {
+        return decode(ids.data(), ids.size(), skip_special_tokens, keep_structural_tags);
     }
 
 private:
@@ -470,7 +473,13 @@ private:
         uint32_t off = static_cast<uint32_t>(arena_.size());
         arena_.append(bytes.data(), bytes.size());
         uint8_t flags = kFlagValid;
-        if (is_added) flags |= kFlagAdded;
+        if (is_added) {
+            flags |= kFlagAdded;
+            if (bytes == "<think>" || bytes == "</think>" ||
+                bytes == "<tool_call>" || bytes == "</tool_call>") {
+                flags |= kFlagStructuralTag;
+            }
+        }
         if (is_special) flags |= kFlagSpecial;
         entries_[idx] = TokenEntry{off, static_cast<uint32_t>(bytes.size()), flags};
     }

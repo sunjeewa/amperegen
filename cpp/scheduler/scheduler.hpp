@@ -3,6 +3,8 @@
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
 #include "model/qwen35_model.hpp"
+#include "model/qwen4_model.hpp"
+#include "model/qwen4_mtp.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -105,12 +107,13 @@ struct EngineConfig {
     std::string draft_dir = "./models/Qwen3.8-27B-DFlash2";
     std::string served_model_name = "Qwen3.8-27B-FP8";
     std::string weight_backend = "auto"; // "auto" or explicit compiled plugin ID (e.g. "qwen_fp8", "redhat_int4")
+    std::string ple_offload = "auto";    // Qwen4 PLE table placement: "auto", "gpu", "cpu"
     int context_length = 200000;
     bool allow_auto_truncate = true;
     int max_running_requests = 16;
     int chunked_prefill_size = 8192;
     bool enable_dflash = true;
-    int block_size = 8;        // 8 = checkpoint native (1 anchor + 7 draft); 6 = SGLang prod
+    int block_size = 8;        // Qwen4 MTP: default 4 (2..8); Qwen3.8/Inkling2: 8
     bool draft_fp8 = true;     // 100% lossless for target!
     bool fp8_lm_draft = true;  // 100% lossless for target!
     bool enable_cuda_graph = true;
@@ -119,6 +122,7 @@ struct EngineConfig {
     int decode_log_interval = 40; // SGLang-style periodic decode telemetry log interval (steps)
     bool explicit_max_running = false;
     bool explicit_chunk_size = false;
+    bool explicit_block_size = false;
     bool explicit_kv_pool = false;
     bool explicit_prefix_cache = false;
 };
@@ -162,6 +166,7 @@ struct PrefixCheckpoint {
 enum class ModelFamily {
     QWEN35,
     INKLING2_LOOP,
+    QWEN4_MOE,
 };
 
 class Scheduler {
@@ -172,6 +177,8 @@ public:
     DFlash2Model draft;
     Inkling2Model inkling2;
     Inkling2MTPModel inkling2_mtp;
+    Qwen4Model qwen4;
+    Qwen4MTPModel qwen4_mtp;
 
     void init(const EngineConfig& config);
     void start();
@@ -179,20 +186,37 @@ public:
 
     ModelFamily model_family() const { return model_family_; }
     bool is_inkling2() const { return model_family_ == ModelFamily::INKLING2_LOOP; }
+    bool is_qwen4() const { return model_family_ == ModelFamily::QWEN4_MOE; }
+    const char* model_family_name() const {
+        if (is_qwen4()) return "qwen4_moe";
+        if (is_inkling2()) return "inkling2_loop";
+        return "qwen3_5";
+    }
     int active_vocab_size() const {
-        return is_inkling2() ? Inkling2Config::UNPADDED_VOCAB_SIZE : Qwen35Config::VOCAB_SIZE;
+        if (is_qwen4()) return Qwen4Config::VOCAB_SIZE;
+        if (is_inkling2()) return Inkling2Config::UNPADDED_VOCAB_SIZE;
+        return Qwen35Config::VOCAB_SIZE;
     }
     int active_num_kv_blocks() const {
-        return is_inkling2() ? inkling2.pools.num_kv_blocks : target.pools.num_kv_blocks;
+        if (is_qwen4()) return qwen4.pools.num_kv_blocks;
+        if (is_inkling2()) return inkling2.pools.num_kv_blocks;
+        return target.pools.num_kv_blocks;
     }
     int active_kv_block_size() const { return 16; }
     size_t active_weight_bytes() const {
+        if (is_qwen4()) {
+            return qwen4.weights.vram_bytes() + (enable_qwen4_mtp_ ? qwen4_mtp.weights.arena.used() : 0);
+        }
         if (is_inkling2()) {
             return inkling2.weights.arena.used() + (enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0);
         }
         return target.weights.arena.used() + (cfg.enable_dflash ? draft.weights.arena.used() : 0);
     }
     size_t active_kv_cache_bytes() const {
+        if (is_qwen4()) {
+            return qwen4.pools.kv_arena.used() + qwen4.pools.state_arena.used() +
+                   (enable_qwen4_mtp_ ? (qwen4_mtp.pools.kv_arena.used() + qwen4_mtp.pools.state_arena.used()) : 0);
+        }
         if (is_inkling2()) {
             return inkling2.pools.kv_arena.used() + inkling2.pools.state_arena.used() +
                    (enable_inkling2_mtp_ ? inkling2_mtp.pools.arena.used() : 0);
@@ -200,14 +224,21 @@ public:
         return target.pools.kv_arena.used();
     }
     std::string weight_backend_id() const {
+        if (is_qwen4()) return qwen4.weights.ple.on_gpu ? "qwen4_nvfp4_ple_gpu" : "qwen4_nvfp4_ple_cpu";
         if (is_inkling2()) return "inkling2_nvfp4_mxfp8";
         return target.weights.backend ? target.weights.backend->id() : "unknown";
     }
     std::string weight_quant_desc() const {
+        if (is_qwen4()) {
+            return qwen4.weights.ple.on_gpu
+                ? "Qwen4-35B-A3B NVFP4 MoE + BF16 GDN/QSA/HC + FP8 PLE (GPU VRAM)"
+                : "Qwen4-35B-A3B NVFP4 MoE + BF16 GDN/QSA/HC + FP8 PLE (Pinned Host Zero-Copy)";
+        }
         if (is_inkling2()) return "Inkling-2-Mini NVFP4 (L0-19) + MXFP8 (L20-23) + BF16 Attn/Loop";
         return target.weights.backend ? target.weights.backend->description() : "unknown";
     }
     std::string spec_algorithm_name() const {
+        if (is_qwen4()) return enable_qwen4_mtp_ ? "QWEN4_MTP" : "NONE";
         if (is_inkling2()) return enable_inkling2_mtp_ ? "DSPARK" : "NONE";
         return cfg.enable_dflash ? "DFLASH" : "NONE";
     }
@@ -219,19 +250,39 @@ private:
     ModelFamily model_family_ = ModelFamily::QWEN35;
     bool inkling2_has_mtp_ = false;
     bool enable_inkling2_mtp_ = false;
+    bool qwen4_has_mtp_ = false;
+    bool enable_qwen4_mtp_ = false;
 
-    cudaStream_t active_stream() const { return is_inkling2() ? inkling2.ctx.stream : target.ctx.stream; }
-    __nv_bfloat16* active_logits_buf() const { return is_inkling2() ? inkling2.ws.logits : target.ws.logits; }
+    cudaStream_t active_stream() const {
+        if (is_qwen4()) return qwen4.ctx.stream;
+        if (is_inkling2()) return inkling2.ctx.stream;
+        return target.ctx.stream;
+    }
+    __nv_bfloat16* active_logits_buf() const {
+        if (is_qwen4()) return qwen4.ws.logits;
+        if (is_inkling2()) return inkling2.ws.logits;
+        return target.ws.logits;
+    }
     bool is_eos_token(int32_t tok) const {
+        if (is_qwen4()) return tok == Qwen4Config::EOS_TOKEN_0 || tok == Qwen4Config::EOS_TOKEN_1;
         if (is_inkling2()) return tok == Inkling2Config::EOS_TOKEN_ID || tok == 200000;
         return tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1;
     }
     void active_reset_state_slot(int slot, cudaStream_t st) {
-        if (is_inkling2()) inkling2.reset_state_slot(slot, st);
-        else target.reset_state_slot(slot, st);
+        if (is_qwen4()) {
+            qwen4.reset_state_slot(slot, st);
+            if (enable_qwen4_mtp_) qwen4_mtp.reset_state_slot(slot, st);
+        } else if (is_inkling2()) {
+            inkling2.reset_state_slot(slot, st);
+        } else {
+            target.reset_state_slot(slot, st);
+        }
     }
     void active_copy_state_slot(int dst, int src, cudaStream_t st) {
-        if (is_inkling2()) {
+        if (is_qwen4()) {
+            qwen4.copy_state_slot(dst, src, st);
+            if (enable_qwen4_mtp_) qwen4_mtp.copy_state_slot(dst, src, st);
+        } else if (is_inkling2()) {
             inkling2.copy_state_slot(dst, src, st);
             if (enable_inkling2_mtp_) inkling2_mtp.copy_state_slot(dst, src, st);
         } else {
@@ -240,7 +291,10 @@ private:
         }
     }
     void active_copy_kv_block(int dst, int src, cudaStream_t st) {
-        if (is_inkling2()) {
+        if (is_qwen4()) {
+            qwen4.copy_kv_block(dst, src, st);
+            if (enable_qwen4_mtp_) qwen4_mtp.copy_kv_block(dst, src, st);
+        } else if (is_inkling2()) {
             inkling2.copy_kv_block(dst, src, st);
             if (enable_inkling2_mtp_) inkling2_mtp.copy_kv_block(dst, src, st);
         } else {
