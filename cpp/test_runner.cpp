@@ -3010,6 +3010,89 @@ int run_test_qwen4_dflash(
     return all_pass ? 0 : 1;
 }
 
+int run_profile_qwen4_prefill(
+    const std::string& model_dir,
+    const std::string& ple_offload
+) {
+    printf("=== QWEN4-35B-A3B-NVFP4 PREFILL COMPONENT PROFILE (ple=%s) ===\n", ple_offload.c_str());
+    Qwen4Model model;
+    model.init_context();
+    model.load_weights(model_dir, ple_offload);
+    model.init_workspace_and_pools(8192, 2, 2, 8, 2ULL * 1024 * 1024 * 1024);
+
+    cudaStream_t st = model.ctx.stream;
+    constexpr int MAX_T = 8192;
+    constexpr int MAX_BLKS = 1024;
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kv = nullptr, *d_ss = nullptr, *d_last = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, MAX_T * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, MAX_T * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, MAX_T * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, MAX_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+
+    std::vector<int32_t> h_tok(MAX_T), h_pos(MAX_T), h_bt(MAX_BLKS);
+    for (int i = 0; i < MAX_T; ++i) { h_tok[i] = 1000 + (i * 131) % 30000; h_pos[i] = i; }
+    for (int i = 0; i < MAX_BLKS; ++i) h_bt[i] = i;
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, h_tok.data(), MAX_T * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), MAX_T * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, h_pos.data(), MAX_T * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), MAX_BLKS * 4, cudaMemcpyHostToDevice, st));
+    int32_t ss0 = 0;
+    CUDA_CHECK(cudaMemcpyAsync(d_ss, &ss0, 4, cudaMemcpyHostToDevice, st));
+
+    for (int T : {512, 2048, 4096, 8192}) {
+        int32_t cu[2] = {0, T}, kv = T, last = T - 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_cu, cu, 8, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kv, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_last, &last, 4, cudaMemcpyHostToDevice, st));
+
+        // Warmup
+        model.reset_state_slot(0, st);
+        model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+                              1, T, T, T, MAX_BLKS, st, true, nullptr, false, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        // Clean wall time (without event profiling overhead)
+        model.reset_state_slot(0, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        auto t0 = std::chrono::steady_clock::now();
+        model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+                              1, T, T, T, MAX_BLKS, st, true, nullptr, false, nullptr);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        double wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+
+        // Component profile
+        model.reset_state_slot(0, st);
+        Qwen4ProfileStats p;
+        model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+                              1, T, T, T, MAX_BLKS, st, true, nullptr, false, &p);
+        double hc  = p.hc_norm_ms + p.hc_down_ms + p.hc_up_ms + p.hc_mix_ms + p.hc_inj_proj_ms + p.hc_inj_add_ms;
+        double gdn = p.gdn_qkvz_ms + p.gdn_ba_ms + p.gdn_conv_ms + p.gdn_ssm_ms + p.gdn_norm_ms + p.gdn_out_ms;
+        double qsa = p.qsa_qkv_ms + p.qsa_iqk_ms + p.qsa_idx_ms + p.qsa_attn_ms + p.qsa_o_ms;
+        double moe = p.moe_route_ms + p.moe_nvfp4_ms + p.moe_shared_ms;
+        printf("\n[T=%4d] wall=%.2f ms (%.0f tok/s) | emb=%.2f ple=%.2f hc=%.2f gdn=%.2f qsa=%.2f moe=%.2f fin=%.2f lm=%.2f\n",
+               T, wall_ms, (double)T * 1000.0 / wall_ms,
+               p.embed_ms, p.ple_ms, hc, gdn, qsa, moe, p.final_hc_ms, p.lm_head_ms);
+        printf("  HC  (80x): norm=%.2f down=%.2f up=%.2f mix=%.2f inj_p=%.2f inj_add=%.2f\n",
+               p.hc_norm_ms, p.hc_down_ms, p.hc_up_ms, p.hc_mix_ms, p.hc_inj_proj_ms, p.hc_inj_add_ms);
+        printf("  GDN (30x): qkvz=%.2f ba=%.2f conv=%.2f ssm=%.2f norm=%.2f out=%.2f\n",
+               p.gdn_qkvz_ms, p.gdn_ba_ms, p.gdn_conv_ms, p.gdn_ssm_ms, p.gdn_norm_ms, p.gdn_out_ms);
+        printf("  QSA (10x): qkv=%.2f iqk=%.2f idx=%.2f attn=%.2f o=%.2f\n",
+               p.qsa_qkv_ms, p.qsa_iqk_ms, p.qsa_idx_ms, p.qsa_attn_ms, p.qsa_o_ms);
+        printf("  MoE (40x): route=%.2f nvfp4=%.2f shared=%.2f\n",
+               p.moe_route_ms, p.moe_nvfp4_ms, p.moe_shared_ms);
+    }
+
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last);
+    model.destroy();
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3044,6 +3127,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-qwen4") mode = "test_qwen4";
         else if (a == "--test-qwen4-mtp") mode = "test_qwen4_mtp";
         else if (a == "--test-qwen4-dflash") mode = "test_qwen4_dflash";
+        else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
@@ -3076,6 +3160,8 @@ int main(int argc, char** argv) {
         } else if (mode == "test_qwen4_dflash") {
             int q4_bs = explicit_bs ? block_size : DFlash2Config::DEFAULT_BLOCK_SIZE;
             return run_test_qwen4_dflash(model_dir, draft_dir, ref_dir, ple_offload, q4_bs, max_new, draft_fp8, fp8_lm_draft, use_graph);
+        } else if (mode == "profile_qwen4_prefill") {
+            return run_profile_qwen4_prefill(model_dir, ple_offload);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

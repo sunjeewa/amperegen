@@ -110,14 +110,15 @@ struct Qwen4Workspace {
     __nv_bfloat16* moe_mid = nullptr;      // [max_tokens * 8, 512]
     float* moe_partial_f32 = nullptr;      // [max_verify_tokens * 8, 2048]
     int32_t* moe_grp_buf = nullptr;        // [max_verify_tokens * 8 * 6]
-    // Prefill grouped MoE
-    __nv_bfloat16* moe_x_sorted = nullptr;   // [max_tokens * 8, 2048]
-    __nv_bfloat16* moe_gu_buf = nullptr;     // [max_tokens * 8, 1024]
+    // Prefill grouped MoE (100% GPU, zero sync, zero BF16 weight dequant!)
+    uint2* moe_x_mma = nullptr;              // [max_tokens, 512] uint2 (FP16*8 MMA-B)
     __nv_bfloat16* moe_out_sorted = nullptr; // [max_tokens * 8, 2048]
-    __nv_bfloat16* moe_w_dequant = nullptr;  // [1024 * 2048] (4 MB)
     int32_t* moe_tok_idx = nullptr;          // [max_tokens * 8]
     int32_t* moe_src2dst = nullptr;          // [max_tokens * 8]
     float* moe_w_sorted = nullptr;           // [max_tokens * 8]
+    int32_t* moe_pf_cur = nullptr;           // [256]
+    int4* moe_pf_tile_meta = nullptr;        // [max_tokens * 8 / 16 + 256 + 16]
+    int32_t* moe_pf_num_tiles = nullptr;     // [1]
 
     // Final logits
     __nv_bfloat16* final_mixed = nullptr;  // [max_tokens, 2048]
@@ -136,15 +137,6 @@ struct Qwen4Workspace {
     const __nv_bfloat16** d_gdn_ver_ba_ptrs = nullptr;
     __nv_bfloat16** d_gdn_ver_conv_inter_ptrs = nullptr;
     const __nv_bfloat16** d_qsa_ver_ik_ptrs = nullptr;
-
-    // Pinned host staging for prefill MoE routing + per-layer scale2 host mirror
-    int32_t* h_topk_ids = nullptr;
-    float* h_topk_weights = nullptr;
-    int32_t* h_tok_idx = nullptr;
-    int32_t* h_src2dst = nullptr;
-    float* h_w_sorted = nullptr;
-    float h_w13_scale2[Qwen4Config::NUM_LAYERS][Qwen4Config::NUM_EXPERTS * 2] = {};
-    float h_w2_scale2[Qwen4Config::NUM_LAYERS][Qwen4Config::NUM_EXPERTS] = {};
 };
 
 struct Qwen4DebugCallback {
@@ -171,6 +163,7 @@ struct Qwen4ProfileStats {
     double gdn_out_ms = 0.0;
     double qsa_qkv_ms = 0.0;
     double qsa_iqk_ms = 0.0;
+    double qsa_idx_ms = 0.0;
     double qsa_attn_ms = 0.0;
     double qsa_o_ms = 0.0;
     double moe_route_ms = 0.0;
@@ -239,7 +232,8 @@ public:
         cudaStream_t stream,
         bool compute_logits = true,
         const Qwen4DebugCallback* debug = nullptr,
-        bool capture_aux_hidden = false);
+        bool capture_aux_hidden = false,
+        Qwen4ProfileStats* prof = nullptr);
 
     // Decode (q_len=1, commit_inplace=true) or Speculative Verify (q_len=2..8, commit_inplace=false).
     // Returns logits [B * q_len, VOCAB].

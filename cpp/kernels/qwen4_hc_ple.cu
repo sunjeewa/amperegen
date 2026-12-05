@@ -147,13 +147,19 @@ __global__ void qwen4_hc_down_silu_scale_kernel(
 }
 
 // ============================================================================
-// 4. HC Input Mix: mixed[t, d] = 0.25 * sum_{c=0..3} sigmoid(up[t,c,d]) * h_normed[t,c,d]
+// 4. HC Input Mix (+ optional fused w_inject [4, 8192] projection in 1 pass!)
+//    mixed[t, d] = 0.25 * sum_{c=0..3} sigmoid(up[t,c,d]) * h_normed[t,c,d]
+//    inj[t, j]   = dot(h_normed[t], w_inject[j])  (w_inject is 64 KB -> 100% L1 hit!)
 // Grid: (T), Block: 256 (each thread handles 1 uint4 = 8 dims!)
 // ============================================================================
-__global__ void qwen4_hc_mix_kernel(
+template <bool FUSE_INJ>
+__global__ void __launch_bounds__(256)
+qwen4_hc_mix_kernel(
     const __nv_bfloat16* __restrict__ h_normed,
     const __nv_bfloat16* __restrict__ up_logits,
+    const __nv_bfloat16* __restrict__ w_inject,
     __nv_bfloat16* __restrict__ mixed_out,
+    __nv_bfloat16* __restrict__ inj_out,
     int T
 ) {
     int t = blockIdx.x;
@@ -164,18 +170,36 @@ __global__ void qwen4_hc_mix_kernel(
     const uint4* u4 = reinterpret_cast<const uint4*>(up_logits + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE);
 
     float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float inj_acc[4] = {0, 0, 0, 0};
     #pragma unroll
     for (int c = 0; c < Qwen4Config::HC_COUNT; ++c) {
-        uint4 hv = h4[c * 256 + tid];
-        uint4 uv = u4[c * 256 + tid];
+        int off_u4 = c * 256 + tid;
+        uint4 hv = h4[off_u4];
+        uint4 uv = u4[off_u4];
         const __nv_bfloat162* hp = reinterpret_cast<const __nv_bfloat162*>(&hv);
         const __nv_bfloat162* up = reinterpret_cast<const __nv_bfloat162*>(&uv);
+        float hf_v[8];
         #pragma unroll
         for (int k = 0; k < 4; ++k) {
             float2 hf = __bfloat1622float2(hp[k]);
             float2 uf = __bfloat1622float2(up[k]);
+            hf_v[k * 2 + 0] = hf.x;
+            hf_v[k * 2 + 1] = hf.y;
             acc[k * 2 + 0] = fmaf(sigmoid_f(uf.x), hf.x, acc[k * 2 + 0]);
             acc[k * 2 + 1] = fmaf(sigmoid_f(uf.y), hf.y, acc[k * 2 + 1]);
+        }
+        if constexpr (FUSE_INJ) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint4 wv = __ldg(reinterpret_cast<const uint4*>(
+                    w_inject + (size_t)j * Qwen4Config::HC_HIDDEN_SIZE) + off_u4);
+                const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    float2 wf = __bfloat1622float2(wp[k]);
+                    inj_acc[j] = fmaf(wf.x, hf_v[k * 2 + 0], fmaf(wf.y, hf_v[k * 2 + 1], inj_acc[j]));
+                }
+            }
         }
     }
 
@@ -187,6 +211,25 @@ __global__ void qwen4_hc_mix_kernel(
         op[k] = __floats2bfloat162_rn(acc[k * 2 + 0] * INV_HC, acc[k * 2 + 1] * INV_HC);
     }
     reinterpret_cast<uint4*>(mixed_out + (size_t)t * Qwen4Config::HIDDEN_SIZE)[tid] = ov;
+
+    if constexpr (FUSE_INJ) {
+        __shared__ float s_inj[8][4];
+        int wid = tid >> 5;
+        int lane = tid & 31;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = inj_acc[j];
+            #pragma unroll
+            for (int s = 16; s >= 1; s >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+            if (lane == 0) s_inj[wid][j] = v;
+        }
+        __syncthreads();
+        if (tid < 4) {
+            float sum = s_inj[0][tid] + s_inj[1][tid] + s_inj[2][tid] + s_inj[3][tid] +
+                        s_inj[4][tid] + s_inj[5][tid] + s_inj[6][tid] + s_inj[7][tid];
+            inj_out[(size_t)t * 4 + tid] = __float2bfloat16(sum);
+        }
+    }
 }
 
 // ============================================================================
@@ -1573,10 +1616,16 @@ void qwen4_hc_mix_launch(
     const __nv_bfloat16* up_logits,
     __nv_bfloat16* mixed_out,
     int T,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const __nv_bfloat16* w_inject,
+    __nv_bfloat16* inj_out
 ) {
     if (T <= 0) return;
-    qwen4_hc_mix_kernel<<<T, 256, 0, stream>>>(h_normed, up_logits, mixed_out, T);
+    if (w_inject != nullptr && inj_out != nullptr) {
+        qwen4_hc_mix_kernel<true><<<T, 256, 0, stream>>>(h_normed, up_logits, w_inject, mixed_out, inj_out, T);
+    } else {
+        qwen4_hc_mix_kernel<false><<<T, 256, 0, stream>>>(h_normed, up_logits, nullptr, mixed_out, nullptr, T);
+    }
 }
 
 void qwen4_hc_inject_add_launch(

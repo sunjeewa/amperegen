@@ -38,12 +38,15 @@ void qwen4_hc_down_silu_scale_launch(
     cudaStream_t stream);
 
 // HC input mix: mixed[t, d] = 0.25f * sum_{c=0..3} sigmoid(up[t, c*2048+d]) * h_normed[t, c*2048+d]
+// Optionally fuses w_inject [4, 8192] projection into inj_out [T, 4] in the SAME pass over h_normed!
 void qwen4_hc_mix_launch(
     const __nv_bfloat16* h_normed,    // [T, 8192]
     const __nv_bfloat16* up_logits,   // [T, 8192]
     __nv_bfloat16* mixed_out,         // [T, 2048]
     int T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* w_inject = nullptr, // [4, 8192] (optional fused inj_proj!)
+    __nv_bfloat16* inj_out = nullptr);       // [T, 4]
 
 // HC residual inject:
 //   inj[t, c] = 2.0f * sigmoid(inj_logits[t, c] * 0.25f)
@@ -650,6 +653,32 @@ void qwen4_moe_nvfp4_decode_launch(
     int T,
     cudaStream_t stream,
     bool already_grouped = false,
+    bool all_normal_scales = false);
+
+// Fused 100%-GPU Grouped-MoE NVFP4 Tensor Core Prefill (zero sync, zero D2H/H2D, zero BF16 weight dequant!)
+// Uses already-packed Warp-MMA weights directly with BM=16/32/64 M-tiling, fused W13+SwiGLU, and vectorized scatter-reduce.
+void qwen4_moe_nvfp4_prefill_launch(
+    const __nv_bfloat16* x,           // [T, 2048]
+    const int32_t* topk_ids,          // [T * 8]
+    const float* topk_weights,        // [T * 8]
+    const uint8_t* w13_u8,            // [256, 1024, 1024] warp-MMA packed
+    const uint8_t* w13_scale,         // [256, 1024, 128] warp-MMA packed
+    const float* w13_scale2,          // [256, 2]
+    const uint8_t* w2_u8,             // [256, 2048, 256] warp-MMA packed
+    const uint8_t* w2_scale,          // [256, 2048, 32] warp-MMA packed
+    const float* w2_scale2,           // [256]
+    int32_t* d_cur,                   // [256]
+    int4* d_tile_meta,                // [max_tiles] (e, row_start, row_cnt, 0)
+    int32_t* d_num_tiles,             // [1]
+    int32_t* moe_tok_idx,             // [T * 8]
+    int32_t* moe_src2dst,             // [T * 8]
+    float* moe_w_sorted,              // [T * 8]
+    uint2* x_mma_buf,                 // [T, 512] uint2 (reuses moe_x_sorted!)
+    uint2* mid_mma_buf,               // [T * 8, 128] uint2 (reuses moe_mid!)
+    __nv_bfloat16* out_sorted,        // [T * 8, 2048]
+    __nv_bfloat16* out,               // [T, 2048]
+    int T,
+    cudaStream_t stream,
     bool all_normal_scales = false);
 
 // Offline warp-MMA layout packers for NVFP4 MoE weights (zero extra VRAM, zero quality loss!):

@@ -91,8 +91,10 @@ void Scheduler::init(const EngineConfig& config) {
                 if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
                 if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 6) cfg.prefix_cache_slots = 6;
             } else {
-                // Default 4096 prefill chunk on 64GB+ saturates Tensor Cores while keeping workspace compact
-                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 4096) cfg.chunked_prefill_size = 4096;
+                // On 56GB+ with ample free VRAM, default 8192 chunk eliminates extra MoE weight scans on 4K-32K prompts;
+                // otherwise use 4096 to keep workspace compact.
+                int def_chunk = (total_b >= (56ULL * 1024 * 1024 * 1024) && free_b >= (20ULL * 1024 * 1024 * 1024)) ? 8192 : 4096;
+                if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > def_chunk) cfg.chunked_prefill_size = def_chunk;
             }
 
             int active_slots = cfg.max_running_requests + 2;
@@ -111,7 +113,7 @@ void Scheduler::init(const EngineConfig& config) {
             size_t logits_per_slot = (size_t)Qwen4Config::VOCAB_SIZE * 2;
             size_t bytes_per_slot = gdn_per_slot + ple_qsa_per_slot + spec_per_slot + logits_per_slot;
 
-            size_t ws_est = (size_t)cfg.chunked_prefill_size * 460000ULL +
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 360000ULL +
                             (size_t)cfg.max_running_requests * std::max(1, cfg.block_size) * 3200000ULL +
                             (256ULL * 1024 * 1024);
             size_t spec_fixed = 0;
