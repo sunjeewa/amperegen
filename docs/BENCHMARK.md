@@ -6,7 +6,7 @@ Measured end-to-end over live OpenAI HTTP/SSE on an **NVIDIA CMP 170HX 64GB** (G
 
 ## 1. Qwen4-35B-A3B-NVFP4 + Native MTP (`b=4`) vs SGLang Day-0 (`sm_80`)
 
-Measured with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`Qwen/Qwen4-35B-A3B-NVFP4`** checkpoint, same **MTP `b=4`** (1 anchor + 3 draft tokens), and same pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
+Measured with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** (NVIDIA ModelOpt NVFP4) checkpoint, same **MTP `b=4`** (1 anchor + 3 draft tokens), and same pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
 
 - **Note on SGLang `Qwen4-35B-A3B-FP8` on `sm_80`:** Unsupported on Ampere. Default Triton FP8 MoE fails with `ValueError: type fp8e4nv not supported in this architecture`, and `--moe-runner-backend marlin` crashes in `Fp8MoEMethod` (`AttributeError: 'NoneType' object has no attribute 'runner_backend'`).
 - **Note on SGLang `Qwen4-35B-A3B-NVFP4` on `sm_80`:** Runs with `--moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled`, plus a 1-line local switch in `qwen_sparse_attn_backend.py` to enable SGLang's native `sparse_gqa_packed_decode_triton` kernel (working around an `sm_80` MLIR crash in vendored CuTe `FlashAttentionForwardSm80` `pack_gqa.py` when FA2 wheels are unavailable). SGLang was pre-warmed across Triton prefill and prefix-cache paths prior to timing so zero JIT latency affected TTFT.

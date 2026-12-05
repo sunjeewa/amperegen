@@ -3,7 +3,7 @@
 [![CI](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml/badge.svg)](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A bare-metal C++20/CUDA inference engine (`sm_80+`: Ampere, Ada, Hopper, Blackwell) for **[Qwen4-35B-A3B-NVFP4](https://huggingface.co/Qwen/Qwen4-35B-A3B-NVFP4)** (+ built-in **1-layer QSA+MoE MTP**), **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**), and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary with zero Python runtime and zero JIT compilation.
+A bare-metal C++20/CUDA inference engine (`sm_80+`: Ampere, Ada, Hopper, Blackwell) for **[Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (+ built-in **1-layer QSA+MoE MTP**), **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**), and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary with zero Python runtime and zero JIT compilation.
 
 On a single **CMP 170HX 64GB (`sm_80`, 210W)** serving `Qwen4-35B-A3B-NVFP4` with native MTP (`b=4`) and pinned CPU PLE offload, `amperegen` reaches **264–332 tok/s decode** (**1.49×–1.67× faster** than SGLang Day-0 NVFP4 Marlin), fits **2.15M KV tokens** (**3.5× larger**), boots in **~16s** (**~6× faster**), and cuts 8K warm multi-turn TTFT by **2.9×** (`337 ms` vs `975 ms`) — with zero target quality loss. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for full apples-to-apples numbers.
 
@@ -13,7 +13,7 @@ On a single **CMP 170HX 64GB (`sm_80`, 210W)** serving `Qwen4-35B-A3B-NVFP4` wit
 
 | Model / Backend | HuggingFace Checkpoint | Format | Weights VRAM | Speculative Draft | Decode Speed |
 |---|---|---|---:|---|---:|
-| `qwen4_moe` | [`Qwen/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/Qwen/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE (GPU or pinned CPU) | 23.8 GB (`--ple-offload cpu`) / 44.3 GB (GPU) | Built-in 1-layer QSA+MoE MTP (~0.56 GB NVFP4) | **237–332 tok/s** (`b=4`; 264 geomean, 303 @ 32K ctx) |
+| `qwen4_moe` | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE (GPU or pinned CPU) | 23.8 GB (`--ple-offload cpu`) / 44.3 GB (GPU) | Built-in 1-layer QSA+MoE MTP (~0.56 GB NVFP4) | **237–332 tok/s** (`b=4`; 264 geomean, 303 @ 32K ctx) |
 | `qwen_fp8` | [`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 145–225 tok/s (`b=8`) |
 | `redhat_int4` | [`RedHatAI/Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 162–254 tok/s (`b=8`) |
 | `inkling2_nvfp4_mxfp8` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 (L0–19) + MXFP8 (L20–23) | 17.6 GB | Built-in `mtp.safetensors` DSpark (~0.74 GB) | 85–200 tok/s (`b=8`; 84–90 no-spec) |
