@@ -3,22 +3,22 @@
 [![CI](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml/badge.svg)](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A bare-metal C++20/CUDA inference engine (`sm_80+`: Ampere, Ada, Hopper, Blackwell) for **[Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (+ built-in **1-layer QSA+MoE MTP**), **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**), and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary with zero Python runtime and zero JIT compilation.
+A bare-metal C++20/CUDA inference engine (`sm_80+`: Ampere, Ada, Hopper, Blackwell) for **[Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** (+ **[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** or built-in **1-layer QSA+MoE MTP**), **[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)** (+ **[DFlash2](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2)**), and **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** (+ built-in **DSpark MTP**). Tokenization, Jinja chat templates, inference, and the OpenAI HTTP/SSE server all run in a single native binary with zero Python runtime and zero JIT compilation.
 
-On a single **CMP 170HX 64GB (`sm_80`, 210W)** serving `Qwen4-35B-A3B-NVFP4` with native MTP (`b=4`) and pinned CPU PLE offload, `amperegen` reaches **264–332 tok/s decode** (**1.49×–1.67× faster** than SGLang Day-0 NVFP4 Marlin), fits **2.15M KV tokens** (**3.5× larger**), boots in **~16s** (**~6× faster**), and cuts 8K warm multi-turn TTFT by **2.9×** (`337 ms` vs `975 ms`) — with zero target quality loss. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for full apples-to-apples numbers.
+On a single **CMP 170HX 64GB (`sm_80`, 210W)** serving `Qwen4-35B-A3B-NVFP4` with pinned CPU PLE offload, `amperegen` hits **11,350 tok/s cold prefill** (`365 ms` TTFT @ 4K; **1.07–2.39× faster** than SGLang Marlin across 512–16K), **340 tok/s mean / up to 550 tok/s peak decode** with lossless DFlash2 `b=8` (**264–332 tok/s** on identical built-in MTP `b=4`, **1.49× faster** than SGLang), fits **2.37M KV tokens** (**3.85× larger**), boots in **~18s** (**~5.5× faster**), and cuts 8K warm multi-turn TTFT by **9.6×** (`102 ms` vs `975 ms`) — with zero target quality loss. See [docs/BENCHMARK.md](docs/BENCHMARK.md) for full apples-to-apples numbers.
 
 ## Supported Models
 
 `amperegen` auto-detects the model family and weight format from `--model-path` and rejects unsupported checkpoints at startup.
 
-| Model / Backend | HuggingFace Checkpoint | Format | Weights VRAM | Speculative Draft | Decode Speed |
-|---|---|---|---:|---|---:|
-| `qwen4_moe` | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE (GPU or pinned CPU) | 23.8 GB (`--ple-offload cpu`) / 44.3 GB (GPU) | Built-in 1-layer QSA+MoE MTP (~0.56 GB NVFP4) | **237–332 tok/s** (`b=4`; 264 geomean, 303 @ 32K ctx) |
+| Model / Backend | HuggingFace Checkpoint | Format | Weights VRAM | Speculative Draft | Speed (CMP 170HX 210W) |
+|---|---|---|---:|---|---|
+| `qwen4_moe` | [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE (GPU or pinned CPU) | 23.8 GB (`--ple-offload cpu`) / 44.3 GB (GPU) | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (~0.80 GB FP8+INT4) or built-in MTP (~0.56 GB NVFP4) | **340 mean / 550 peak tok/s** (`b=8` DFlash2; 264–332 MTP `b=4`), **11.35K tok/s** PP |
 | `qwen_fp8` | [`Qwen/Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 145–225 tok/s (`b=8`) |
 | `redhat_int4` | [`RedHatAI/Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | External [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) (~2.2 GB) | 162–254 tok/s (`b=8`) |
 | `inkling2_nvfp4_mxfp8` | [`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 (L0–19) + MXFP8 (L20–23) | 17.6 GB | Built-in `mtp.safetensors` DSpark (~0.74 GB) | 85–200 tok/s (`b=8`; 84–90 no-spec) |
 
-- **Qwen4-35B-A3B-NVFP4** (`qwen4_moe`, 40 layers: 30 GDN + 10 QSA sparse attention, 256-expert top-8 NVFP4 MoE, 4-stream Hyper-Connections, Layer-1 FP8 PLE N-gram table, 256K+ context) runs natively with custom `sm_80` Warp-MMA Packed Tensor Core NVFP4 kernels and its built-in 1-layer QSA+MoE MTP drafter (auto-enabled unless `--no-spec` is passed). Use `--ple-offload cpu` to keep the 20.48 GB PLE N-gram table in zero-copy pinned host RAM (~0.02 ms/step overhead), freeing >20 GB VRAM for KV cache.
+- **Qwen4-35B-A3B-NVFP4** (`qwen4_moe`, 40 layers: 30 GDN + 10 QSA sparse attention, 256-expert top-8 NVFP4 MoE, 4-stream Hyper-Connections, Layer-1 FP8 PLE N-gram table, 256K+ context) runs natively with custom `sm_80` Warp-MMA Packed Tensor Core NVFP4 decode & 100%-GPU grouped prefill kernels, union-bitmask FP16-dequant QSA sparse prefill, and supports both external **[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** (`--draft-path ... --block-size 8`) and its built-in 1-layer QSA+MoE MTP drafter (auto-enabled when `--draft-path` is omitted unless `--no-spec` is passed). Use `--ple-offload cpu` to keep the 20.48 GB PLE N-gram table in zero-copy pinned host RAM (~0.02 ms/step decode overhead), freeing >20 GB VRAM for KV cache.
 - **Qwen3.8-27B** uses compile-time weight plugins under `cpp/weights/` (`--weight-backend auto | qwen_fp8 | redhat_int4`) with an external DFlash2 draft checkpoint (`--draft-path`).
 - **Inkling-2-Mini** (`inkling2_loop`, 24 physical layers → 48 looped visits, 128-expert top-8 MoE, SWA-1024 + global attention, 1M max context) runs text-only natively with its built-in 3-layer BF16 + folded RNN Markov DSpark drafter (`mtp.safetensors`, auto-enabled unless `--no-spec` is passed).
 
@@ -28,7 +28,8 @@ Tested / sized configurations across 32 GB (RTX 5090) and 64 GB+ (CMP 170HX, A10
 
 | Recipe | Target GPU | Backend | `--kv-pool-gb` | `--prefix-cache-slots` | KV Capacity | Total VRAM | Use Case |
 |---|---|---|---:|---:|---:|---:|---|
-| **Qwen4 2.15M KV** | 64GB+ | `qwen4_moe` (`--ple-offload cpu`, `b=4`) | `24` | `48` | **2.15M tok** | ~51 GB | Fastest Qwen4 decode (264–332 tok/s) + 256K ctx + 48 prefix slots |
+| **Qwen4 2.37M KV + DFlash2** | 64GB+ | `qwen4_moe` (`--ple-offload cpu`, `b=8`, `c=8192`) | `24` | `48` | **2.37M tok** | ~59 GB | Fastest Qwen4 (340–550 tok/s TG, 11.35K PP) + 256K ctx + 48 prefix slots |
+| **Qwen4 2.15M KV (Built-in MTP)** | 64GB+ | `qwen4_moe` (`--ple-offload cpu`, `b=4`, `c=8192`) | `24` | `48` | **2.15M tok** | ~57 GB | Single-checkpoint Qwen4 (264–332 tok/s TG, 11.35K PP), no external draft |
 | **Qwen4 32GB Card** | 32GB (`sm_120`) | `qwen4_moe` (`--ple-offload cpu`, `b=4`) | `auto` (~3) | `4` | ~260k tok | ~30 GB | Qwen4-35B-A3B-NVFP4 + MTP on RTX 5090 (needs ≥32 GB host RAM) |
 | **Qwen3.8 FP8 Default** | 64GB+ | `qwen_fp8` (`b=8`) | `18` | `24` | 589k tok | ~59 GB | Reference Qwen3.8 FP8 quality |
 | **Qwen3.8 INT4 Max Cache** | 64GB+ | `redhat_int4` (`b=8`) | `18` | `48` | 589k tok | ~52 GB | Fastest Qwen3.8 decode + heavy prefix caching |
@@ -96,20 +97,23 @@ ninja -C build amperegen amperegen_test amperegen_bpe_detok_tests amperegen_toke
 ## Run
 
 ```bash
-# Run Qwen4-35B-A3B-NVFP4 + built-in MTP (64GB GPU, 2.15M KV pool, zero-copy pinned CPU PLE)
+# Run Qwen4-35B-A3B-NVFP4 + DFlash2 b=8 (64GB GPU, 2.37M KV pool, zero-copy pinned CPU PLE)
+# Omit --draft-path (and set --block-size 4) to use the built-in 1-layer QSA+MoE MTP drafter instead.
 ./build/amperegen \
   --model-path /path/to/models/Qwen4-35B-A3B-NVFP4 \
+  --draft-path /path/to/models/Qwen4-35B-A3B-Dflash2 \
   --served-model-name Qwen4-35B-A3B-NVFP4 \
   --ple-offload cpu \
   --host 0.0.0.0 --port 8000 \
   --context-length 262144 \
   --max-running-requests 16 \
-  --chunked-prefill-size 4096 \
-  --block-size 4 \
+  --chunked-prefill-size 8192 \
+  --block-size 8 \
   --kv-pool-gb 24 \
   --prefix-cache-slots 48
 
-# List compiled Qwen3.8 weight plugins
+# List identified CUDA GPUs (also exposed via GET /get_server_info) and compiled weight plugins
+./build/amperegen --list-gpus
 ./build/amperegen --list-weight-backends
 
 # Run Qwen3.8-27B INT4 (2x 200k agents recipe)
@@ -153,9 +157,12 @@ sudo restorecon -v /path/to/amperegen/build/amperegen
 # GPU self-tests for all compiled weight plugins
 ./build/amperegen_test --test-weights
 
-# Verify Qwen4-35B-A3B-NVFP4 forward & native MTP exact greedy parity (dense + sparse)
+# Verify Qwen4-35B-A3B-NVFP4 forward, native MTP, DFlash2 exact greedy parity, and prefill profile
 ./build/amperegen_test --test-qwen4 --ple-offload cpu --model-dir /path/to/models/Qwen4-35B-A3B-NVFP4
 ./build/amperegen_test --test-qwen4-mtp --ple-offload cpu --model-dir /path/to/models/Qwen4-35B-A3B-NVFP4
+./build/amperegen_test --test-qwen4-dflash --ple-offload cpu --block-size 8 \
+  --model-dir /path/to/models/Qwen4-35B-A3B-NVFP4 --draft-dir /path/to/models/Qwen4-35B-A3B-Dflash2
+./build/amperegen_test --profile-qwen4-prefill --ple-offload cpu --model-dir /path/to/models/Qwen4-35B-A3B-NVFP4
 
 # Verify Inkling-2-Mini DSpark MTP lossless parity & speedup
 ./build/amperegen_test --test-inkling2-mtp --model-dir /path/to/models/Inkling-2-Mini
