@@ -35,6 +35,9 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
+        else if (a == "--list-gpus") {
+            return amperegen::print_identified_gpus(stdout);
+        }
         else if (a == "--host" && i + 1 < argc) host = argv[++i];
         else if (a == "--port" && i + 1 < argc) port = atoi(argv[++i]);
         else if (a == "--context-length" && i + 1 < argc) cfg.context_length = atoi(argv[++i]);
@@ -69,6 +72,7 @@ int main(int argc, char** argv) {
                    "  --weight-backend ID         Curated Qwen3.8 weight plugin: auto | %s (default: auto)\n"
                    "  --ple-offload MODE          Qwen4 PLE n-gram table placement: auto | gpu | cpu (default: auto; GPU on >=56GB, pinned host on <56GB)\n"
                    "  --list-weight-backends      List compiled curated weight plugins and exit\n"
+                   "  --list-gpus                 List identified CUDA GPUs and exit\n"
                    "  --host HOST --port PORT     Bind address (default: 0.0.0.0:8000)\n"
                    "  --context-length N          Max sequence length (default: 200000)\n"
                    "  --max-running-requests N    Max concurrent requests (default: 16 on >=48GB, 4 on <48GB)\n"

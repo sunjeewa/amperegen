@@ -3038,6 +3038,7 @@ int main(int argc, char** argv) {
         else if (a == "--suite") mode = "suite";
         else if (a == "--test-weights") mode = "test_weights";
         else if (a == "--probe-weights") mode = "probe_weights";
+        else if (a == "--list-gpus") mode = "list_gpus";
         else if (a == "--test-inkling2") mode = "test_inkling2";
         else if (a == "--test-inkling2-mtp") mode = "test_inkling2_mtp";
         else if (a == "--test-qwen4") mode = "test_qwen4";
@@ -3059,7 +3060,9 @@ int main(int argc, char** argv) {
     }
 
     try {
-        if (mode == "test_weights") {
+        if (mode == "list_gpus") {
+            return print_identified_gpus(stdout);
+        } else if (mode == "test_weights") {
             return run_weight_self_tests(weight_backend);
         } else if (mode == "test_inkling2") {
             return run_test_inkling2(model_dir, ref_dir, max_new, use_graph);

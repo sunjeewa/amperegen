@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 #define CUDA_CHECK(call) do { \
     cudaError_t _err = (call); \
@@ -96,6 +97,155 @@ inline int gpu_sm_count() {
         }
     }
     return cached;
+}
+
+struct GpuDeviceInfo {
+    int index = 0;
+    std::string name;
+    std::string pci_bus_id;
+    std::string uuid;
+    int cc_major = 0;
+    int cc_minor = 0;
+    int sm_count = 0;
+    int mem_bus_width_bits = 0;
+    double mem_bandwidth_gbs = 0.0;
+    size_t total_vram_bytes = 0;
+    size_t free_vram_bytes = 0;
+    bool has_free_vram = false;
+    bool supported = false; // sm_80+ required by amperegen kernels
+};
+
+inline std::string format_cuda_uuid(const cudaUUID_t& u) {
+    const unsigned char* b = reinterpret_cast<const unsigned char*>(u.bytes);
+    char buf[64];
+    snprintf(buf, sizeof(buf),
+             "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+             b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]);
+    return buf;
+}
+
+inline std::vector<GpuDeviceInfo> enumerate_gpus(bool query_free_vram = true, std::string* err_out = nullptr) {
+    std::vector<GpuDeviceInfo> gpus;
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        if (err != cudaErrorNoDevice && err_out) {
+            *err_out = cudaGetErrorString(err);
+        }
+        return gpus;
+    }
+    if (count <= 0) return gpus;
+
+    int prev_dev = -1;
+    if (query_free_vram) {
+        if (cudaGetDevice(&prev_dev) != cudaSuccess) {
+            cudaGetLastError();
+            prev_dev = -1;
+        }
+    }
+
+    gpus.reserve((size_t)count);
+    for (int i = 0; i < count; ++i) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, i) != cudaSuccess) {
+            cudaGetLastError();
+            continue;
+        }
+        GpuDeviceInfo info;
+        info.index = i;
+        info.name = prop.name;
+        info.cc_major = prop.major;
+        info.cc_minor = prop.minor;
+        info.sm_count = prop.multiProcessorCount;
+        info.mem_bus_width_bits = prop.memoryBusWidth;
+        info.total_vram_bytes = prop.totalGlobalMem;
+        info.supported = (prop.major >= 8);
+        info.uuid = format_cuda_uuid(prop.uuid);
+
+        char pci_buf[32] = {};
+        if (cudaDeviceGetPCIBusId(pci_buf, (int)sizeof(pci_buf), i) == cudaSuccess) {
+            info.pci_bus_id = pci_buf;
+        } else {
+            cudaGetLastError();
+        }
+
+        int mem_clk_khz = 0;
+        if (cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, i) == cudaSuccess &&
+            mem_clk_khz > 0 && prop.memoryBusWidth > 0) {
+            info.mem_bandwidth_gbs = 2.0 * (double)mem_clk_khz * 1e3 * ((double)prop.memoryBusWidth / 8.0) / 1e9;
+        } else {
+            cudaGetLastError();
+        }
+
+        if (query_free_vram) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaSetDevice(i) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                info.free_vram_bytes = free_b;
+                if (total_b > 0) info.total_vram_bytes = total_b;
+                info.has_free_vram = true;
+            } else {
+                cudaGetLastError();
+            }
+        }
+        gpus.push_back(std::move(info));
+    }
+
+    if (query_free_vram && prev_dev >= 0) {
+        if (cudaSetDevice(prev_dev) != cudaSuccess) cudaGetLastError();
+    }
+    return gpus;
+}
+
+inline int print_identified_gpus(FILE* out = stdout) {
+    int drv_ver = 0, rt_ver = 0;
+    if (cudaDriverGetVersion(&drv_ver) != cudaSuccess) { cudaGetLastError(); drv_ver = 0; }
+    if (cudaRuntimeGetVersion(&rt_ver) != cudaSuccess) { cudaGetLastError(); rt_ver = 0; }
+
+    const char* vis = std::getenv("CUDA_VISIBLE_DEVICES");
+    std::string err;
+    auto gpus = enumerate_gpus(/*query_free_vram=*/true, &err);
+
+    if (!err.empty()) {
+        fprintf(stderr, "CUDA error querying GPUs: %s\n", err.c_str());
+        return 1;
+    }
+
+    fprintf(out, "Identified CUDA GPUs (%zu) [driver %d.%d / runtime %d.%d]",
+            gpus.size(), drv_ver / 1000, (drv_ver % 1000) / 10,
+            rt_ver / 1000, (rt_ver % 1000) / 10);
+    if (vis && vis[0]) {
+        fprintf(out, " (CUDA_VISIBLE_DEVICES=%s)", vis);
+    }
+    fprintf(out, ":\n");
+
+    if (gpus.empty()) {
+        fprintf(out, "  (none detected)\n");
+        return 0;
+    }
+
+    for (const auto& g : gpus) {
+        double tot_gib = (double)g.total_vram_bytes / (1024.0 * 1024.0 * 1024.0);
+        fprintf(out, "  [%d] %s | sm_%d%d (%s) | %d SMs | ",
+                g.index, g.name.c_str(), g.cc_major, g.cc_minor,
+                g.supported ? "supported" : "unsupported, requires sm_80+",
+                g.sm_count);
+        if (g.has_free_vram) {
+            double free_gib = (double)g.free_vram_bytes / (1024.0 * 1024.0 * 1024.0);
+            fprintf(out, "%.2f / %.2f GiB free", free_gib, tot_gib);
+        } else {
+            fprintf(out, "%.2f GiB VRAM", tot_gib);
+        }
+        if (g.mem_bandwidth_gbs > 0.0) {
+            fprintf(out, " | %.0f GB/s (%d-bit)", g.mem_bandwidth_gbs, g.mem_bus_width_bits);
+        }
+        if (!g.pci_bus_id.empty()) {
+            fprintf(out, " | PCI %s", g.pci_bus_id.c_str());
+        }
+        fprintf(out, "\n      UUID: %s\n", g.uuid.c_str());
+    }
+    return 0;
 }
 
 struct CudaContext {

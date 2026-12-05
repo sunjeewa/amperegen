@@ -42,6 +42,7 @@ inline std::string local_timestamp() {
 
 void Scheduler::init(const EngineConfig& config) {
     cfg = config;
+    detected_gpus_ = enumerate_gpus(/*query_free_vram=*/false);
 
     auto q4_probe = probe_qwen4_checkpoint(cfg.model_dir);
     auto ink_probe = q4_probe.is_qwen4 ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);

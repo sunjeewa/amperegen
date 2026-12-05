@@ -424,6 +424,21 @@ void HttpServer::handle_server_info(int fd) {
     st["total_gen_tokens"] = (int64_t)sched_.metrics.total_gen_tokens.load();
     st["total_requests"] = (int64_t)sched_.metrics.total_requests_completed.load();
 
+    Json::Array gpus_arr;
+    for (const auto& g : sched_.detected_gpus()) {
+        Json gj;
+        gj["index"] = g.index;
+        gj["name"] = g.name;
+        gj["arch"] = "sm_" + std::to_string(g.cc_major) + std::to_string(g.cc_minor);
+        gj["supported"] = g.supported;
+        gj["sm_count"] = g.sm_count;
+        gj["total_vram_gb"] = (double)g.total_vram_bytes / 1e9;
+        gj["mem_bandwidth_gbs"] = g.mem_bandwidth_gbs;
+        gj["pci_bus_id"] = g.pci_bus_id;
+        gj["uuid"] = g.uuid;
+        gpus_arr.push_back(std::move(gj));
+    }
+
     Json resp;
     resp["engine"] = "amperegen";
     resp["version"] = "1.0.0";
@@ -439,6 +454,7 @@ void HttpServer::handle_server_info(int fd) {
     resp["tokenizer"] = "native_cpp_bpe";
     resp["chat_template"] = tok_.has_chat_template() ? "minja" : "none";
     resp["detokenizer"] = "native_cpp_bpe";
+    resp["gpus"] = std::move(gpus_arr);
     resp["internal_states"] = Json::Array{std::move(st)};
     send_response(fd, 200, "OK", "application/json", resp.dump());
 }

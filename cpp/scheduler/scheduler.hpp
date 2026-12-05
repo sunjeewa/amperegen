@@ -251,12 +251,14 @@ public:
         if (is_inkling2()) return enable_inkling2_mtp_ ? "DSPARK" : "NONE";
         return cfg.enable_dflash ? "DFLASH" : "NONE";
     }
+    const std::vector<GpuDeviceInfo>& detected_gpus() const { return detected_gpus_; }
 
     // Submit a new request
     std::shared_ptr<Request> submit(std::vector<int32_t> prompt_ids, const SamplingParams& sp, int sys_prefix_len = 0);
 
 private:
     ModelFamily model_family_ = ModelFamily::QWEN35;
+    std::vector<GpuDeviceInfo> detected_gpus_;
     bool inkling2_has_mtp_ = false;
     bool enable_inkling2_mtp_ = false;
     bool qwen4_has_mtp_ = false;
