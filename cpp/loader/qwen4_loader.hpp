@@ -15,14 +15,16 @@ struct Qwen4ProbeResult {
 
 struct Qwen4HCWeights {
     __nv_bfloat16* hc_norm = nullptr;       // [8192]
-    __nv_bfloat16* w_down = nullptr;        // [256, 8192]
+    __nv_bfloat16* w_down = nullptr;        // [256, 8192] (first 256 rows of w_down_inj when has_inject)
     __nv_bfloat16* w_up = nullptr;          // [8192, 256]
-    __nv_bfloat16* w_inject = nullptr;      // [4, 8192] (nullptr for final mixer)
+    __nv_bfloat16* w_inject = nullptr;      // [4, 8192] (rows 256..259 of w_down_inj; nullptr for final mixer)
+    __nv_bfloat16* w_down_inj = nullptr;    // [260, 8192] contiguous concat(w_down, w_inject) if has_inject else w_down
 };
 
 struct Qwen4GdnLayerWeights {
-    __nv_bfloat16* w_qkvz = nullptr;        // [12288, 2048] = concat(in_proj_qkv[8192], in_proj_z[4096])
-    __nv_bfloat16* w_ba = nullptr;          // [64, 2048]    = concat(in_proj_b[32], in_proj_a[32])
+    __nv_bfloat16* w_qkvz_ba = nullptr;     // [12352, 2048] = concat(w_qkvz[12288], w_ba[64])
+    __nv_bfloat16* w_qkvz = nullptr;        // [12288, 2048] (rows 0..12287 of w_qkvz_ba)
+    __nv_bfloat16* w_ba = nullptr;          // [64, 2048]    (rows 12288..12351 of w_qkvz_ba)
     __nv_bfloat16* conv1d_w = nullptr;      // [8192, 4]
     float* A_log = nullptr;                 // [32] FP32
     float* dt_bias = nullptr;               // [32] FP32
@@ -31,16 +33,18 @@ struct Qwen4GdnLayerWeights {
 };
 
 struct Qwen4QsaLayerWeights {
-    __nv_bfloat16* w_qkv = nullptr;         // [9216, 2048] = concat(q_proj[8192], k_proj[512], v_proj[512])
+    __nv_bfloat16* w_qkv_iqk = nullptr;     // [9856, 2048] = concat(w_qkv[9216], w_index_qk[640])
+    __nv_bfloat16* w_qkv = nullptr;         // [9216, 2048] (rows 0..9215 of w_qkv_iqk)
     __nv_bfloat16* q_norm = nullptr;        // [256] (+1 GemmaRMSNorm)
     __nv_bfloat16* k_norm = nullptr;        // [256] (+1 GemmaRMSNorm)
     __nv_bfloat16* w_o = nullptr;           // [2048, 4096]
-    __nv_bfloat16* w_index_qk = nullptr;    // [640, 2048]  = concat(iq[512], ik[128])
+    __nv_bfloat16* w_index_qk = nullptr;    // [640, 2048]  (rows 9216..9855 of w_qkv_iqk)
     __nv_bfloat16* index_q_norm = nullptr;  // [128] (+1 GemmaRMSNorm)
     __nv_bfloat16* index_k_norm = nullptr;  // [128] (+1 GemmaRMSNorm)
 };
 
 struct Qwen4MoeLayerWeights {
+    __nv_bfloat16* w_route_sh = nullptr;    // [1281, 2048] = concat(w_router[256], w_sh_gate_up[1024], w_sh_gate[1])
     __nv_bfloat16* w_router = nullptr;      // [256, 2048]
     __nv_bfloat16* w_sh_gate_up = nullptr;  // [1024, 2048] = concat(shared gate[512], shared up[512])
     __nv_bfloat16* w_sh_down = nullptr;     // [2048, 512]
@@ -59,6 +63,7 @@ struct Qwen4MoeLayerWeights {
     uint8_t* w2_u8 = nullptr;
     uint8_t* w2_scale = nullptr;
     float* w2_scale2 = nullptr;
+    bool all_normal_scales = false; // Proven at load time: every FP8 E4M3 scale byte is in [0x08..0x7E]
 };
 
 struct Qwen4PleWeights {
@@ -102,13 +107,21 @@ struct Qwen4MTPWeights {
     Qwen4HCWeights mlp_hc;
     Qwen4QsaLayerWeights qsa;
 
-    // MTP MoE uses BF16 stacked experts (1.61 GB)
+    // MTP MoE: NVFP4 quantized experts (0.45 GB, default) or BF16 stacked experts (1.61 GB)
+    __nv_bfloat16* w_route_sh = nullptr;     // [1281, 2048] = concat(w_router[256], w_sh_gate_up[1024], w_sh_gate[1])
     __nv_bfloat16* w_router = nullptr;       // [256, 2048]
     __nv_bfloat16* w_sh_gate_up = nullptr;   // [1024, 2048]
     __nv_bfloat16* w_sh_down = nullptr;      // [2048, 512]
     __nv_bfloat16* w_sh_gate = nullptr;      // [1, 2048]
-    __nv_bfloat16* w_experts_gate_up = nullptr; // [256, 1024, 2048] BF16
-    __nv_bfloat16* w_experts_down = nullptr;    // [256, 2048, 512] BF16
+    __nv_bfloat16* w_experts_gate_up = nullptr; // [256, 1024, 2048] BF16 (only if bf16 mode)
+    __nv_bfloat16* w_experts_down = nullptr;    // [256, 2048, 512] BF16 (only if bf16 mode)
+    uint8_t* w13_u8 = nullptr;               // [256, 1024, 1024] NVFP4 E2M1 packed
+    uint8_t* w13_scale = nullptr;            // [256, 1024, 128] FP8 E4M3 block16 scale
+    float* w13_scale2 = nullptr;             // [256, 2] FP32
+    uint8_t* w2_u8 = nullptr;                // [256, 2048, 256] NVFP4 E2M1 packed
+    uint8_t* w2_scale = nullptr;             // [256, 2048, 32] FP8 E4M3 block16 scale
+    float* w2_scale2 = nullptr;              // [256] FP32
+    bool all_normal_scales = false;          // Proven at load time: every FP8 scale byte in [0x08..0x7E]
 
     Qwen4HCWeights final_mixer;
 };

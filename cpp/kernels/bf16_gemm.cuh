@@ -55,4 +55,35 @@ void bf16_tc_rel_proj_launch(
     int M_rows,
     cudaStream_t stream);
 
+// Fused 2-output small-M BF16 TC GEMM (1 <= M <= 16, K % 64 == 0, N1 % 64 == 0):
+//   C1[M, N1] = A[M, K] @ B[0..N1-1]^T
+//   C2[M, N2] = A[M, K] @ B[N1..N1+N2-1]^T
+// Ideal for fused GDN (w_qkvz 12288 | w_ba 64) and QSA (w_qkv 9216 | w_iqk 640)!
+void bf16_tc_gemm_split2_launch(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    __nv_bfloat16* C1,
+    __nv_bfloat16* C2,
+    int M,
+    int N1,
+    int N2,
+    int K,
+    cudaStream_t stream);
+
+// Fused 3-output small-M BF16 TC GEMM (1 <= M <= 16, K % 64 == 0, N1 % 16 == 0, N2 % 16 == 0):
+//   C1[M, N1], C2[M, N2], C3[M, N3] from contiguous B[N1+N2+N3, K]
+// Ideal for fused MoE router[256] | sh_gate_up[1024] | sh_gate[1]!
+void bf16_tc_gemm_split3_launch(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    __nv_bfloat16* C1,
+    __nv_bfloat16* C2,
+    __nv_bfloat16* C3,
+    int M,
+    int N1,
+    int N2,
+    int N3,
+    int K,
+    cudaStream_t stream);
+
 } // namespace amperegen

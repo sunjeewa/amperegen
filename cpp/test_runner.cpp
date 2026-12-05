@@ -2329,6 +2329,247 @@ int run_test_qwen4_mtp(
     }
     run_parity_suite("3-LONG-SPARSE", long_prompt, std::min(max_new, 48), 4096);
 
+    // 4) Micro-profile breakdown (averaged over 5 runs after warmup, dense ctx=256)
+    {
+        printf("[4-PROFILE] Detailed GPU component breakdown (dense ctx=256, q=1 & b=%d)...\n", block_size);
+        constexpr int PPROF = 256;
+        constexpr int NPROF = 5;
+        int32_t h_sl[8];
+        for (int k = 0; k < block_size; ++k) h_sl[k] = PPROF + k;
+        int32_t h_kv1 = PPROF + 1, h_kvb = PPROF + block_size, h_pl = PPROF, h_anc = tok_ids[0];
+        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &h_anc, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &h_pl, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv1, 4, cudaMemcpyHostToDevice, st));
+
+        // Warmup
+        model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen, 1, 1, MAX_BLKS, 2051, false, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        auto print_target_prof = [](const char* tag, const Qwen4ProfileStats& p, int n) {
+            double hc_tot = (p.hc_norm_ms + p.hc_down_ms + p.hc_up_ms + p.hc_mix_ms + p.hc_inj_proj_ms + p.hc_inj_add_ms) / n;
+            double gdn_tot = (p.gdn_qkvz_ms + p.gdn_ba_ms + p.gdn_conv_ms + p.gdn_ssm_ms + p.gdn_norm_ms + p.gdn_out_ms) / n;
+            double qsa_tot = (p.qsa_qkv_ms + p.qsa_iqk_ms + p.qsa_attn_ms + p.qsa_o_ms) / n;
+            double moe_tot = (p.moe_route_ms + p.moe_nvfp4_ms + p.moe_shared_ms) / n;
+            double tot = (p.embed_ms + p.ple_ms + p.final_hc_ms + p.lm_head_ms) / n + hc_tot + gdn_tot + qsa_tot + moe_tot;
+            printf("  [%s] sum=%.2f ms | emb=%.2f ple=%.2f hc=%.2f gdn=%.2f qsa=%.2f moe=%.2f fin_hc=%.2f lm=%.2f\n",
+                   tag, tot, p.embed_ms / n, p.ple_ms / n, hc_tot, gdn_tot, qsa_tot, moe_tot, p.final_hc_ms / n, p.lm_head_ms / n);
+            printf("    HC (80x):  norm=%.2f down=%.2f up=%.2f mix=%.2f inj_p=%.2f inj_add=%.2f\n",
+                   p.hc_norm_ms / n, p.hc_down_ms / n, p.hc_up_ms / n, p.hc_mix_ms / n, p.hc_inj_proj_ms / n, p.hc_inj_add_ms / n);
+            printf("    GDN (30x): qkvz=%.2f ba=%.2f conv=%.2f ssm=%.2f norm=%.2f out=%.2f\n",
+                   p.gdn_qkvz_ms / n, p.gdn_ba_ms / n, p.gdn_conv_ms / n, p.gdn_ssm_ms / n, p.gdn_norm_ms / n, p.gdn_out_ms / n);
+            printf("    QSA (10x): qkv=%.2f iqk=%.2f attn=%.2f o=%.2f\n",
+                   p.qsa_qkv_ms / n, p.qsa_iqk_ms / n, p.qsa_attn_ms / n, p.qsa_o_ms / n);
+            printf("    MoE (40x): route=%.2f nvfp4=%.2f shared=%.2f\n",
+                   p.moe_route_ms / n, p.moe_nvfp4_ms / n, p.moe_shared_ms / n);
+        };
+
+        Qwen4ProfileStats p1{};
+        for (int i = 0; i < NPROF; ++i) {
+            model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen, 1, 1, MAX_BLKS, 2051, false, st, &p1);
+        }
+        print_target_prof("Target q=1", p1, NPROF);
+
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kvb, 4, cudaMemcpyHostToDevice, st));
+        Qwen4ProfileStats pb{};
+        for (int i = 0; i < NPROF; ++i) {
+            model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen, 1, block_size, MAX_BLKS, 2051, false, st, &pb);
+        }
+        print_target_prof("Target q=b", pb, NPROF);
+
+        Qwen4MTPProfileStats pm{};
+        for (int i = 0; i < NPROF; ++i) {
+            mtp.propose_candidates(model, d_anchor, d_prefix_len, d_sslots, d_bt, MAX_BLKS, 2051,
+                                   nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, block_size, st, nullptr, &pm);
+        }
+        double mtp_sum = (pm.fusion_ms + pm.hc_ms + pm.qsa_ms + pm.moe_route_ms + pm.moe_bf16_ms +
+                          pm.moe_shared_ms + pm.final_hc_ms + pm.lm_head_ms + pm.select_ms) / NPROF;
+        printf("  [MTP draft %dx] sum=%.2f ms | fuse=%.2f hc=%.2f qsa=%.2f route=%.2f moe_bf16=%.2f sh=%.2f fin=%.2f lm=%.2f sel=%.2f\n",
+               block_size - 1, mtp_sum,
+               pm.fusion_ms / NPROF, pm.hc_ms / NPROF, pm.qsa_ms / NPROF, pm.moe_route_ms / NPROF,
+               pm.moe_bf16_ms / NPROF, pm.moe_shared_ms / NPROF, pm.final_hc_ms / NPROF, pm.lm_head_ms / NPROF, pm.select_ms / NPROF);
+
+        // Also time target.commit_verify + mtp.commit_verify + argmax+accept!
+        cudaEvent_t e0, e1, e2, e3;
+        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventCreate(&e3);
+        int32_t h_c = block_size;
+        CUDA_CHECK(cudaMemcpyAsync(d_commit, &h_c, 4, cudaMemcpyHostToDevice, st));
+        float ms_acc = 0, ms_tc = 0, ms_mc = 0;
+        for (int i = 0; i < NPROF; ++i) {
+            cudaEventRecord(e0, st);
+            launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+            launch_dflash_accept_greedy(d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+            cudaEventRecord(e1, st);
+            model.commit_verify(d_sslots, d_prefix_len, d_commit, 1, block_size, st);
+            cudaEventRecord(e2, st);
+            mtp.commit_verify(model, d_candidates, model.ws.hc_hidden, d_prefix_len, d_commit, d_sslots, d_bt, 1, block_size, MAX_BLKS, st);
+            cudaEventRecord(e3, st);
+            cudaStreamSynchronize(st);
+            float a, b, c;
+            cudaEventElapsedTime(&a, e0, e1);
+            cudaEventElapsedTime(&b, e1, e2);
+            cudaEventElapsedTime(&c, e2, e3);
+            ms_acc += a; ms_tc += b; ms_mc += c;
+        }
+        printf("  [MTP epilogue] argmax+accept=%.2f ms | target_commit=%.2f ms | mtp_commit=%.2f ms\n",
+               ms_acc / NPROF, ms_tc / NPROF, ms_mc / NPROF);
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+
+        // 5) TRUE GRAPHED GPU micro-benchmark per component (0 cudaEvent overhead inside graph!)
+        printf("[5-GRAPH-PROFILE] Exact CUDA-graphed ms & achieved GB/s (ctx=256, q=1 vs q=%d):\n", block_size);
+        auto time_graphed = [&](auto&& body, int iters = 30) -> double {
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            body(); // warmup
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            body();
+            CUDA_CHECK(cudaStreamEndCapture(st, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            CUDA_CHECK(cudaGraphLaunch(ge, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < iters; ++i) CUDA_CHECK(cudaGraphLaunch(ge, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / iters;
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+            return ms;
+        };
+
+        for (int q : {1, block_size}) {
+            int32_t kvq = PPROF + q;
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kvq, 4, cudaMemcpyHostToDevice, st));
+            // Full target forward_decode graphed
+            double ms_full = time_graphed([&]() {
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen, 1, q, MAX_BLKS, 2051, false, st);
+            });
+            // Individual full-model-equivalent buckets (multiplied by exact layer counts!)
+            const auto& lw0 = model.weights.layers[0]; // GDN layer
+            const auto& lw3 = model.weights.layers[3]; // QSA layer
+            double ms_hc_down = time_graphed([&]() {
+                for (int i = 0; i < 80; ++i) {
+                    const auto& hc = (i & 1) ? model.weights.layers[i >> 1].mlp_hc : model.weights.layers[i >> 1].attn_hc;
+                    qwen4_hc_down_inj_fused_launch(model.ws.hc_normed, hc.w_down_inj, model.ws.hc_down, model.ws.hc_inj,
+                                                   model.ws.hc_splitk_buf, model.ws.hc_splitk_cnt, q, st);
+                }
+            });
+            double ms_hc_up = time_graphed([&]() {
+                for (int i = 0; i < 80; ++i) {
+                    const auto& hc = (i & 1) ? model.weights.layers[i >> 1].mlp_hc : model.weights.layers[i >> 1].attn_hc;
+                    qwen4_hc_up_mix_fused_launch(model.ws.hc_down, hc.w_up, model.ws.hc_normed, model.ws.mixed_in, q, st);
+                }
+            });
+            double ms_hc_inj = time_graphed([&]() {
+                for (int i = 0; i < 80; ++i) {
+                    const auto& hc = (i & 1) ? model.weights.layers[i >> 1].mlp_hc : model.weights.layers[i >> 1].attn_hc;
+                    qwen4_hc_inject_add_rmsnorm_launch(model.ws.hc_hidden, model.ws.sub_out, model.ws.hc_inj,
+                                                       hc.hc_norm, model.ws.hc_normed, q, Qwen4Config::RMS_EPS, st);
+                }
+            });
+            double ms_gdn_qkvz = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) if (!model.weights.layers[l].is_qsa)
+                    bf16_tc_gemm_split2_launch(model.ws.mixed_in, model.weights.layers[l].gdn.w_qkvz_ba,
+                                               model.ws.gdn_qkvz, model.ws.gdn_ba, q,
+                                               Qwen4Config::GDN_QKVZ_DIM, Qwen4Config::GDN_BA_DIM, Qwen4Config::HIDDEN_SIZE, st);
+            });
+            double ms_gdn_core = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) if (!model.weights.layers[l].is_qsa) {
+                    int gi = Qwen4Config::gdn_idx(l);
+                    const auto& gw = model.weights.layers[l].gdn;
+                    qwen4_gdn_conv1d_decode_verify_launch(model.ws.gdn_qkvz, gw.conv1d_w, model.pools.gdn_conv[gi],
+                                                          model.ws.gdn_ver_conv_inter[gi], d_sslots, model.ws.gdn_ver_conv_out[gi], 1, q, false, st);
+                    qwen4_gdn_recurrent_decode_verify_launch(model.ws.gdn_ver_conv_out[gi], model.ws.gdn_ver_ba[gi], gw.A_log, gw.dt_bias,
+                                                             model.pools.gdn_ssm[gi], d_sslots, model.ws.gdn_out, 1, q, false, st);
+                    qwen4_gdn_rmsnorm_sigmoid_gated_launch(model.ws.gdn_out, model.ws.gdn_qkvz, gw.norm_w, model.ws.gdn_normed, q, Qwen4Config::RMS_EPS, st);
+                }
+            });
+            double ms_gdn_out = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) if (!model.weights.layers[l].is_qsa) {
+                    const auto& gw = model.weights.layers[l].gdn;
+                    bf16_tc_gemm_tn_launch(model.ws.gdn_normed, gw.w_out, model.ws.sub_out, nullptr,
+                                           q, Qwen4Config::HIDDEN_SIZE, Qwen4Config::GDN_V_DIM, st);
+                }
+            });
+            double ms_qsa_all = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) if (model.weights.layers[l].is_qsa) {
+                    int qi = Qwen4Config::qsa_idx(l);
+                    const auto& qw = model.weights.layers[l].qsa;
+                    bf16_tc_gemm_split2_launch(model.ws.mixed_in, qw.w_qkv_iqk, model.ws.qsa_qkv, model.ws.qsa_iqk, q,
+                                               Qwen4Config::ATTN_QKV_DIM, Qwen4Config::INDEX_QK_DIM, Qwen4Config::HIDDEN_SIZE, st);
+                    qwen4_qsa_qkv_prep_and_kv_write_launch(model.ws.qsa_qkv, qw.q_norm, qw.k_norm, model.ws.rope_cos, model.ws.rope_sin,
+                                                           d_pos, model.ws.qsa_q, model.ws.qsa_gate, model.pools.k_cache[qi], model.pools.v_cache[qi],
+                                                           d_slots, q, Qwen4Config::RMS_EPS, st);
+                    qwen4_qsa_indexer_k_decode_verify_launch(model.ws.qsa_iqk, qw.index_k_norm, model.ws.rope_cos, model.ws.rope_sin,
+                                                             d_bt, d_sslots, d_kvlen, model.pools.index_k_cache[qi], model.pools.qsa_index_k_tail[qi],
+                                                             model.ws.qsa_ver_ik[qi], 1, q, MAX_BLKS, false, Qwen4Config::RMS_EPS, st);
+                    qwen4_qsa_attn_decode_fp8_launch(model.ws.qsa_q, model.ws.qsa_gate, model.pools.k_cache[qi], model.pools.v_cache[qi],
+                                                     d_bt, d_kvlen, nullptr, model.ws.qsa_attn_o, model.ws.fa_splitk_out, model.ws.fa_splitk_lse,
+                                                     1, q, MAX_BLKS, 2051, st);
+                    bf16_tc_gemm_tn_launch(model.ws.qsa_attn_o, qw.w_o, model.ws.sub_out, nullptr,
+                                           q, Qwen4Config::HIDDEN_SIZE, Qwen4Config::ATTN_Q_DIM, st);
+                }
+            });
+            double ms_moe_route = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) {
+                    const auto& mw = model.weights.layers[l].moe;
+                    qwen4_moe_route_sh_fused_launch(
+                        model.ws.mixed_in, mw.w_route_sh, model.ws.router_logits, model.ws.sh_gate_up, model.ws.sh_gate_logit,
+                        model.ws.topk_ids, model.ws.topk_weights, (q >= 2) ? model.ws.moe_grp_buf : nullptr,
+                        model.ws.hc_splitk_cnt + 32, q, st);
+                }
+            });
+            // Run route once per layer to populate realistic topk_ids/grp_buf on layer 0, then benchmark NVFP4 across 40L weights!
+            double ms_moe_nvfp4 = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) {
+                    const auto& mw = model.weights.layers[l].moe;
+                    qwen4_moe_nvfp4_decode_launch(model.ws.mixed_in, model.ws.topk_ids, model.ws.topk_weights,
+                                                  mw.w13_u8, mw.w13_scale, mw.w13_scale2,
+                                                  mw.w2_u8, mw.w2_scale, mw.w2_scale2,
+                                                  model.ws.moe_mid, model.ws.moe_partial_f32, model.ws.moe_grp_buf,
+                                                  nullptr, q, st, true, mw.all_normal_scales);
+                }
+            });
+            double ms_moe_sh = time_graphed([&]() {
+                for (int l = 0; l < 40; ++l) {
+                    const auto& mw = model.weights.layers[l].moe;
+                    qwen4_moe_sh_down_sum8_tc_launch(model.ws.sh_gate_up, mw.w_sh_down, model.ws.sh_gate_logit,
+                                                     model.ws.moe_partial_f32, model.ws.sub_out, q, st);
+                }
+            });
+            double ms_lm = time_graphed([&]() {
+                bf16_tc_gemm_tn_launch(model.ws.final_mixed, model.weights.lm_head, model.ws.logits, nullptr,
+                                       q, VOCAB, Qwen4Config::HIDDEN_SIZE, st);
+            });
+            (void)lw0; (void)lw3;
+            double comp_sum = ms_hc_down + ms_hc_up + ms_hc_inj + ms_gdn_qkvz + ms_gdn_core + ms_gdn_out +
+                              ms_qsa_all + ms_moe_route + ms_moe_nvfp4 + ms_moe_sh + ms_lm;
+            printf("  [GRAPH q=%d] FULL=%.2f ms (comp_sum=%.2f ms)\n", q, ms_full, comp_sum);
+            printf("    HC  (80x): down=%.2f (%.0f GB/s)  up=%.2f (%.0f GB/s)  inj_norm=%.2f  [tot=%.2f]\n",
+                   ms_hc_down, 340.8 / ms_hc_down, ms_hc_up, 335.5 / ms_hc_up, ms_hc_inj, ms_hc_down + ms_hc_up + ms_hc_inj);
+            printf("    GDN (30x): qkvz_ba=%.2f (%.0f GB/s)  core=%.2f  out=%.2f (%.0f GB/s)  [tot=%.2f]\n",
+                   ms_gdn_qkvz, 1517.8 / ms_gdn_qkvz, ms_gdn_core, ms_gdn_out, 503.3 / ms_gdn_out,
+                   ms_gdn_qkvz + ms_gdn_core + ms_gdn_out);
+            printf("    QSA (10x): all=%.2f  |  LM_HEAD=%.2f (%.0f GB/s)\n", ms_qsa_all, ms_lm, 1017.1 / ms_lm);
+            printf("    MoE (40x): route_sh=%.2f (%.0f GB/s)  nvfp4=%.2f  sh_down_sum8=%.2f (%.0f GB/s)  [tot=%.2f]\n",
+                   ms_moe_route, 209.9 / ms_moe_route, ms_moe_nvfp4, ms_moe_sh, 83.9 / ms_moe_sh,
+                   ms_moe_route + ms_moe_nvfp4 + ms_moe_sh);
+        }
+        double ms_mtp_g = time_graphed([&]() {
+            mtp.propose_candidates(model, d_anchor, d_prefix_len, d_sslots, d_bt, MAX_BLKS, 2051,
+                                   nullptr, nullptr, nullptr, d_draft_pos, d_candidates, 1, block_size, st);
+        });
+        double ms_epi_g = time_graphed([&]() {
+            launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+            launch_dflash_accept_greedy(d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+            model.commit_verify(d_sslots, d_prefix_len, d_commit, 1, block_size, st);
+            mtp.commit_verify(model, d_candidates, model.ws.hc_hidden, d_prefix_len, d_commit, d_sslots, d_bt, 1, block_size, MAX_BLKS, st);
+        });
+        printf("  [GRAPH MTP] draft_%dx=%.2f ms | epilogue=%.2f ms\n", block_size - 1, ms_mtp_g, ms_epi_g);
+    }
+
     cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
     cudaFree(d_cu); cudaFree(d_kvlen); cudaFree(d_sslots); cudaFree(d_last_idx);
     cudaFree(d_top1); cudaFree(d_anchor); cudaFree(d_prefix_len);

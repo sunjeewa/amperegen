@@ -30,6 +30,13 @@ void launch_pack_int4_scales(
     int N, int K,
     cudaStream_t stream);
 
+void launch_quantize_bf16_to_int4_mma(
+    const __nv_bfloat16* d_w_bf16,
+    uint4* d_w_packed,
+    uint32_t* d_scales_packed,
+    int N, int K,
+    cudaStream_t stream);
+
 void launch_int4_linear(
     cublasHandle_t cublas,
     const __nv_bfloat16* X,
@@ -38,6 +45,17 @@ void launch_int4_linear(
     float* d_splitk_scratch,
     __nv_bfloat16* d_bf16_scratch,
     int M,
+    cudaStream_t stream);
+
+void launch_int4_linear_argmax_step(
+    const __nv_bfloat16* X,
+    const QuantLinearWeight& W,
+    float* d_blk_vals,
+    int32_t* d_blk_idxs,
+    int32_t* d_done_cnt,
+    int32_t* d_cur_tok,
+    int32_t* d_out_candidates,
+    int step,
     cudaStream_t stream);
 
 } // namespace redhat_int4
@@ -244,6 +262,43 @@ public:
         cudaStream_t stream
     ) const override {
         redhat_int4::launch_int4_linear(cublas, X, W, Y, d_splitk_scratch, d_bf16_scratch, M, stream);
+    }
+
+    bool launch_linear_argmax_step(
+        const __nv_bfloat16* X,
+        const QuantLinearWeight& W,
+        float* d_blk_vals,
+        int32_t* d_blk_idxs,
+        int32_t* d_done_cnt,
+        int32_t* d_cur_tok,
+        int32_t* d_out_candidates,
+        int step,
+        cudaStream_t stream
+    ) const override {
+        if ((W.N & 15) != 0 || (W.K & 127) != 0 || W.K > 4096) return false;
+        redhat_int4::launch_int4_linear_argmax_step(
+            X, W, d_blk_vals, d_blk_idxs, d_done_cnt, d_cur_tok, d_out_candidates, step, stream);
+        return true;
+    }
+
+    bool quantize_from_bf16_device(
+        const __nv_bfloat16* d_w_bf16,
+        int N, int K,
+        GpuArena& arena,
+        QuantLinearWeight& out,
+        cudaStream_t stream
+    ) const override {
+        if ((N & 15) != 0 || (K & 127) != 0) return false;
+        uint4* w_packed = arena.alloc_typed<uint4>(((size_t)N * K / 2) / 16);
+        uint32_t* scales_packed = arena.alloc_typed<uint32_t>((size_t)(N / 16) * (K / 128) * 8);
+        redhat_int4::launch_quantize_bf16_to_int4_mma(d_w_bf16, w_packed, scales_packed, N, K, stream);
+        out.backend = this;
+        out.w_packed = w_packed;
+        out.scales = scales_packed;
+        out.aux_scales = nullptr;
+        out.N = N;
+        out.K = K;
+        return true;
     }
 
     bool self_test(cublasHandle_t cublas, cudaStream_t stream) const override {

@@ -4,6 +4,7 @@
 #include "model/qwen4_config.hpp"
 #include "model/qwen4_model.hpp"
 #include "runtime/cuda_utils.cuh"
+#include "weights/weight_backend.hpp"
 #include <cstdint>
 #include <string>
 
@@ -61,6 +62,8 @@ struct Qwen4MTPWorkspace {
     __nv_bfloat16* cur_hc = nullptr;        // [max_bs, 8192]
     __nv_bfloat16* hc_inj = nullptr;        // [max_bs, 4]
     __nv_bfloat16* sub_out = nullptr;       // [max_bs, 2048]
+    float* hc_splitk_buf = nullptr;         // [8 * 17 * 128] FP32 (68 KB)
+    int32_t* hc_splitk_cnt = nullptr;       // [32] int32 (zero-init once)
     __nv_bfloat16* qsa_q = nullptr;         // [max_bs, 4096]
     __nv_bfloat16* qsa_gate = nullptr;      // [max_bs, 4096]
     __nv_bfloat16* qsa_attn_o = nullptr;    // [max_bs, 4096]
@@ -81,6 +84,9 @@ struct Qwen4MTPWorkspace {
     __nv_bfloat16* sh_gate_logit = nullptr; // [max_bs]
     __nv_bfloat16* moe_mid = nullptr;       // [max_bs * 8, 512]
     float* moe_partial_f32 = nullptr;       // [max_bs * 8, 2048]
+    int32_t* moe_grp_buf = nullptr;         // [max_bs * 8 * 6]
+    float* lm_argmax_vals = nullptr;        // [2048] FP32 block maxes for fused INT4 lm_head+argmax
+    int32_t* lm_argmax_idxs = nullptr;      // [2048] int32 block argmaxes
 
     __nv_bfloat16* final_mixed = nullptr;   // [max_bs, 2048]
     __nv_bfloat16* step_logits = nullptr;   // [max_bs, 248320]
@@ -108,11 +114,25 @@ struct Qwen4MTPWorkspace {
     float* q_rows = nullptr;                // [max_bs * (max_block_size - 1), 16]
 };
 
+struct Qwen4MTPProfileStats {
+    double fusion_ms = 0.0;
+    double hc_ms = 0.0;
+    double qsa_ms = 0.0;
+    double moe_route_ms = 0.0;
+    double moe_bf16_ms = 0.0;
+    double moe_shared_ms = 0.0;
+    double final_hc_ms = 0.0;
+    double lm_head_ms = 0.0;
+    double select_ms = 0.0;
+};
+
 class Qwen4MTPModel {
 public:
     Qwen4MTPWeights weights;
     Qwen4MTPPools pools;
     Qwen4MTPWorkspace ws;
+    GpuArena draft_lm_arena;
+    QuantLinearWeight draft_lm_head; // Lossless draft-only quantized lm_head (INT4/FP8; never affects target!)
     bool initialized = false;
 
     void init(
@@ -158,7 +178,8 @@ public:
         int B,
         int block_size,
         cudaStream_t stream,
-        __nv_bfloat16* d_step0_logits_out = nullptr);
+        __nv_bfloat16* d_step0_logits_out = nullptr,
+        Qwen4MTPProfileStats* prof = nullptr);
 
     // Commit accepted draft tokens (1 .. commit_len-1) into MTP KV cache using target's true
     // post-layer-39 HC hidden states, and save last_hc[slot] = hc_verify[commit_len - 1].

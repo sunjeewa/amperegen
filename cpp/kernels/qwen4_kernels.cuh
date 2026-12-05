@@ -55,6 +55,40 @@ void qwen4_hc_inject_add_launch(
     int T,
     cudaStream_t stream);
 
+// Fused HC residual inject add + next sublayer GroupRMSNorm(+1) in 1 pass (bit-exact!):
+// Updates h_inout in-place AND writes normalized output into next_hc_normed [T, 8192].
+void qwen4_hc_inject_add_rmsnorm_launch(
+    __nv_bfloat16* h_inout,           // [T, 8192]
+    const __nv_bfloat16* sub_out,     // [T, 2048]
+    const __nv_bfloat16* inj_logits,  // [T, 4]
+    const __nv_bfloat16* next_norm_w, // [8192]
+    __nv_bfloat16* next_hc_normed,    // [T, 8192]
+    int T,
+    float eps,
+    cudaStream_t stream);
+
+// Fused TC HC w_down [256, 8192] + SiLU(x*0.25) + optional w_inject [4, 8192] for small T (1..8).
+// w_down_inj is contiguous [260, 8192] when inj_out != nullptr, else [256, 8192].
+// splitk_buf: [8 * 17 * 128] floats (68 KB), splitk_cnt: [17] int32 zero-initialized once!
+void qwen4_hc_down_inj_fused_launch(
+    const __nv_bfloat16* hc_normed,   // [T, 8192]
+    const __nv_bfloat16* w_down_inj,  // [260 or 256, 8192]
+    __nv_bfloat16* down_out,          // [T, 256]
+    __nv_bfloat16* inj_out,           // [T, 4] (nullable)
+    float* splitk_buf,                // [8 * 17 * 128] FP32
+    int32_t* splitk_cnt,              // [17] int32 (initialized to 0)
+    int T,
+    cudaStream_t stream);
+
+// Fused TC HC w_up [8192, 256] + sigmoid mix for small T (1..8), never materializing hc_up [T, 8192]!
+void qwen4_hc_up_mix_fused_launch(
+    const __nv_bfloat16* hc_down,     // [T, 256]
+    const __nv_bfloat16* w_up,        // [8192, 256]
+    const __nv_bfloat16* hc_normed,   // [T, 8192]
+    __nv_bfloat16* mixed_out,         // [T, 2048]
+    int T,
+    cudaStream_t stream);
+
 // PLE N-gram gather (prefill/extend, varlen B sequences):
 // Computes EOS-aware (s0, s1, s2), hashes 16 heads (8 bigram + 8 trigram),
 // gathers 16x128 FP8 E4M3 from d_ngram_table (VRAM or zero-copy pinned mapped host),
@@ -155,6 +189,27 @@ void qwen4_mtp_fuse_add_launch(
     const __nv_bfloat16* h_proj,      // [T * 4, 2048]
     __nv_bfloat16* out,               // [T, 8192]
     int T,
+    cudaStream_t stream);
+
+// Fused embed_lookup + GemmaRMSNorm(+1) on [T, 2048] (eliminates 1 launch/step in MTP!)
+void qwen4_embed_rmsnorm_plus1_launch(
+    const int32_t* token_ids,         // [T]
+    const __nv_bfloat16* embed_table, // [VOCAB, 2048]
+    const __nv_bfloat16* norm_w,      // [2048]
+    __nv_bfloat16* out,               // [T, 2048]
+    int T,
+    float eps,
+    cudaStream_t stream);
+
+// Fused MTP fuse_add + GroupRMSNorm(+1) on [T, 4, 2048] (writes both fused_out and hc_normed_out!)
+void qwen4_mtp_fuse_add_rmsnorm_launch(
+    const __nv_bfloat16* e_proj,      // [T, 2048]
+    const __nv_bfloat16* h_proj,      // [T * 4, 2048]
+    const __nv_bfloat16* norm_w,      // [8192]
+    __nv_bfloat16* fused_out,         // [T, 8192]
+    __nv_bfloat16* hc_normed_out,     // [T, 8192]
+    int T,
+    float eps,
     cudaStream_t stream);
 
 // Gather last token of each sequence from [total_T, D] -> [B, D]
@@ -529,6 +584,43 @@ void qwen4_moe_route_topk8_launch(
     int T,
     cudaStream_t stream);
 
+// Fused Router top-8 + Expert Grouper in 1 launch (T <= 8, CUDA-graph safe!):
+// When T >= 2 && grp_scratch != nullptr, also populates grp_expert/grp_count/grp_slots directly from SMEM!
+void qwen4_moe_route_topk8_and_group_launch(
+    const __nv_bfloat16* logits,      // [T, 256]
+    int32_t* topk_ids,                // [T, 8]
+    float* topk_weights,              // [T, 8]
+    int32_t* grp_scratch,             // [T * 8 * 6] (nullable if T == 1)
+    int T,
+    cudaStream_t stream);
+
+// Single-launch 70-CTA fused w_route_sh [1281, 2048] GEMM + topk8 + expert grouper (T <= 8, CUDA-graph safe!)
+// Zero tail-wave penalty on 70 SMs + zero extra launch for route_topk8_and_group!
+// router_cnt: [1] int32 zero-initialized ONCE at workspace init.
+void qwen4_moe_route_sh_fused_launch(
+    const __nv_bfloat16* x,           // [T, 2048]
+    const __nv_bfloat16* w_route_sh,  // [1281, 2048] = [256 router | 1024 sh_gu | 1 sh_gate]
+    __nv_bfloat16* router_logits,     // [T, 256]
+    __nv_bfloat16* sh_gate_up,        // [T, 1024]
+    __nv_bfloat16* sh_gate_logit,     // [T]
+    int32_t* topk_ids,                // [T, 8]
+    float* topk_weights,              // [T, 8]
+    int32_t* grp_scratch,             // [T * 8 * 6] (nullable if T == 1)
+    int32_t* router_cnt,              // [1] int32 (zero-init once)
+    int T,
+    cudaStream_t stream);
+
+// Fused Shared Expert SiLU*Up + w_sh_down [2048, 512] TC GEMM + Routed MoE sum8 + Gated Add (T <= 8)!
+// Replaces silu_mul + w_sh_down + moe_sum8 + add_shared_gated in 1 single Tensor Core launch!
+void qwen4_moe_sh_down_sum8_tc_launch(
+    const __nv_bfloat16* sh_gate_up,    // [T, 1024]
+    const __nv_bfloat16* w_sh_down,     // [2048, 512]
+    const __nv_bfloat16* sh_gate_logit, // [T]
+    const float* moe_partial_f32,       // [T * 8, 2048]
+    __nv_bfloat16* out,                 // [T, 2048]
+    int T,
+    cudaStream_t stream);
+
 // Shared expert gate + add: out[t, d] += sh_down_out[t, d] * sigmoid(sh_gate_logit[t])
 void qwen4_moe_add_shared_gated_launch(
     __nv_bfloat16* out,               // [T, 2048]
@@ -539,6 +631,8 @@ void qwen4_moe_add_shared_gated_launch(
 
 // Fused sm_80 NVFP4 MoE Decode (T <= 16, 100% CUDA-graph safe, auto expert-grouped for T >= 2!)
 // w13 layout: [256, 1024, 1024] u8 (rows 0..511 gate, 512..1023 up), w13_scale2 [256, 2]
+// If out == nullptr: skips moe_sum8 (caller fuses sum8 into qwen4_moe_sh_down_sum8_tc_launch!).
+// If already_grouped == true: skips group_experts kernel (already done by route_topk8_and_group!).
 void qwen4_moe_nvfp4_decode_launch(
     const __nv_bfloat16* x,           // [T, 2048]
     const int32_t* topk_ids,          // [T * 8]
@@ -552,11 +646,31 @@ void qwen4_moe_nvfp4_decode_launch(
     __nv_bfloat16* mid_buf,           // [T * 8, 512]
     float* partial_out_buf,           // [T * 8, 2048]
     int32_t* grp_scratch,             // [T * 8 * 6] (nullable for ungrouped)
-    __nv_bfloat16* out,               // [T, 2048]
+    __nv_bfloat16* out,               // [T, 2048] (nullable if fused sum8)
     int T,
+    cudaStream_t stream,
+    bool already_grouped = false,
+    bool all_normal_scales = false);
+
+// Offline warp-MMA layout packers for NVFP4 MoE weights (zero extra VRAM, zero quality loss!):
+//   W_packed: uint4[N/16, K/64, 32] (512B coalesced per warp LDG.128, matches unpack_e2m1x8_to_h2x4_raw)
+//   S_packed: uint2[N/16, K/64, 8]  (64B coalesced per warp LDG.64, exact 2x32B sectors)
+void qwen4_pack_nvfp4_u8_mma_launch(
+    const uint8_t* src_u8,            // [N, K/2] row-major
+    uint8_t* dst_u8,                  // [N/16, K/64, 32] uint4
+    int N,
+    int K,
     cudaStream_t stream);
 
-// 128B-coalesced NVFP4 -> BF16 dequant for one expert matrix [N, K]
+void qwen4_pack_nvfp4_scale_mma_launch(
+    const uint8_t* src_scale,         // [N, K/16] row-major FP8 E4M3
+    uint8_t* dst_scale,               // [N/16, K/64, 8] uint2
+    int N,
+    int K,
+    cudaStream_t stream,
+    int32_t* d_has_non_normal = nullptr); // optional: set to 1 if any byte < 0x08 or > 0x7E
+
+// 128B-coalesced NVFP4 (warp-MMA packed) -> BF16 dequant for one expert matrix [N, K]
 void qwen4_dequant_nvfp4_matrix_launch(
     const uint8_t* w_u8,              // [N, K/2]
     const uint8_t* w_scale,           // [N, K/16]
@@ -591,6 +705,7 @@ void qwen4_moe_scatter_reduce_launch(
     cudaStream_t stream);
 
 // Fused BF16 Stacked MoE Decode for MTP layer 0 (T <= 16, 100% CUDA-graph safe!)
+// If out == nullptr: skips moe_sum8 (caller fuses sum8 into qwen4_moe_sh_down_sum8_tc_launch!).
 void qwen4_moe_bf16_decode_launch(
     const __nv_bfloat16* x,               // [T, 2048]
     const int32_t* topk_ids,              // [T * 8]
@@ -599,8 +714,18 @@ void qwen4_moe_bf16_decode_launch(
     const __nv_bfloat16* w_experts_down,  // [256, 2048, 512]
     __nv_bfloat16* mid_buf,               // [T * 8, 512]
     float* partial_out_buf,               // [T * 8, 2048]
-    __nv_bfloat16* out,                   // [T, 2048]
+    __nv_bfloat16* out,                   // [T, 2048] (nullable if fused sum8)
     int T,
+    cudaStream_t stream);
+
+// Fast GPU BF16 -> NVFP4 (block16 E2M1 + FP8 E4M3 scale + FP32 scale2) quantizer
+// for lossless draft-only MTP expert compression (1,048,576 BF16s per submatrix).
+void qwen4_quantize_bf16_to_nvfp4_submats_launch(
+    const __nv_bfloat16* src_bf16,        // [num_submats * 1048576]
+    uint8_t* dst_u8,                      // [num_submats * 524288]
+    uint8_t* dst_scale,                   // [num_submats * 65536]
+    float* dst_scale2,                    // [num_submats]
+    int num_submats,
     cudaStream_t stream);
 
 // ============================================================================

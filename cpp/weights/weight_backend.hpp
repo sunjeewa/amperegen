@@ -73,7 +73,7 @@ public:
         cudaStream_t stream) const = 0;
 
     // Optional: quantize a device BF16 weight [N, K] into this plugin's format (supported by qwen_fp8
-    // for lossless DFlash2 draft & draft lm_head compression). Returns false if unsupported.
+    // and redhat_int4 for lossless draft & draft lm_head compression). Returns false if unsupported.
     virtual bool quantize_from_bf16_device(
         const __nv_bfloat16* d_w_bf16,
         int N, int K,
@@ -81,6 +81,22 @@ public:
         QuantLinearWeight& out,
         cudaStream_t stream) const {
         (void)d_w_bf16; (void)N; (void)K; (void)arena; (void)out; (void)stream;
+        return false;
+    }
+
+    // Optional single-launch fused B=1 greedy LM-head + argmax + MTP step commit (never materializes logits!).
+    virtual bool launch_linear_argmax_step(
+        const __nv_bfloat16* X,
+        const QuantLinearWeight& W,
+        float* d_blk_vals,
+        int32_t* d_blk_idxs,
+        int32_t* d_done_cnt,
+        int32_t* d_cur_tok,
+        int32_t* d_out_candidates,
+        int step,
+        cudaStream_t stream) const {
+        (void)X; (void)W; (void)d_blk_vals; (void)d_blk_idxs; (void)d_done_cnt;
+        (void)d_cur_tok; (void)d_out_candidates; (void)step; (void)stream;
         return false;
     }
 

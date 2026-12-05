@@ -544,7 +544,7 @@ void dispatch_bf16_tc_mt(
         return;
     }
 
-    // 3) Medium & small N (W_o=2304, router=128, ctrl_down=64, in_proj_ba=96, rnn_proj=768):
+    // 3) Medium & small N (W_o=2048/2304, router=128/256, ctrl_down=64, in_proj_ba=64/96):
     //    Single-launch Warp-K (zero 2nd reduce kernel, 1.5-2.0x faster than cuBLAS!)
     int n_blocks_16 = (N + 15) / 16;
     dim3 grid(n_blocks_16, 1, batch_count);
@@ -818,6 +818,310 @@ bf16_tc_rel_proj_kernel(
     }
 }
 
+// ============================================================================
+// 5. Fused 2-output Warp-K=4 x NT=2 BF16 TC GEMM (BN=32, 128 threads, 0 sync in K loop!)
+//    Each CTA writes cleanly to C1 (cta_n < N1) or C2 (cta_n >= N1), N1 % 32 == 0.
+// ============================================================================
+template <int M_TILES>
+__global__ void __launch_bounds__(128)
+bf16_tc_gemm_split2_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    __nv_bfloat16* __restrict__ C1,
+    __nv_bfloat16* __restrict__ C2,
+    int M, int N1, int N2, int K
+) {
+    constexpr int WARPS_K = 4;
+    constexpr int NT = 2;
+    constexpr int BN = NT * 16; // 32
+    constexpr int THREADS = WARPS_K * 32; // 128
+    constexpr int SX_STRIDE = 96;
+
+    const int N_tot = N1 + N2;
+    const int cta_n = blockIdx.x * BN;
+    if (cta_n >= N_tot) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int total_kt = K >> 6;
+
+    float c0[NT][M_TILES], c1[NT][M_TILES], c2[NT][M_TILES], c3[NT][M_TILES];
+    #pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            c0[nt][mt] = c1[nt][mt] = c2[nt][mt] = c3[nt][mt] = 0.0f;
+        }
+    }
+
+    union SharedBuf {
+        __nv_bfloat16 sX[WARPS_K][2][M_TILES * 8][SX_STRIDE];
+        float sRed[WARPS_K][BN][M_TILES * 8];
+    };
+    __shared__ SharedBuf sh;
+
+    const uint4* w_lo_ptr[NT];
+    const uint4* w_hi_ptr[NT];
+    #pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        int nb = cta_n + nt * 16;
+        int r_lo = min(N_tot - 1, nb + g);
+        int r_hi = min(N_tot - 1, nb + g + 8);
+        w_lo_ptr[nt] = reinterpret_cast<const uint4*>(B + (size_t)r_lo * K) + t;
+        w_hi_ptr[nt] = reinterpret_cast<const uint4*>(B + (size_t)r_hi * K) + t;
+    }
+
+    auto load_warp_sX = [&](int kt, int st) {
+        int k_base = kt << 6;
+        constexpr int TOTAL_VEC = (M_TILES * 8) * 8;
+        #pragma unroll
+        for (int idx = lane; idx < TOTAL_VEC; idx += 32) {
+            int m = idx >> 3;
+            int kv = (idx & 7) << 3;
+            uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.sX[wid][st][m][kv]));
+            int src_bytes = (m < M) ? 16 : 0;
+            const void* gmem = (m < M) ? (A + (size_t)m * K + k_base + kv) : A;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(smem_addr), "l"(gmem), "r"(src_bytes));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    if (wid < total_kt) {
+        load_warp_sX(wid, 0);
+        int st = 0;
+        for (int kt = wid; kt < total_kt; kt += WARPS_K) {
+            int next_kt = kt + WARPS_K;
+            if (next_kt < total_kt) {
+                load_warp_sX(next_kt, st ^ 1);
+                asm volatile("cp.async.wait_group 1;\n");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n");
+            }
+            __syncwarp();
+
+            const size_t off0 = (size_t)kt * 8;
+            uint4 w0_lo[NT], w0_hi[NT], w1_lo[NT], w1_hi[NT];
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                w0_lo[nt] = __ldcg(w_lo_ptr[nt] + off0);
+                w0_hi[nt] = __ldcg(w_hi_ptr[nt] + off0);
+                w1_lo[nt] = __ldcg(w_lo_ptr[nt] + off0 + 4);
+                w1_hi[nt] = __ldcg(w_hi_ptr[nt] + off0 + 4);
+            }
+            uint4 xv0[M_TILES];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                xv0[mt] = *reinterpret_cast<const uint4*>(&sh.sX[wid][st][mt * 8 + g][8 * t]);
+            }
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(c0[nt][mt]), "+f"(c1[nt][mt]), "+f"(c2[nt][mt]), "+f"(c3[nt][mt])
+                                 : "r"(w0_lo[nt].x), "r"(w0_hi[nt].x), "r"(w0_lo[nt].y), "r"(w0_hi[nt].y), "r"(xv0[mt].x), "r"(xv0[mt].y));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(c0[nt][mt]), "+f"(c1[nt][mt]), "+f"(c2[nt][mt]), "+f"(c3[nt][mt])
+                                 : "r"(w0_lo[nt].z), "r"(w0_hi[nt].z), "r"(w0_lo[nt].w), "r"(w0_hi[nt].w), "r"(xv0[mt].z), "r"(xv0[mt].w));
+                }
+            }
+            uint4 xv1[M_TILES];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                xv1[mt] = *reinterpret_cast<const uint4*>(&sh.sX[wid][st][mt * 8 + g][32 + 8 * t]);
+            }
+            #pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                #pragma unroll
+                for (int mt = 0; mt < M_TILES; ++mt) {
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(c0[nt][mt]), "+f"(c1[nt][mt]), "+f"(c2[nt][mt]), "+f"(c3[nt][mt])
+                                 : "r"(w1_lo[nt].x), "r"(w1_hi[nt].x), "r"(w1_lo[nt].y), "r"(w1_hi[nt].y), "r"(xv1[mt].x), "r"(xv1[mt].y));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                                 : "+f"(c0[nt][mt]), "+f"(c1[nt][mt]), "+f"(c2[nt][mt]), "+f"(c3[nt][mt])
+                                 : "r"(w1_lo[nt].z), "r"(w1_hi[nt].z), "r"(w1_lo[nt].w), "r"(w1_hi[nt].w), "r"(xv1[mt].z), "r"(xv1[mt].w));
+                }
+            }
+            st ^= 1;
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int nt = 0; nt < NT; ++nt) {
+        int nr0 = nt * 16 + g;
+        int nr1 = nr0 + 8;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            int m0 = mt * 8 + 2 * t;
+            int m1 = m0 + 1;
+            sh.sRed[wid][nr0][m0] = c0[nt][mt];
+            sh.sRed[wid][nr0][m1] = c1[nt][mt];
+            sh.sRed[wid][nr1][m0] = c2[nt][mt];
+            sh.sRed[wid][nr1][m1] = c3[nt][mt];
+        }
+    }
+    __syncthreads();
+
+    __nv_bfloat16* dst = (cta_n < N1) ? C1 : C2;
+    const int dst_N = (cta_n < N1) ? N1 : N2;
+    const int base_off = (cta_n < N1) ? cta_n : (cta_n - N1);
+    const int total_out = M * BN;
+    for (int idx = tid; idx < total_out; idx += THREADS) {
+        int m = idx >> 5;
+        int nr = idx & 31;
+        int n = base_off + nr;
+        if (n < dst_N) {
+            float v = sh.sRed[0][nr][m] + sh.sRed[1][nr][m] + sh.sRed[2][nr][m] + sh.sRed[3][nr][m];
+            dst[(size_t)m * dst_N + n] = __float2bfloat16(v);
+        }
+    }
+}
+
+// ============================================================================
+// 6. Fused 3-output Warp-K BF16 TC GEMM (BN=16, WARPS_K=8 for M<=8, WARPS_K=4 for M<=16)
+//    Ideal for MoE router[256] | sh_gate_up[1024] | sh_gate[1] = 1281 rows (81 CTAs!)
+// ============================================================================
+template <int WARPS_K, int M_TILES>
+__global__ void __launch_bounds__(WARPS_K * 32)
+bf16_tc_gemm_split3_warpk_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    __nv_bfloat16* __restrict__ C1,
+    __nv_bfloat16* __restrict__ C2,
+    __nv_bfloat16* __restrict__ C3,
+    int M, int N1, int N2, int N3, int K
+) {
+    constexpr int BN = 16;
+    constexpr int THREADS = WARPS_K * 32;
+    constexpr int SX_STRIDE = 96;
+
+    const int N_tot = N1 + N2 + N3;
+    const int cta_n = blockIdx.x * BN;
+    if (cta_n >= N_tot) return;
+
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int total_kt = K >> 6;
+
+    float c0[M_TILES], c1[M_TILES], c2[M_TILES], c3[M_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) c0[mt] = c1[mt] = c2[mt] = c3[mt] = 0.0f;
+
+    union SharedBuf {
+        __nv_bfloat16 sX[WARPS_K][2][M_TILES * 8][SX_STRIDE];
+        float sRed[WARPS_K][BN][M_TILES * 8];
+    };
+    __shared__ SharedBuf sh;
+
+    int r_lo = min(N_tot - 1, cta_n + g);
+    int r_hi = min(N_tot - 1, cta_n + g + 8);
+    const uint4* w_lo_ptr = reinterpret_cast<const uint4*>(B + (size_t)r_lo * K) + t;
+    const uint4* w_hi_ptr = reinterpret_cast<const uint4*>(B + (size_t)r_hi * K) + t;
+
+    auto load_warp_sX = [&](int kt, int st) {
+        int k_base = kt << 6;
+        constexpr int TOTAL_VEC = (M_TILES * 8) * 8;
+        #pragma unroll
+        for (int idx = lane; idx < TOTAL_VEC; idx += 32) {
+            int m = idx >> 3;
+            int kv = (idx & 7) << 3;
+            uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sh.sX[wid][st][m][kv]));
+            int src_bytes = (m < M) ? 16 : 0;
+            const void* gmem = (m < M) ? (A + (size_t)m * K + k_base + kv) : A;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(smem_addr), "l"(gmem), "r"(src_bytes));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    if (wid < total_kt) {
+        load_warp_sX(wid, 0);
+        int st = 0;
+        for (int kt = wid; kt < total_kt; kt += WARPS_K) {
+            int next_kt = kt + WARPS_K;
+            if (next_kt < total_kt) {
+                load_warp_sX(next_kt, st ^ 1);
+                asm volatile("cp.async.wait_group 1;\n");
+            } else {
+                asm volatile("cp.async.wait_group 0;\n");
+            }
+            __syncwarp();
+
+            const size_t off0 = (size_t)kt * 8;
+            uint4 w0_lo = __ldcg(w_lo_ptr + off0);
+            uint4 w0_hi = __ldcg(w_hi_ptr + off0);
+            uint4 w1_lo = __ldcg(w_lo_ptr + off0 + 4);
+            uint4 w1_hi = __ldcg(w_hi_ptr + off0 + 4);
+
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint4 xv0 = *reinterpret_cast<const uint4*>(&sh.sX[wid][st][mt * 8 + g][8 * t]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                             : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
+                             : "r"(w0_lo.x), "r"(w0_hi.x), "r"(w0_lo.y), "r"(w0_hi.y), "r"(xv0.x), "r"(xv0.y));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                             : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
+                             : "r"(w0_lo.z), "r"(w0_hi.z), "r"(w0_lo.w), "r"(w0_hi.w), "r"(xv0.z), "r"(xv0.w));
+            }
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                uint4 xv1 = *reinterpret_cast<const uint4*>(&sh.sX[wid][st][mt * 8 + g][32 + 8 * t]);
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                             : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
+                             : "r"(w1_lo.x), "r"(w1_hi.x), "r"(w1_lo.y), "r"(w1_hi.y), "r"(xv1.x), "r"(xv1.y));
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                             : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
+                             : "r"(w1_lo.z), "r"(w1_hi.z), "r"(w1_lo.w), "r"(w1_hi.w), "r"(xv1.z), "r"(xv1.w));
+            }
+            st ^= 1;
+        }
+    }
+
+    __syncthreads();
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        int m0 = mt * 8 + 2 * t;
+        int m1 = m0 + 1;
+        sh.sRed[wid][g][m0]     = c0[mt];
+        sh.sRed[wid][g][m1]     = c1[mt];
+        sh.sRed[wid][g + 8][m0] = c2[mt];
+        sh.sRed[wid][g + 8][m1] = c3[mt];
+    }
+    __syncthreads();
+
+    __nv_bfloat16* dst;
+    int dst_N;
+    int base_off;
+    if (cta_n < N1) {
+        dst = C1; dst_N = N1; base_off = cta_n;
+    } else if (cta_n < N1 + N2) {
+        dst = C2; dst_N = N2; base_off = cta_n - N1;
+    } else {
+        dst = C3; dst_N = N3; base_off = cta_n - (N1 + N2);
+    }
+
+    const int total_out = M * BN;
+    for (int idx = tid; idx < total_out; idx += THREADS) {
+        int m = idx >> 4;
+        int nr = idx & 15;
+        int n = base_off + nr;
+        if (n < dst_N) {
+            float v = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < WARPS_K; ++w) v += sh.sRed[w][nr][m];
+            dst[(size_t)m * dst_N + n] = __float2bfloat16(v);
+        }
+    }
+}
+
 } // namespace
 
 void bf16_gemm_ensure_scratch() {
@@ -885,6 +1189,48 @@ void bf16_tc_rel_proj_launch(
     if (M_rows <= 0) return;
     dim3 grid(1024 / 64, (M_rows + 15) / 16);
     bf16_tc_rel_proj_kernel<<<grid, 128, 0, stream>>>(R_in, W_rel, Out, M_rows);
+}
+
+void bf16_tc_gemm_split2_launch(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    __nv_bfloat16* C1,
+    __nv_bfloat16* C2,
+    int M,
+    int N1,
+    int N2,
+    int K,
+    cudaStream_t stream
+) {
+    if (M <= 0 || (N1 + N2) <= 0 || K <= 0) return;
+    int blocks = (N1 + N2 + 31) / 32;
+    if (M <= 8) {
+        bf16_tc_gemm_split2_kernel<1><<<blocks, 128, 0, stream>>>(A, B, C1, C2, M, N1, N2, K);
+    } else {
+        bf16_tc_gemm_split2_kernel<2><<<blocks, 128, 0, stream>>>(A, B, C1, C2, M, N1, N2, K);
+    }
+}
+
+void bf16_tc_gemm_split3_launch(
+    const __nv_bfloat16* A,
+    const __nv_bfloat16* B,
+    __nv_bfloat16* C1,
+    __nv_bfloat16* C2,
+    __nv_bfloat16* C3,
+    int M,
+    int N1,
+    int N2,
+    int N3,
+    int K,
+    cudaStream_t stream
+) {
+    if (M <= 0 || (N1 + N2 + N3) <= 0 || K <= 0) return;
+    int blocks = (N1 + N2 + N3 + 15) / 16;
+    if (M <= 8) {
+        bf16_tc_gemm_split3_warpk_kernel<8, 1><<<blocks, 256, 0, stream>>>(A, B, C1, C2, C3, M, N1, N2, N3, K);
+    } else {
+        bf16_tc_gemm_split3_warpk_kernel<4, 2><<<blocks, 128, 0, stream>>>(A, B, C1, C2, C3, M, N1, N2, N3, K);
+    }
 }
 
 } // namespace amperegen

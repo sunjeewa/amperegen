@@ -68,6 +68,8 @@ struct Qwen4Workspace {
     __nv_bfloat16* hc_inj = nullptr;       // [max_tokens, 4]
     __nv_bfloat16* mixed_in = nullptr;     // [max_tokens, 2048]
     __nv_bfloat16* sub_out = nullptr;      // [max_tokens, 2048]
+    float* hc_splitk_buf = nullptr;        // [8 * 17 * 128] FP32 (68 KB)
+    int32_t* hc_splitk_cnt = nullptr;      // [17] int32 (zero-init once)
 
     // PLE layer-1 scratch
     __nv_bfloat16* ple_emb = nullptr;      // [max_tokens, 2048]
@@ -150,6 +152,32 @@ struct Qwen4DebugCallback {
     std::function<void(const __nv_bfloat16*, int)> on_final_mixer; // [T, 2048]
 };
 
+struct Qwen4ProfileStats {
+    double embed_ms = 0.0;
+    double ple_ms = 0.0;
+    double hc_norm_ms = 0.0;
+    double hc_down_ms = 0.0;
+    double hc_up_ms = 0.0;
+    double hc_mix_ms = 0.0;
+    double hc_inj_proj_ms = 0.0;
+    double hc_inj_add_ms = 0.0;
+    double gdn_qkvz_ms = 0.0;
+    double gdn_ba_ms = 0.0;
+    double gdn_conv_ms = 0.0;
+    double gdn_ssm_ms = 0.0;
+    double gdn_norm_ms = 0.0;
+    double gdn_out_ms = 0.0;
+    double qsa_qkv_ms = 0.0;
+    double qsa_iqk_ms = 0.0;
+    double qsa_attn_ms = 0.0;
+    double qsa_o_ms = 0.0;
+    double moe_route_ms = 0.0;
+    double moe_nvfp4_ms = 0.0;
+    double moe_shared_ms = 0.0;
+    double final_hc_ms = 0.0;
+    double lm_head_ms = 0.0;
+};
+
 class Qwen4Model {
 public:
     CudaContext ctx;
@@ -209,7 +237,8 @@ public:
         int max_blocks_per_seq,
         int max_seq_len_hint,
         bool commit_inplace,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        Qwen4ProfileStats* prof = nullptr);
 
     // Selective commit of non-destructive spec verify states (GDN replay + PLE + QSA index_k_tail).
     // 100% CUDA-graph safe!
@@ -251,7 +280,10 @@ private:
         __nv_bfloat16* inj_out,
         int T,
         bool use_combine,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        Qwen4ProfileStats* prof = nullptr,
+        bool is_final = false,
+        bool norm_already_done = false);
 
     void run_moe_layer(
         int layer_idx,
@@ -259,7 +291,8 @@ private:
         __nv_bfloat16* out,
         int T,
         cudaStream_t stream,
-        bool force_decode_kernel = false);
+        bool force_decode_kernel = false,
+        Qwen4ProfileStats* prof = nullptr);
 };
 
 } // namespace amperegen

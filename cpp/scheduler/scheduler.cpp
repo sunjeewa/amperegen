@@ -97,7 +97,7 @@ void Scheduler::init(const EngineConfig& config) {
             size_t logits_per_slot = (size_t)Qwen4Config::VOCAB_SIZE * 2;
             size_t bytes_per_slot = gdn_per_slot + ple_qsa_per_slot + mtp_per_slot + logits_per_slot;
 
-            size_t ws_est = (size_t)cfg.chunked_prefill_size * 260000ULL +
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 460000ULL +
                             (size_t)cfg.max_running_requests * std::max(1, cfg.block_size) * 3200000ULL +
                             (256ULL * 1024 * 1024);
             size_t mtp_fixed = enable_qwen4_mtp_ ? (2048ULL * 1024 * 1024) : 0;

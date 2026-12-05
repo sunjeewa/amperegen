@@ -1,4 +1,5 @@
 #include "loader/qwen4_loader.hpp"
+#include "kernels/qwen4_kernels.cuh"
 #include "loader/safetensors.hpp"
 #include "server/json_lite.hpp"
 
@@ -134,13 +135,19 @@ void load_hc_weights(
     constexpr size_t HCH = Qwen4Config::HC_HIDDEN_SIZE;
     constexpr size_t R = Qwen4Config::HC_LOWRANK;
     out.hc_norm = load_bf16_tensor(sf, prefix + ".hc_norm.weight", HCH, arena, h_stage, stage_cap, stream);
-    out.w_down  = load_bf16_tensor(sf, prefix + ".input_mix_weight_down.weight", R * HCH, arena, h_stage, stage_cap, stream);
-    out.w_up    = load_bf16_tensor(sf, prefix + ".input_mix_weight_up.weight", HCH * R, arena, h_stage, stage_cap, stream);
     if (has_inject) {
-        out.w_inject = load_bf16_tensor(sf, prefix + ".block_inject_weight.weight", Qwen4Config::HC_COUNT * HCH, arena, h_stage, stage_cap, stream);
+        out.w_down_inj = load_fused_bf16_tensors(
+            sf,
+            {prefix + ".input_mix_weight_down.weight", prefix + ".block_inject_weight.weight"},
+            arena, h_stage, stage_cap, stream);
+        out.w_down   = out.w_down_inj;
+        out.w_inject = out.w_down_inj + R * HCH;
     } else {
-        out.w_inject = nullptr;
+        out.w_down     = load_bf16_tensor(sf, prefix + ".input_mix_weight_down.weight", R * HCH, arena, h_stage, stage_cap, stream);
+        out.w_down_inj = out.w_down;
+        out.w_inject   = nullptr;
     }
+    out.w_up = load_bf16_tensor(sf, prefix + ".input_mix_weight_up.weight", HCH * R, arena, h_stage, stage_cap, stream);
 }
 
 void load_qsa_weights(
@@ -152,14 +159,16 @@ void load_qsa_weights(
     size_t stage_cap,
     cudaStream_t stream
 ) {
-    out.w_qkv = load_fused_bf16_tensors(
+    out.w_qkv_iqk = load_fused_bf16_tensors(
         sf,
-        {prefix + ".q_proj.weight", prefix + ".k_proj.weight", prefix + ".v_proj.weight"},
+        {prefix + ".q_proj.weight", prefix + ".k_proj.weight", prefix + ".v_proj.weight",
+         prefix + ".indexer.index_qk_proj.weight"},
         arena, h_stage, stage_cap, stream);
+    out.w_qkv      = out.w_qkv_iqk;
+    out.w_index_qk = out.w_qkv_iqk + (size_t)Qwen4Config::ATTN_QKV_DIM * Qwen4Config::HIDDEN_SIZE;
     out.q_norm = load_bf16_tensor(sf, prefix + ".q_norm.weight", Qwen4Config::ATTN_HEAD_DIM, arena, h_stage, stage_cap, stream);
     out.k_norm = load_bf16_tensor(sf, prefix + ".k_norm.weight", Qwen4Config::ATTN_HEAD_DIM, arena, h_stage, stage_cap, stream);
     out.w_o    = load_bf16_tensor(sf, prefix + ".o_proj.weight", (size_t)Qwen4Config::HIDDEN_SIZE * Qwen4Config::ATTN_Q_DIM, arena, h_stage, stage_cap, stream);
-    out.w_index_qk   = load_bf16_tensor(sf, prefix + ".indexer.index_qk_proj.weight", (size_t)Qwen4Config::INDEX_QK_DIM * Qwen4Config::HIDDEN_SIZE, arena, h_stage, stage_cap, stream);
     out.index_q_norm = load_bf16_tensor(sf, prefix + ".indexer.q_layernorm.weight", Qwen4Config::INDEX_HEAD_DIM, arena, h_stage, stage_cap, stream);
     out.index_k_norm = load_bf16_tensor(sf, prefix + ".indexer.k_layernorm.weight", Qwen4Config::INDEX_HEAD_DIM, arena, h_stage, stage_cap, stream);
 }
@@ -311,14 +320,16 @@ void load_qwen4_weights(
         ple_on_gpu = (total_b >= (56ULL * 1024 * 1024 * 1024));
     }
 
-    // Allocate main GPU weight arena (~24.2 GB: embed+lm_head + dense attn/GDN/HC/PLE + 18.12 GB NVFP4 experts)
-    constexpr size_t MAIN_ARENA_BYTES = 24600ULL * 1024 * 1024;
+    // Allocate main GPU weight arena (~23.77 GB actual: embed+lm_head + dense attn/GDN/HC/PLE + 18.12 GB NVFP4 experts)
+    constexpr size_t MAIN_ARENA_BYTES = 23100ULL * 1024 * 1024; // 24.22 GB (22.56 GiB) — keeps >=450 MB margin while fitting 32 GB GPUs cleanly
     out.main_arena.init(MAIN_ARENA_BYTES);
 
     // Pinned staging buffer for dense tensors & per-layer NVFP4 expert packing (300 MB)
     constexpr size_t STAGE_CAP = 300ULL * 1024 * 1024;
     uint8_t* h_stage = nullptr;
+    uint8_t* d_stage = nullptr; // Temporary 256 MiB GPU staging buffer for Warp-MMA packing (freed before PLE!)
     CUDA_CHECK(cudaMallocHost(&h_stage, STAGE_CAP));
+    CUDA_CHECK(cudaMalloc(&d_stage, 256ULL * 1024 * 1024));
 
     try {
         // 1) Embed, LM head, final HC mixer
@@ -370,8 +381,13 @@ void load_qwen4_weights(
                 load_qsa_weights(sf, lp + ".self_attn", lw.qsa, out.main_arena, h_stage, STAGE_CAP, stream);
             } else {
                 const std::string gp = lp + ".linear_attn";
-                lw.gdn.w_qkvz   = load_fused_bf16_tensors(sf, {gp + ".in_proj_qkv.weight", gp + ".in_proj_z.weight"}, out.main_arena, h_stage, STAGE_CAP, stream);
-                lw.gdn.w_ba     = load_fused_bf16_tensors(sf, {gp + ".in_proj_b.weight", gp + ".in_proj_a.weight"}, out.main_arena, h_stage, STAGE_CAP, stream);
+                lw.gdn.w_qkvz_ba = load_fused_bf16_tensors(
+                    sf,
+                    {gp + ".in_proj_qkv.weight", gp + ".in_proj_z.weight",
+                     gp + ".in_proj_b.weight", gp + ".in_proj_a.weight"},
+                    out.main_arena, h_stage, STAGE_CAP, stream);
+                lw.gdn.w_qkvz   = lw.gdn.w_qkvz_ba;
+                lw.gdn.w_ba     = lw.gdn.w_qkvz_ba + (size_t)Qwen4Config::GDN_QKVZ_DIM * H;
                 lw.gdn.conv1d_w = load_bf16_tensor(sf, gp + ".conv1d.weight", (size_t)Qwen4Config::GDN_CONV_DIM * Qwen4Config::GDN_CONV_K, out.main_arena, h_stage, STAGE_CAP, stream);
                 lw.gdn.A_log    = load_f32_from_any(sf, gp + ".A_log", Qwen4Config::GDN_V_HEADS, out.main_arena, stream);
                 lw.gdn.dt_bias  = load_f32_from_any(sf, gp + ".dt_bias", Qwen4Config::GDN_V_HEADS, out.main_arena, stream);
@@ -379,12 +395,19 @@ void load_qwen4_weights(
                 lw.gdn.w_out    = load_bf16_tensor(sf, gp + ".out_proj.weight", (size_t)H * Qwen4Config::GDN_V_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
             }
 
-            // MoE dense (router + shared expert)
+            // MoE dense (router + shared expert fused into contiguous [1281, 2048])
             const std::string mp = lp + ".mlp";
-            lw.moe.w_router     = load_bf16_tensor(sf, mp + ".gate.weight", (size_t)E * H, out.main_arena, h_stage, STAGE_CAP, stream);
-            lw.moe.w_sh_gate_up = load_fused_bf16_tensors(sf, {mp + ".shared_expert.gate_proj.weight", mp + ".shared_expert.up_proj.weight"}, out.main_arena, h_stage, STAGE_CAP, stream);
+            lw.moe.w_route_sh = load_fused_bf16_tensors(
+                sf,
+                {mp + ".gate.weight",
+                 mp + ".shared_expert.gate_proj.weight",
+                 mp + ".shared_expert.up_proj.weight",
+                 mp + ".shared_expert_gate.weight"},
+                out.main_arena, h_stage, STAGE_CAP, stream);
+            lw.moe.w_router     = lw.moe.w_route_sh;
+            lw.moe.w_sh_gate_up = lw.moe.w_route_sh + (size_t)E * H;
+            lw.moe.w_sh_gate    = lw.moe.w_route_sh + (size_t)(E + 2 * Qwen4Config::SHARED_INTER) * H;
             lw.moe.w_sh_down    = load_bf16_tensor(sf, mp + ".shared_expert.down_proj.weight", (size_t)H * Qwen4Config::SHARED_INTER, out.main_arena, h_stage, STAGE_CAP, stream);
-            lw.moe.w_sh_gate    = load_bf16_tensor(sf, mp + ".shared_expert_gate.weight", H, out.main_arena, h_stage, STAGE_CAP, stream);
 
             // MoE NVFP4 experts: allocate contiguous GPU arrays
             lw.moe.w13_u8     = out.main_arena.alloc_typed<uint8_t>(W13_U8_LAYER_BYTES);
@@ -413,7 +436,7 @@ void load_qwen4_weights(
             constexpr size_t W2_U8_SZ   = H * (I / 2);     // 524,288
             constexpr size_t W2_SC_SZ   = H * (I / 16);    //  65,536
 
-            // 1) w13_u8 [256, 1024, 1024]
+            // 1) w13_u8 [256, 1024, 1024] -> upload to d_stage & Warp-MMA pack directly into lw.moe.w13_u8!
             parallel_experts([&](size_t e) {
                 std::string ep = mp + ".experts." + std::to_string(e);
                 uint8_t* dst = h_stage + e * (2 * GATE_U8_SZ);
@@ -423,12 +446,13 @@ void load_qwen4_weights(
                 std::memcpy(&h_w13_s2[e * 2 + 1], sf.data_ptr(ep + ".up_proj.weight_scale_2"), 4);
                 std::memcpy(&h_w2_s2[e], sf.data_ptr(ep + ".down_proj.weight_scale_2"), 4);
             });
-            CUDA_CHECK(cudaMemcpyAsync(lw.moe.w13_u8, h_stage, W13_U8_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_stage, h_stage, W13_U8_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
+            qwen4_pack_nvfp4_u8_mma_launch(d_stage, lw.moe.w13_u8, (int)(E * W13_ROWS), (int)H, stream);
             CUDA_CHECK(cudaMemcpyAsync(lw.moe.w13_scale2, h_w13_s2.data(), E * 2 * sizeof(float), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(lw.moe.w2_scale2, h_w2_s2.data(), E * sizeof(float), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
-            // 2) w13_scale (32 MiB) + w2_u8 (128 MiB) + w2_scale (16 MiB) = 176 MiB (all fit in one h_stage!)
+            // 2) w13_scale (32 MiB) + w2_u8 (128 MiB) + w2_scale (16 MiB) = 176 MiB (all fit in one d_stage!)
             uint8_t* h_w13_sc = h_stage;
             uint8_t* h_w2_u8  = h_w13_sc + W13_SC_LAYER_BYTES;
             uint8_t* h_w2_sc  = h_w2_u8 + W2_U8_LAYER_BYTES;
@@ -440,11 +464,24 @@ void load_qwen4_weights(
                 std::memcpy(h_w2_u8 + e * W2_U8_SZ, sf.data_ptr(ep + ".down_proj.weight"), W2_U8_SZ);
                 std::memcpy(h_w2_sc + e * W2_SC_SZ, sf.data_ptr(ep + ".down_proj.weight_scale"), W2_SC_SZ);
             });
-            CUDA_CHECK(cudaMemcpyAsync(lw.moe.w13_scale, h_w13_sc, W13_SC_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(lw.moe.w2_u8, h_w2_u8, W2_U8_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(lw.moe.w2_scale, h_w2_sc, W2_SC_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
+            uint8_t* d_w13_sc = d_stage;
+            uint8_t* d_w2_u8  = d_w13_sc + W13_SC_LAYER_BYTES;
+            uint8_t* d_w2_sc  = d_w2_u8 + W2_U8_LAYER_BYTES;
+            int32_t* d_non_normal = reinterpret_cast<int32_t*>(d_w2_sc + W2_SC_LAYER_BYTES); // fits in 256 MiB (176 MiB used)
+            CUDA_CHECK(cudaMemsetAsync(d_non_normal, 0, sizeof(int32_t), stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_stage, h_stage, W13_SC_LAYER_BYTES + W2_U8_LAYER_BYTES + W2_SC_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
+            qwen4_pack_nvfp4_scale_mma_launch(d_w13_sc, lw.moe.w13_scale, (int)(E * W13_ROWS), (int)H, stream, d_non_normal);
+            qwen4_pack_nvfp4_u8_mma_launch(d_w2_u8, lw.moe.w2_u8, (int)(E * H), (int)I, stream);
+            qwen4_pack_nvfp4_scale_mma_launch(d_w2_sc, lw.moe.w2_scale, (int)(E * H), (int)I, stream, d_non_normal);
+            int32_t h_non_normal = 1;
+            CUDA_CHECK(cudaMemcpyAsync(&h_non_normal, d_non_normal, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            lw.moe.all_normal_scales = (h_non_normal == 0);
         }
+
+        // Release temporary GPU staging buffer before allocating PLE arena (0 persistent VRAM overhead!)
+        cudaFree(d_stage);
+        d_stage = nullptr;
 
         // 4) Load 128-shard FP8 PLE n-gram table (20.48 GB) into VRAM or pinned zero-copy mapped host RAM!
         out.ple.ngram_total_rows = ple_total_rows;
@@ -489,15 +526,21 @@ void load_qwen4_weights(
 
         cudaFreeHost(h_stage);
     } catch (...) {
+        if (d_stage) cudaFree(d_stage);
         cudaFreeHost(h_stage);
         out.destroy();
         throw;
     }
 
+    int normal_layers = 0;
+    for (int l = 0; l < Qwen4Config::NUM_LAYERS; ++l) {
+        if (out.layers[l].moe.all_normal_scales) ++normal_layers;
+    }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
-            "[qwen4_loader] Loaded Qwen4-35B-A3B-NVFP4 (40L: 30 GDN + 10 QSA + 256E NVFP4): "
+            "[qwen4_loader] Loaded Qwen4-35B-A3B-NVFP4 (40L: 30 GDN + 10 QSA + 256E NVFP4, fast-scales=%d/40): "
             "VRAM=%.2f GB (main=%.2f GB, PLE=%s %.2f GB) in %.2fs\n",
+            normal_layers,
             out.vram_bytes() / 1e9,
             out.main_arena.used() / 1e9,
             ple_on_gpu ? "GPU" : "pinned-host",
@@ -521,7 +564,11 @@ void load_qwen4_mtp_weights(
     constexpr size_t H = Qwen4Config::HIDDEN_SIZE;
     constexpr size_t HCH = Qwen4Config::HC_HIDDEN_SIZE;
     constexpr size_t E = Qwen4Config::NUM_EXPERTS;
-    constexpr size_t MTP_ARENA_BYTES = 1850ULL * 1024 * 1024;
+    const char* exp_env = std::getenv("AMPEREGEN_QWEN4_MTP_EXPERTS");
+    bool use_nvfp4_experts = !(exp_env && std::string(exp_env) == "bf16");
+    const size_t MTP_ARENA_BYTES = use_nvfp4_experts
+        ? (720ULL * 1024 * 1024)
+        : (1850ULL * 1024 * 1024);
     out.arena.init(MTP_ARENA_BYTES);
 
     constexpr size_t STAGE_CAP = 256ULL * 1024 * 1024;
@@ -538,12 +585,61 @@ void load_qwen4_mtp_weights(
         load_qsa_weights(sf, "mtp.layers.0.self_attn", out.qsa, out.arena, h_stage, STAGE_CAP, stream);
 
         const std::string mp = "mtp.layers.0.mlp";
-        out.w_router          = load_bf16_tensor(sf, mp + ".gate.weight", E * H, out.arena, h_stage, STAGE_CAP, stream);
-        out.w_sh_gate_up      = load_fused_bf16_tensors(sf, {mp + ".shared_expert.gate_proj.weight", mp + ".shared_expert.up_proj.weight"}, out.arena, h_stage, STAGE_CAP, stream);
+        out.w_route_sh = load_fused_bf16_tensors(
+            sf,
+            {mp + ".gate.weight",
+             mp + ".shared_expert.gate_proj.weight",
+             mp + ".shared_expert.up_proj.weight",
+             mp + ".shared_expert_gate.weight"},
+            out.arena, h_stage, STAGE_CAP, stream);
+        out.w_router          = out.w_route_sh;
+        out.w_sh_gate_up      = out.w_route_sh + E * H;
+        out.w_sh_gate         = out.w_route_sh + (E + 2 * Qwen4Config::SHARED_INTER) * H;
         out.w_sh_down         = load_bf16_tensor(sf, mp + ".shared_expert.down_proj.weight", H * Qwen4Config::SHARED_INTER, out.arena, h_stage, STAGE_CAP, stream);
-        out.w_sh_gate         = load_bf16_tensor(sf, mp + ".shared_expert_gate.weight", H, out.arena, h_stage, STAGE_CAP, stream);
-        out.w_experts_gate_up = load_bf16_tensor(sf, mp + ".experts.gate_up_proj", E * Qwen4Config::MOE_W13_ROWS * H, out.arena, h_stage, STAGE_CAP, stream);
-        out.w_experts_down    = load_bf16_tensor(sf, mp + ".experts.down_proj", E * H * Qwen4Config::MOE_INTER, out.arena, h_stage, STAGE_CAP, stream);
+
+        if (use_nvfp4_experts) {
+            constexpr size_t W13_ELEMS = E * Qwen4Config::MOE_W13_ROWS * H;
+            constexpr size_t W2_ELEMS  = E * H * Qwen4Config::MOE_INTER;
+            out.w13_u8     = out.arena.alloc_typed<uint8_t>(W13_ELEMS / 2);
+            out.w13_scale  = out.arena.alloc_typed<uint8_t>(W13_ELEMS / 16);
+            out.w13_scale2 = out.arena.alloc_typed<float>(E * 2);
+            out.w2_u8      = out.arena.alloc_typed<uint8_t>(W2_ELEMS / 2);
+            out.w2_scale   = out.arena.alloc_typed<uint8_t>(W2_ELEMS / 16);
+            out.w2_scale2  = out.arena.alloc_typed<float>(E);
+
+            GpuArena tmp;
+            tmp.init(W13_ELEMS * 2 + W13_ELEMS / 2 + W13_ELEMS / 16 + 16ULL * 1024 * 1024);
+            __nv_bfloat16* tmp_gu = load_bf16_tensor(sf, mp + ".experts.gate_up_proj", W13_ELEMS, tmp, h_stage, STAGE_CAP, stream);
+            uint8_t* raw_w13_u8 = tmp.alloc_typed<uint8_t>(W13_ELEMS / 2);
+            uint8_t* raw_w13_sc = tmp.alloc_typed<uint8_t>(W13_ELEMS / 16);
+            int32_t* d_nn = tmp.alloc_typed<int32_t>(1);
+            CUDA_CHECK(cudaMemsetAsync(d_nn, 0, sizeof(int32_t), stream));
+            qwen4_quantize_bf16_to_nvfp4_submats_launch(tmp_gu, raw_w13_u8, raw_w13_sc, out.w13_scale2, (int)(E * 2), stream);
+            qwen4_pack_nvfp4_u8_mma_launch(raw_w13_u8, out.w13_u8, (int)(E * Qwen4Config::MOE_W13_ROWS), (int)H, stream);
+            qwen4_pack_nvfp4_scale_mma_launch(raw_w13_sc, out.w13_scale, (int)(E * Qwen4Config::MOE_W13_ROWS), (int)H, stream, d_nn);
+            int32_t h_nn1 = 1;
+            CUDA_CHECK(cudaMemcpyAsync(&h_nn1, d_nn, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            tmp.release();
+
+            tmp.init(W2_ELEMS * 2 + W2_ELEMS / 2 + W2_ELEMS / 16 + 16ULL * 1024 * 1024);
+            __nv_bfloat16* tmp_dn = load_bf16_tensor(sf, mp + ".experts.down_proj", W2_ELEMS, tmp, h_stage, STAGE_CAP, stream);
+            uint8_t* raw_w2_u8 = tmp.alloc_typed<uint8_t>(W2_ELEMS / 2);
+            uint8_t* raw_w2_sc = tmp.alloc_typed<uint8_t>(W2_ELEMS / 16);
+            d_nn = tmp.alloc_typed<int32_t>(1);
+            CUDA_CHECK(cudaMemsetAsync(d_nn, 0, sizeof(int32_t), stream));
+            qwen4_quantize_bf16_to_nvfp4_submats_launch(tmp_dn, raw_w2_u8, raw_w2_sc, out.w2_scale2, (int)E, stream);
+            qwen4_pack_nvfp4_u8_mma_launch(raw_w2_u8, out.w2_u8, (int)(E * H), (int)Qwen4Config::MOE_INTER, stream);
+            qwen4_pack_nvfp4_scale_mma_launch(raw_w2_sc, out.w2_scale, (int)(E * H), (int)Qwen4Config::MOE_INTER, stream, d_nn);
+            int32_t h_nn2 = 1;
+            CUDA_CHECK(cudaMemcpyAsync(&h_nn2, d_nn, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            tmp.release();
+            out.all_normal_scales = (h_nn1 == 0 && h_nn2 == 0);
+        } else {
+            out.w_experts_gate_up = load_bf16_tensor(sf, mp + ".experts.gate_up_proj", E * Qwen4Config::MOE_W13_ROWS * H, out.arena, h_stage, STAGE_CAP, stream);
+            out.w_experts_down    = load_bf16_tensor(sf, mp + ".experts.down_proj", E * H * Qwen4Config::MOE_INTER, out.arena, h_stage, STAGE_CAP, stream);
+        }
 
         load_hc_weights(sf, "mtp.hyper_connection_mixer", false, out.final_mixer, out.arena, h_stage, STAGE_CAP, stream);
         cudaFreeHost(h_stage);
@@ -555,8 +651,8 @@ void load_qwen4_mtp_weights(
 
     out.loaded = true;
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[qwen4_mtp] Loaded native 1-layer BF16 QSA+MoE MTP: %.2f GB VRAM in %.2fs\n",
-            out.arena.used() / 1e9, sec);
+    fprintf(stderr, "[qwen4_mtp] Loaded native 1-layer %s QSA+MoE MTP: %.2f GB VRAM in %.2fs\n",
+            use_nvfp4_experts ? "NVFP4-experts" : "BF16", out.arena.used() / 1e9, sec);
 }
 
 } // namespace amperegen
