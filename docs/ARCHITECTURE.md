@@ -356,16 +356,17 @@ Per-Layer Embeddings (PLE) N-gram module. `HIDDEN_SIZE=2048`, `HC_COUNT=4` (`HC_
 `VOCAB_SIZE=248320`, `MAX_POSITION_EMBEDDINGS=1048576` (currently bucketed up to 256K in MTP):
 
 - **4-stream Hyper-Connections (HC)**: embeddings are tiled 4× into `[T, 8192]`. Every attention
-  and MoE sublayer runs `GroupRMSNorm(+1)` → low-rank `8192→256` SiLU-scaled mixer (`w_down`, `w_up`)
-  → 4-stream weighted mix (`mixed_in [T, 2048]`) + 4-stream combine weights (`w_inject [T, 4]`),
-  followed by `hc_inject_add`. The final mixer uses `use_combine=false` to collapse `[T, 8192]` → `[T, 2048]`.
+  and MoE sublayer runs a fused 1-row/CTA `260×256` kernel combining `GroupRMSNorm(+1)` → low-rank
+  `8192→256` SiLU-scaled mixer (`w_down`, `w_up`) → 4-stream weighted mix (`mixed_in [T, 2048]`) +
+  4-stream combine weights (`w_inject [T, 4]`), followed by `hc_inject_add`. The final mixer uses
+  `use_combine=false` to collapse `[T, 8192]` → `[T, 2048]`.
 - **PLE N-gram module (Layer 1)**: 128-shard FP8 `e4m3` N-gram table (20.48 GB; 16 heads × 128 dims =
   2048) hashed from `(tok[t], tok[t-1], tok[t-2])`, projected to key (`8192`) + value (`2048`),
   signed-sqrt gated against normalized `hc_hidden`, and passed through a dilated causal conv1d
   (`k=4, dilation=3`, 9-token state per slot) + SiLU residual add. Controlled via `--ple-offload auto|gpu|cpu`:
   - `gpu`: 20.48 GB table resident in VRAM (44.25 GB main weights).
   - `cpu`: 20.48 GB table in pinned zero-copy host RAM (`cudaHostAllocMapped`), leaving only 23.77 GB
-    main + 1.72 GB MTP weights in VRAM with negligible decode latency overhead (~0.02 ms/step, since
+    main + 0.56 GB MTP weights in VRAM with negligible decode latency overhead (~0.02 ms/step, since
     PLE reads only 2 KiB/token).
   - `auto`: keeps PLE in VRAM when GPU total VRAM ≥ 56 GiB, otherwise uses zero-copy pinned CPU RAM.
 - **30 Gated DeltaNet (GDN) layers** (`idx % 4 != 3`): 16 K / 32 V heads, head_dim 128, conv `k=4`,
@@ -378,24 +379,31 @@ Per-Layer Embeddings (PLE) N-gram module. `HIDDEN_SIZE=2048`, `HC_COUNT=4` (`HC_
   - Sequences `> 2051` score 4-token groups against `index_k_cache`, select the top 512 groups
     (= 2048 tokens) via a 4-pass radix top-512 kernel with deterministic `__ballot_sync` tie-breaking
     and ascending bitonic sort, and attend over those 512 groups + the ≤3-token tail.
-- **256-expert NVFP4 MoE + BF16 Shared Expert**: BF16 router logits → FP32 softmax top-8 renorm;
-  NVFP4 routed experts (`e2m1` packed + FP8 `e4m3` group-16 scales + FP32 per-expert `scale2`,
-  `MOE_INTER=512`) + BF16 shared expert (`SHARED_INTER=512`, `sigmoid(shared_expert_gate)`).
-  - **Decode / verify**: stays on the 100% GPU, CUDA-graph-safe `qwen4_moe_nvfp4_decode_launch`
-    (GPU 256-expert grouper packs duplicate expert hits up to 4/group via `s_ids[1024]`, covering up
-    to `T = 128` tokens, with ungrouped GPU fallback beyond that).
-  - **Prefill (`T > 16`)**: groups active experts on host, coalesced-dequants active NVFP4 expert
-    matrices to BF16 scratch, and dispatches cuBLAS BF16 Tensor Core GEMMs.
+- **256-expert NVFP4 MoE + BF16 Shared Expert**: fused `w_route_sh + topk8 + grouper` produces
+  FP32 softmax top-8 routing, shared gate/up projections, and grouped expert worklists in a single
+  pass; fused `sh_down + sum8` merges shared and routed expert outputs.
+  - **Decode / verify**: 100% GPU, CUDA-graph-safe **Warp-MMA Packed Tensor Core NVFP4 MoE**
+    (`qwen4_moe_nvfp4_decode_launch`) using load-time packed MMA-lane layouts (`W_packed uint4[N/16,K/64,32]`,
+    `S_packed uint2[N/16,K/64,8]`), zero register spills, and a load-time-proven `ALL_NORMAL_SCALES`
+    SIMD `PRMT+SHL+IADD3` FP8-scale fastpath (automatically falling back to exact LUT for the 2/40
+    layers containing subnormal scales — zero quality compromise). GPU grouper packs duplicate expert
+    hits up to 4/group via `s_ids[1024]`, covering up to `T = 128` tokens.
+  - **Prefill (`T > 16`)**: groups active experts on host, 128B-coalesced SMEM-staged dequants active
+    NVFP4 expert matrices to BF16 scratch, and dispatches cuBLAS BF16 Tensor Core GEMMs.
 
-### 9.2 Native 1-layer BF16 QSA+MoE MTP drafter (`cpp/model/qwen4_mtp.*`)
+### 9.2 Native 1-layer QSA+MoE MTP drafter (`cpp/model/qwen4_mtp.*`)
 
-Embedded directly in the Qwen4 checkpoint (`mtp.*` tensors, ~1.72 GB BF16):
+Embedded directly in the Qwen4 checkpoint (`mtp.*` tensors), with routed experts packed to NVFP4 at
+load time (~0.56 GB total VRAM vs ~1.72 GB BF16, provably lossless to target output distribution):
 
 - **Input fusion**: normalizes target token embedding (`pre_fc_norm_embedding` + `fc_embedding`) and
   target 4-stream HC state (`pre_fc_norm_hidden` + `fc_hidden`), fusing them into `[B, 8192]`.
-- **1-layer BF16 QSA + MoE block**: shares target `embed_tokens`, `lm_head`, and paged KV block tables,
+- **1-layer QSA + NVFP4 MoE block**: shares target `embed_tokens`, `lm_head`, and paged KV block tables,
   with its own 1-layer FP8 KV + BF16 indexer K cache (`--kv-pool-gb` split `10/11` target, `1/11` MTP)
   and per-slot `index_k_tail` + `last_hc_pool`.
+- **Single-launch INT4 `draft_lm_head`**: quantizes a dedicated draft copy of `lm_head` to INT4
+  group-128 for proposal-only drafting (target always verifies with exact BF16 `lm_head`), fusing
+  `B=1` `draft_lm_head + argmax + commit` into a single launch.
 - **Chained drafting (`propose_candidates`)**: chains `block_size - 1` autoregressive steps (default
   `block_size=4`, i.e., 1 anchor + 3 drafts, up to `MTP_MAX_BLOCK_SIZE=8`). Step 0 advances committed
   MTP state for the anchor; speculative steps `≥ 1` operate on a temporary `temp_index_k_tail` scratch
@@ -556,7 +564,7 @@ submit to scheduler → stream tokens via SSE → finish on EOS/length/stop-stri
 | `qwen4_hc_ple.cu` | Qwen4: 4-stream HC mix/inject, FP8 PLE N-gram gather, dilated conv1d, state copy/reset, MTP helpers |
 | `qwen4_gdn.cu` | Qwen4 GDN: chunk-64 WY prefill (FP32 state), recurrent decode/verify, sigmoid-gated RMSNorm, commit replay |
 | `qwen4_qsa.cu` | Qwen4 QSA: QKV+FP8 write, 4-token grouped indexer K, radix top-512 + bitonic sort, dense/sparse FA-2 & FlashDecoding |
-| `qwen4_moe.cu` | Qwen4 MoE: BF16 router top-8, GPU 256-expert grouper, fused NVFP4 decode, BF16 MTP MoE decode, prefill dequant/gather/scatter |
+| `qwen4_moe.cu` | Qwen4 MoE: fused router+shared+top-8+grouper, Warp-MMA Packed Tensor Core NVFP4 decode (`ALL_NORMAL_SCALES` + LUT fallback), NVFP4 MTP MoE, fused `sh_down+sum8`, INT4 draft `lm_head`, SMEM-staged prefill dequant |
 | `qwen4_kernels.cuh` | Qwen4 & Qwen4 MTP kernel launch declarations |
 | `norms_rope.cu` | GemmaRMSNorm, fused add+rmsnorm, SiLU-mul, rope table init, embed lookup |
 | `sampling.cu` | argmax (greedy), top-k/top-p sampling (splitmix64-seeded) |

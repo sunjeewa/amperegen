@@ -1,0 +1,37 @@
+[Unit]
+Description=amperegen OpenAI-Compatible API Server (Qwen4-35B-A3B-NVFP4 + Native MTP on Ampere sm_80)
+After=network-online.target remote-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=amperegen
+Group=amperegen
+WorkingDirectory=/opt/amperegen
+
+# Optional: set persistence mode and power cap
+# ExecStartPre=+/usr/bin/nvidia-smi -pm 1
+# ExecStartPre=+/usr/bin/nvidia-smi -pl 210
+
+ExecStart=/opt/amperegen/build/amperegen \
+  --model-path /path/to/models/Qwen4-35B-A3B-NVFP4 \
+  --served-model-name Qwen4-35B-A3B-NVFP4 \
+  --ple-offload cpu \
+  --host 0.0.0.0 \
+  --port 8000 \
+  --context-length 262144 \
+  --max-running-requests 16 \
+  --chunked-prefill-size 4096 \
+  --block-size 4 \
+  --kv-pool-gb 24 \
+  --prefix-cache-slots 48
+
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=300
+TimeoutStopSec=60
+LimitNOFILE=1048576
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target
