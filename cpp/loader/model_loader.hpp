@@ -73,16 +73,20 @@ struct DraftLayerWeights {
 
 struct DraftWeights {
     GpuArena arena;
+    DFlash2Spec spec;
     bool use_fp8 = true;
-    QuantLinearWeight fc_fp8;                    // [5120, 25600]
-    __nv_bfloat16* fc_bf16 = nullptr;            // [5120, 25600] (if !use_fp8)
-    __nv_bfloat16* hidden_norm = nullptr;        // [5120]
-    __nv_bfloat16* final_norm = nullptr;         // [5120]
-    __nv_bfloat16* pred_codebook = nullptr;      // [248320, 256]
-    __nv_bfloat16* succ_codebook = nullptr;      // [248320, 256]
-    __nv_bfloat16* selector_hidden_proj = nullptr; // [256, 5120]
-    DraftLayerWeights layers[DFlash2Config::NUM_LAYERS];
+    QuantLinearWeight fc_fp8;                    // [H, num_capture * H]
+    __nv_bfloat16* fc_bf16 = nullptr;            // [H, num_capture * H] (if !use_fp8)
+    __nv_bfloat16* hidden_norm = nullptr;        // [H]
+    __nv_bfloat16* final_norm = nullptr;         // [H]
+    __nv_bfloat16* pred_codebook = nullptr;      // [vocab, selector_rank]
+    __nv_bfloat16* succ_codebook = nullptr;      // [vocab, selector_rank]
+    __nv_bfloat16* selector_hidden_proj = nullptr; // [selector_rank, H]
+    DraftLayerWeights layers[DFlash2Spec::MAX_LAYERS];
 };
+
+// Parse DFlash2 draft model config.json (falls back to Qwen3.5 spec if config.json is absent).
+DFlash2Spec parse_dflash2_spec(const std::string& draft_dir);
 
 // Load single target layer via qualified weight plugin (used for Stage-1 unit test of layer 0 & layer 3).
 void load_single_target_layer(

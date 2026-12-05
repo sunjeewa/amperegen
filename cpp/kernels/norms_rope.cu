@@ -478,20 +478,21 @@ void launch_gdn_rmsnorm_gated(
 }
 
 // ============================================================================
-// Aux hidden state capture for DFlash2: copies [T, 5120] -> aux[t, slot*5120..]
+// Aux hidden state capture for DFlash2: copies [T, hidden_size] -> aux[t, slot*hidden_size..]
 // ============================================================================
 __global__ void copy_aux_hidden_kernel(
     const uint4* __restrict__ residual,
     uint4* __restrict__ aux_concat,
     int T,
-    int slot_idx
+    int slot_idx,
+    int vec_per_row,
+    int num_capture
 ) {
     int t = blockIdx.x;
     if (t >= T) return;
-    constexpr int VEC = Qwen35Config::HIDDEN_SIZE / 8; // 640
-    const uint4* src = residual + (size_t)t * VEC;
-    uint4* dst = aux_concat + ((size_t)t * Qwen35Config::NUM_CAPTURE_LAYERS + slot_idx) * VEC;
-    for (int i = threadIdx.x; i < VEC; i += blockDim.x) {
+    const uint4* src = residual + (size_t)t * vec_per_row;
+    uint4* dst = aux_concat + ((size_t)t * num_capture + slot_idx) * vec_per_row;
+    for (int i = threadIdx.x; i < vec_per_row; i += blockDim.x) {
         dst[i] = src[i];
     }
 }
@@ -501,13 +502,15 @@ void launch_copy_aux_hidden(
     __nv_bfloat16* aux_concat,
     int T,
     int slot_idx,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int hidden_size,
+    int num_capture
 ) {
     if (T == 0) return;
     copy_aux_hidden_kernel<<<T, 256, 0, stream>>>(
         reinterpret_cast<const uint4*>(residual),
         reinterpret_cast<uint4*>(aux_concat),
-        T, slot_idx);
+        T, slot_idx, hidden_size / 8, num_capture);
 }
 
 __global__ void bf16_add_inplace_kernel(__nv_bfloat162* __restrict__ dst, const __nv_bfloat162* __restrict__ src, size_t n2) {
@@ -562,7 +565,8 @@ __global__ void slice_pred_hidden_kernel(
     const uint4* __restrict__ draft_hidden,
     uint4* __restrict__ pred_hidden,
     int B,
-    int block_size
+    int block_size,
+    int vec_per_row
 ) {
     int out_row = blockIdx.x;
     int num_pred = block_size - 1;
@@ -570,10 +574,9 @@ __global__ void slice_pred_hidden_kernel(
     int b = out_row / num_pred;
     int e = out_row % num_pred;
     int in_row = b * block_size + (e + 1);
-    constexpr int VEC = DFlash2Config::HIDDEN_SIZE / 8;
-    const uint4* src = draft_hidden + (size_t)in_row * VEC;
-    uint4* dst = pred_hidden + (size_t)out_row * VEC;
-    for (int i = threadIdx.x; i < VEC; i += blockDim.x) dst[i] = src[i];
+    const uint4* src = draft_hidden + (size_t)in_row * vec_per_row;
+    uint4* dst = pred_hidden + (size_t)out_row * vec_per_row;
+    for (int i = threadIdx.x; i < vec_per_row; i += blockDim.x) dst[i] = src[i];
 }
 
 void launch_slice_pred_hidden(
@@ -581,13 +584,14 @@ void launch_slice_pred_hidden(
     __nv_bfloat16* pred_hidden,
     int B,
     int block_size,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int hidden_size
 ) {
     int pred_T = B * (block_size - 1);
     if (pred_T <= 0) return;
     slice_pred_hidden_kernel<<<pred_T, 256, 0, stream>>>(
         reinterpret_cast<const uint4*>(draft_hidden),
-        reinterpret_cast<uint4*>(pred_hidden), B, block_size);
+        reinterpret_cast<uint4*>(pred_hidden), B, block_size, hidden_size / 8);
 }
 
 } // namespace amperegen

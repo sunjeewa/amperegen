@@ -2582,6 +2582,434 @@ int run_test_qwen4_mtp(
     return all_pass ? 0 : 1;
 }
 
+int run_test_qwen4_dflash(
+    const std::string& model_dir,
+    const std::string& draft_dir,
+    const std::string& ref_dir,
+    const std::string& ple_offload,
+    int block_size,
+    int max_new,
+    bool draft_fp8,
+    bool quant_lm_draft,
+    bool use_graph
+) {
+    if (block_size < 2 || block_size > DFlash2Config::MAX_BLOCK_SIZE) {
+        block_size = DFlash2Config::DEFAULT_BLOCK_SIZE;
+    }
+    printf("=== QWEN4-35B-A3B-NVFP4 DFLASH2 SPECULATIVE TEST (block_size=%d, max_new=%d, draft_fp8=%d, quant_lm=%d, graph=%d, ple=%s) ===\n",
+           block_size, max_new, draft_fp8, quant_lm_draft, use_graph, ple_offload.c_str());
+
+    Qwen4Model model;
+    model.init_context();
+    model.load_weights(model_dir, ple_offload);
+    model.init_workspace_and_pools(
+        4096, 4, 4, DFlash2Config::MAX_BLOCK_SIZE, 2ULL * 1024 * 1024 * 1024,
+        262144, /*alloc_aux_hidden=*/true);
+
+    DFlash2Model draft;
+    draft.init_for_qwen4(
+        draft_dir, model, draft_fp8, quant_lm_draft,
+        4, 4, DFlash2Config::MAX_BLOCK_SIZE, 262144, model.ctx.stream);
+    model.set_dflash_capture_layers(
+        draft.weights.spec.target_layer_ids,
+        draft.weights.spec.num_capture_layers);
+
+    cudaStream_t st = model.ctx.stream;
+    bool all_pass = true;
+    constexpr int MAX_BLKS = 512;
+    constexpr int VOCAB = Qwen4Config::VOCAB_SIZE;
+    const int FC_IN = draft.weights.spec.fc_in_dim();
+    const int WIN = draft.weights.spec.sliding_window;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kvlen = nullptr, *d_sslots = nullptr, *d_last_idx = nullptr;
+    int32_t *d_top1 = nullptr, *d_anchor = nullptr, *d_prefix_len = nullptr;
+    int32_t *d_draft_ids = nullptr, *d_draft_pos = nullptr, *d_candidates = nullptr;
+    int32_t *d_accept = nullptr, *d_commit = nullptr, *d_bonus = nullptr, *d_out_toks = nullptr;
+    int32_t *d_ctx_slots = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_tok, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, MAX_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kvlen, 4));
+    CUDA_CHECK(cudaMalloc(&d_sslots, 4));
+    CUDA_CHECK(cudaMalloc(&d_last_idx, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+    CUDA_CHECK(cudaMalloc(&d_prefix_len, 4));
+    CUDA_CHECK(cudaMalloc(&d_draft_ids, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_draft_pos, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_candidates, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_accept, 4));
+    CUDA_CHECK(cudaMalloc(&d_commit, 4));
+    CUDA_CHECK(cudaMalloc(&d_bonus, 4));
+    CUDA_CHECK(cudaMalloc(&d_out_toks, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_ctx_slots, 4096 * 4));
+
+    std::vector<int32_t> h_bt(MAX_BLKS);
+    for (int i = 0; i < MAX_BLKS; ++i) h_bt[i] = i;
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), MAX_BLKS * 4, cudaMemcpyHostToDevice, st));
+
+    std::vector<int32_t> tok_ids;
+    {
+        std::ifstream f(ref_dir + "/tok_ids.bin", std::ios::binary);
+        if (f.good()) {
+            tok_ids = read_i32_file(ref_dir + "/tok_ids.bin");
+        } else {
+            // Self-contained fallback prompt ("Write a fast C++ quicksort implementation...")
+            tok_ids = {248045, 872, 198, 7985, 264, 4830, 356, 1516, 48999, 646, 8112, 13, 248046, 198, 248045, 77091, 198};
+        }
+    }
+
+    auto run_parity_suite = [&](const char* label, const std::vector<int32_t>& prompt, int n_gen, int seq_hint) {
+        int P = (int)prompt.size();
+        printf("[%s] Parity + Speed test (prompt=%d tokens, gen=%d tokens, bs=%d, hint=%d)...\n",
+               label, P, n_gen, block_size, seq_hint);
+
+        // --- A) Baseline q=1 autoregressive decode ---
+        model.reset_state_slot(0, st);
+        int32_t h_ss = 0;
+        CUDA_CHECK(cudaMemcpyAsync(d_sslots, &h_ss, 4, cudaMemcpyHostToDevice, st));
+
+        __nv_bfloat16* pf_lg = nullptr;
+        for (int off = 0; off < P; off += 1024) {
+            int ch = std::min(1024, P - off);
+            std::vector<int32_t> hp(ch);
+            for (int i = 0; i < ch; ++i) hp[i] = off + i;
+            int32_t h_cu[2] = {0, ch}, h_kv = off + ch, h_last = ch - 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data() + off, ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+            pf_lg = model.forward_prefill(
+                d_tok, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, d_last_idx, nullptr,
+                1, ch, ch, off + ch, MAX_BLKS, st, (off + ch == P), nullptr, false);
+        }
+        launch_argmax(pf_lg, d_top1, 1, VOCAB, st);
+        int32_t a0 = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&a0, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<int32_t> base_toks = {a0};
+        cudaGraph_t g_base = nullptr; cudaGraphExec_t ge_base = nullptr;
+        auto t_b0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < n_gen - 1; ++s) {
+            int32_t tok = base_toks.back();
+            int32_t pos = P + s;
+            int32_t kv = pos + 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, &tok, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv, 4, cudaMemcpyHostToDevice, st));
+            auto run_b = [&]() {
+                __nv_bfloat16* lg = model.forward_decode(
+                    d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                    1, 1, MAX_BLKS, seq_hint, true, st, nullptr, false);
+                launch_argmax(lg, d_top1, 1, VOCAB, st);
+            };
+            if (use_graph && s == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                run_b();
+                CUDA_CHECK(cudaStreamEndCapture(st, &g_base));
+                CUDA_CHECK(cudaGraphInstantiate(&ge_base, g_base, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge_base, st));
+            } else if (use_graph && ge_base) {
+                CUDA_CHECK(cudaGraphLaunch(ge_base, st));
+            } else {
+                run_b();
+            }
+            int32_t nxt = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&nxt, d_top1, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            base_toks.push_back(nxt);
+        }
+        double base_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_b0).count();
+        if (ge_base) cudaGraphExecDestroy(ge_base);
+        if (g_base) cudaGraphDestroy(g_base);
+
+        // --- B) DFlash2 Speculative Decode (block_size, CUDA-graphed!) ---
+        model.reset_state_slot(0, st);
+        std::vector<int32_t> h_cs_zero(4096, 0);
+        CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots, h_cs_zero.data(), 4096 * 4, cudaMemcpyHostToDevice, st));
+        for (int off = 0; off < P; off += 1024) {
+            int ch = std::min(1024, P - off);
+            std::vector<int32_t> hp(ch);
+            for (int i = 0; i < ch; ++i) hp[i] = off + i;
+            int32_t h_cu[2] = {0, ch}, h_kv = off + ch, h_last = ch - 1;
+            int aux_lo = (off + ch > P - WIN) ? std::max(0, (P - WIN) - off) : ch;
+            bool need_aux = (aux_lo < ch);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data() + off, ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+            pf_lg = model.forward_prefill(
+                d_tok, d_pos, d_slots, d_bt, d_sslots, d_cu, d_kvlen, d_last_idx, nullptr,
+                1, ch, ch, off + ch, MAX_BLKS, st, (off + ch == P), nullptr, need_aux);
+            if (need_aux) {
+                int n_mat = ch - aux_lo;
+                draft.materialize_context_kv(
+                    model, model.ws.aux_hidden + (size_t)aux_lo * FC_IN,
+                    d_pos + aux_lo, d_ctx_slots, n_mat, st);
+            }
+        }
+        launch_argmax(pf_lg, d_top1, 1, VOCAB, st);
+        int32_t d_anc = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&d_anc, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<int32_t> df_toks = {d_anc};
+        int cur_len = P;
+        int steps = 0, total_committed = 0;
+        cudaGraph_t g_spec = nullptr; cudaGraphExec_t ge_spec = nullptr;
+        auto t_d0 = std::chrono::steady_clock::now();
+        while ((int)df_toks.size() < n_gen) {
+            int32_t h_sl[8];
+            for (int k = 0; k < block_size; ++k) h_sl[k] = cur_len + k;
+            int32_t kv_after = cur_len + block_size;
+            CUDA_CHECK(cudaMemcpyAsync(d_anchor, &d_anc, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &cur_len, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv_after, 4, cudaMemcpyHostToDevice, st));
+
+            auto run_s = [&]() {
+                draft.propose_candidates(
+                    model, d_anchor, d_prefix_len, d_sslots,
+                    nullptr, nullptr, nullptr,
+                    d_draft_ids, d_draft_pos, d_candidates,
+                    1, block_size, st);
+                model.forward_decode(
+                    d_candidates, d_draft_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                    1, block_size, MAX_BLKS, seq_hint, false, st, nullptr, /*capture_aux_hidden=*/true);
+                launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+                launch_dflash_accept_greedy(
+                    d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+                model.commit_verify(d_sslots, d_prefix_len, d_commit, 1, block_size, st);
+                draft.materialize_context_kv(
+                    model, model.ws.aux_hidden, d_draft_pos, d_ctx_slots, block_size, st, d_commit, block_size);
+            };
+            if (use_graph && steps == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                run_s();
+                CUDA_CHECK(cudaStreamEndCapture(st, &g_spec));
+                CUDA_CHECK(cudaGraphInstantiate(&ge_spec, g_spec, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge_spec, st));
+            } else if (use_graph && ge_spec) {
+                CUDA_CHECK(cudaGraphLaunch(ge_spec, st));
+            } else {
+                run_s();
+            }
+
+            int32_t c_len = 0, bonus = 0, out_t[8] = {};
+            CUDA_CHECK(cudaMemcpyAsync(&c_len, d_commit, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(&bonus, d_bonus, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(out_t, d_out_toks, block_size * 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            for (int k = 0; k < c_len && (int)df_toks.size() < n_gen; ++k) df_toks.push_back(out_t[k]);
+            cur_len += c_len;
+            d_anc = bonus;
+            total_committed += c_len;
+            ++steps;
+        }
+        double df_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_d0).count();
+        if (ge_spec) cudaGraphExecDestroy(ge_spec);
+        if (g_spec) cudaGraphDestroy(g_spec);
+
+        int mismatches = 0;
+        for (int i = 0; i < n_gen; ++i) {
+            if (base_toks[i] != df_toks[i]) {
+                if (mismatches < 5) {
+                    printf("  [MISMATCH] idx=%d: base=%d vs dflash=%d\n", i, base_toks[i], df_toks[i]);
+                }
+                ++mismatches;
+            }
+        }
+        double base_tps = (n_gen - 1) / std::max(1e-6, base_sec);
+        double df_tps   = total_committed / std::max(1e-6, df_sec);
+        double tau = (double)total_committed / std::max(1, steps);
+        printf("  [%s] Parity: %d/%d EXACT | Base q=1: %.1f tok/s (%.2f ms/tok) | DFlash2 b=%d: %.1f tok/s (%.2f ms/step, tau=%.2f, %.2fx speedup)\n",
+               label, n_gen - mismatches, n_gen,
+               base_tps, 1000.0 / base_tps,
+               block_size, df_tps, 1000.0 * df_sec / std::max(1, steps), tau, df_tps / base_tps);
+        if (mismatches > 0) all_pass = false;
+    };
+
+    // 1) Short prompt parity (dense QSA <= 2051)
+    run_parity_suite("1-SHORT", tok_ids, max_new, 2051);
+
+    // 2) Long prompt parity (> 2051 sparse QSA + DFlash2 sliding window ring-buffer!)
+    std::vector<int32_t> long_prompt;
+    long_prompt.reserve(2300);
+    while ((int)long_prompt.size() < 2280) {
+        long_prompt.insert(long_prompt.end(), tok_ids.begin(), tok_ids.end());
+    }
+    run_parity_suite("2-LONG-SPARSE", long_prompt, std::min(max_new, 48), 4096);
+
+    // 3) Component micro-profile (averaged over 10 runs after warmup, dense ctx=256)
+    {
+        printf("[3-PROFILE] GPU step breakdown (dense ctx=256, b=%d)...\n", block_size);
+        constexpr int PPROF = 256;
+        constexpr int NPROF = 10;
+        int32_t h_sl[8];
+        for (int k = 0; k < block_size; ++k) h_sl[k] = PPROF + k;
+        int32_t h_kvb = PPROF + block_size, h_pl = PPROF, h_anc = tok_ids[0];
+        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &h_anc, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &h_pl, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kvb, 4, cudaMemcpyHostToDevice, st));
+
+        auto timed_ms = [&](auto&& fn) -> double {
+            for (int w = 0; w < 2; ++w) fn();
+            cudaEvent_t e0, e1;
+            CUDA_CHECK(cudaEventCreate(&e0));
+            CUDA_CHECK(cudaEventCreate(&e1));
+            CUDA_CHECK(cudaEventRecord(e0, st));
+            for (int i = 0; i < NPROF; ++i) fn();
+            CUDA_CHECK(cudaEventRecord(e1, st));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            cudaEventDestroy(e0);
+            cudaEventDestroy(e1);
+            return (double)ms / NPROF;
+        };
+
+        double t_propose = timed_ms([&]() {
+            draft.propose_candidates(
+                model, d_anchor, d_prefix_len, d_sslots, nullptr, nullptr, nullptr,
+                d_draft_ids, d_draft_pos, d_candidates, 1, block_size, st);
+        });
+        double t_verify = timed_ms([&]() {
+            model.forward_decode(
+                d_candidates, d_draft_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                1, block_size, MAX_BLKS, 2051, false, st, nullptr, true);
+        });
+        double t_accept = timed_ms([&]() {
+            launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+            launch_dflash_accept_greedy(
+                d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+        });
+        double t_commit = timed_ms([&]() {
+            model.commit_verify(d_sslots, d_prefix_len, d_commit, 1, block_size, st);
+        });
+        double t_mat = timed_ms([&]() {
+            draft.materialize_context_kv(
+                model, model.ws.aux_hidden, d_draft_pos, d_ctx_slots, block_size, st, d_commit, block_size);
+        });
+        printf("  propose=%.2f ms | target_verify(b=%d)=%.2f ms | argmax+accept=%.2f ms | commit=%.2f ms | draft_mat=%.2f ms | SUM=%.2f ms\n",
+               t_propose, block_size, t_verify, t_accept, t_commit, t_mat,
+               t_propose + t_verify + t_accept + t_commit + t_mat);
+
+        // Detailed Qwen4 target_verify(b) breakdown
+        Qwen4ProfileStats pstat;
+        for (int i = 0; i < 5; ++i) {
+            model.forward_decode(
+                d_candidates, d_draft_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                1, block_size, MAX_BLKS, 2051, false, st, &pstat, true);
+        }
+        auto avg5 = [](double x) { return x / 5.0; };
+        double hc_t = avg5(pstat.hc_norm_ms + pstat.hc_down_ms + pstat.hc_up_ms + pstat.hc_mix_ms + pstat.hc_inj_proj_ms + pstat.hc_inj_add_ms);
+        double gdn_t = avg5(pstat.gdn_qkvz_ms + pstat.gdn_ba_ms + pstat.gdn_conv_ms + pstat.gdn_ssm_ms + pstat.gdn_norm_ms + pstat.gdn_out_ms);
+        double qsa_t = avg5(pstat.qsa_qkv_ms + pstat.qsa_iqk_ms + pstat.qsa_attn_ms + pstat.qsa_o_ms);
+        double moe_t = avg5(pstat.moe_route_ms + pstat.moe_nvfp4_ms + pstat.moe_shared_ms);
+        double sum_t = avg5(pstat.embed_ms + pstat.ple_ms + pstat.final_hc_ms + pstat.lm_head_ms) + hc_t + gdn_t + qsa_t + moe_t;
+        printf("  [Target q=%d] sum=%.2f ms | emb=%.2f ple=%.2f hc=%.2f gdn=%.2f qsa=%.2f moe=%.2f fin=%.2f lm=%.2f\n",
+               block_size, sum_t, avg5(pstat.embed_ms), avg5(pstat.ple_ms), hc_t, gdn_t, qsa_t, moe_t, avg5(pstat.final_hc_ms), avg5(pstat.lm_head_ms));
+        printf("    HC (80x):  down=%.2f up=%.2f inj_add=%.2f\n", avg5(pstat.hc_down_ms), avg5(pstat.hc_up_ms), avg5(pstat.hc_inj_add_ms));
+        printf("    GDN (30x): qkvz=%.2f conv=%.2f ssm=%.2f norm=%.2f out=%.2f\n",
+               avg5(pstat.gdn_qkvz_ms), avg5(pstat.gdn_conv_ms), avg5(pstat.gdn_ssm_ms), avg5(pstat.gdn_norm_ms), avg5(pstat.gdn_out_ms));
+        printf("    QSA (10x): qkv=%.2f iqk=%.2f attn=%.2f o=%.2f\n",
+               avg5(pstat.qsa_qkv_ms), avg5(pstat.qsa_iqk_ms), avg5(pstat.qsa_attn_ms), avg5(pstat.qsa_o_ms));
+        printf("    MoE (40x): route=%.2f nvfp4=%.2f shared=%.2f\n",
+               avg5(pstat.moe_route_ms), avg5(pstat.moe_nvfp4_ms), avg5(pstat.moe_shared_ms));
+
+        // Graphed timing of propose, target_verify, and full step
+        auto timed_graph_ms = [&](auto&& fn) -> double {
+            fn();
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            cudaGraph_t g = nullptr; cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            fn();
+            CUDA_CHECK(cudaStreamEndCapture(st, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            for (int w = 0; w < 3; ++w) CUDA_CHECK(cudaGraphLaunch(ge, st));
+            cudaEvent_t e0, e1;
+            CUDA_CHECK(cudaEventCreate(&e0));
+            CUDA_CHECK(cudaEventCreate(&e1));
+            CUDA_CHECK(cudaEventRecord(e0, st));
+            for (int i = 0; i < 20; ++i) CUDA_CHECK(cudaGraphLaunch(ge, st));
+            CUDA_CHECK(cudaEventRecord(e1, st));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
+            return (double)ms / 20.0;
+        };
+        double g_propose = timed_graph_ms([&]() {
+            draft.propose_candidates(
+                model, d_anchor, d_prefix_len, d_sslots, nullptr, nullptr, nullptr,
+                d_draft_ids, d_draft_pos, d_candidates, 1, block_size, st);
+        });
+        double g_topk = timed_graph_ms([&]() {
+            launch_dflash_topk16(
+                draft.ws.cand_logits, draft.ws.topk_ids, draft.ws.topk_vals, block_size - 1, VOCAB, st,
+                draft.ws.topk_partial_ids, draft.ws.topk_partial_vals);
+        });
+        double g_lm = timed_graph_ms([&]() {
+            if (draft.draft_lm_head.valid()) {
+                launch_quant_linear(model.ctx.cublas, draft.ws.pred_hidden, draft.draft_lm_head, draft.ws.cand_logits,
+                                    draft.ws.d_splitk_scratch, draft.ws.d_bf16_w_scratch, block_size - 1, st);
+            } else {
+                launch_bf16_linear(model.ctx.cublas, draft.ws.pred_hidden, model.weights.lm_head, draft.ws.cand_logits,
+                                   block_size - 1, VOCAB, Qwen4Config::HIDDEN_SIZE, st, false);
+            }
+        });
+        double g_verify = timed_graph_ms([&]() {
+            model.forward_decode(
+                d_candidates, d_draft_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                1, block_size, MAX_BLKS, 2051, false, st, nullptr, true);
+        });
+        double g_full = timed_graph_ms([&]() {
+            draft.propose_candidates(
+                model, d_anchor, d_prefix_len, d_sslots, nullptr, nullptr, nullptr,
+                d_draft_ids, d_draft_pos, d_candidates, 1, block_size, st);
+            model.forward_decode(
+                d_candidates, d_draft_pos, d_slots, d_bt, d_sslots, d_kvlen,
+                1, block_size, MAX_BLKS, 2051, false, st, nullptr, true);
+            launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+            launch_dflash_accept_greedy(
+                d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+            model.commit_verify(d_sslots, d_prefix_len, d_commit, 1, block_size, st);
+            draft.materialize_context_kv(
+                model, model.ws.aux_hidden, d_draft_pos, d_ctx_slots, block_size, st, d_commit, block_size);
+        });
+        printf("  [GRAPH b=%d] FULL=%.2f ms | propose=%.2f (5L+sel=%.2f, draft_lm=%.2f, topk16=%.2f) | verify=%.2f | epi=%.2f\n",
+               block_size, g_full, g_propose, g_propose - g_lm - g_topk, g_lm, g_topk, g_verify,
+               g_full - g_propose - g_verify);
+    }
+
+    auto dfree = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
+    dfree(d_tok); dfree(d_pos); dfree(d_slots); dfree(d_bt); dfree(d_cu);
+    dfree(d_kvlen); dfree(d_sslots); dfree(d_last_idx); dfree(d_top1);
+    dfree(d_anchor); dfree(d_prefix_len); dfree(d_draft_ids); dfree(d_draft_pos);
+    dfree(d_candidates); dfree(d_accept); dfree(d_commit); dfree(d_bonus);
+    dfree(d_out_toks); dfree(d_ctx_slots);
+
+    draft.destroy();
+    model.destroy();
+    printf("=== QWEN4 DFLASH2 TEST: %s ===\n", all_pass ? "ALL PASS" : "FAILED");
+    return all_pass ? 0 : 1;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -2614,6 +3042,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-inkling2-mtp") mode = "test_inkling2_mtp";
         else if (a == "--test-qwen4") mode = "test_qwen4";
         else if (a == "--test-qwen4-mtp") mode = "test_qwen4_mtp";
+        else if (a == "--test-qwen4-dflash") mode = "test_qwen4_dflash";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
@@ -2641,6 +3070,9 @@ int main(int argc, char** argv) {
         } else if (mode == "test_qwen4_mtp") {
             int q4_bs = explicit_bs ? block_size : Qwen4Config::MTP_DEFAULT_BLOCK_SIZE;
             return run_test_qwen4_mtp(model_dir, ref_dir, ple_offload, q4_bs, max_new, use_graph);
+        } else if (mode == "test_qwen4_dflash") {
+            int q4_bs = explicit_bs ? block_size : DFlash2Config::DEFAULT_BLOCK_SIZE;
+            return run_test_qwen4_dflash(model_dir, draft_dir, ref_dir, ple_offload, q4_bs, max_new, draft_fp8, fp8_lm_draft, use_graph);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

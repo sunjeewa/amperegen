@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if ((a == "--model-path" || a == "--model") && i + 1 < argc) cfg.model_dir = argv[++i];
-        else if (a == "--draft-path" && i + 1 < argc) cfg.draft_dir = argv[++i];
+        else if (a == "--draft-path" && i + 1 < argc) { cfg.draft_dir = argv[++i]; cfg.explicit_draft_dir = true; }
         else if (a == "--served-model-name" && i + 1 < argc) { cfg.served_model_name = argv[++i]; explicit_served_name = true; }
         else if (a == "--weight-backend" && i + 1 < argc) cfg.weight_backend = argv[++i];
         else if (a == "--list-weight-backends") {
@@ -64,7 +64,7 @@ int main(int argc, char** argv) {
             printf("amperegen — Bare-metal C++20/CUDA inference engine (sm_80+: Qwen4-35B-A3B-NVFP4, Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
                    "Options:\n"
                    "  --model-path PATH           Target checkpoint (auto-detects Qwen4, Inkling-2-Mini, or Qwen3.8; default: %s)\n"
-                   "  --draft-path PATH           DFlash2 draft checkpoint for Qwen3.8 (default: %s)\n"
+                   "  --draft-path PATH           DFlash2 draft checkpoint (Qwen3.8 default: %s; optional for Qwen4 to use DFlash2 instead of MTP)\n"
                    "  --served-model-name NAME    Model name in API (default: basename of --model-path)\n"
                    "  --weight-backend ID         Curated Qwen3.8 weight plugin: auto | %s (default: auto)\n"
                    "  --ple-offload MODE          Qwen4 PLE n-gram table placement: auto | gpu | cpu (default: auto; GPU on >=56GB, pinned host on <56GB)\n"
@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
                    "  --context-length N          Max sequence length (default: 200000)\n"
                    "  --max-running-requests N    Max concurrent requests (default: 16 on >=48GB, 4 on <48GB)\n"
                    "  --chunked-prefill-size N    Prefill chunk size (default: 8192 on >=48GB, 2048 on <48GB)\n"
-                   "  --block-size N              Speculative block size (Qwen4 MTP: 2..8 default 4; Qwen3.8/Inkling2: 6..8 default 8)\n"
+                   "  --block-size N              Speculative block size (Qwen4 MTP: 2..8 default 4; Qwen4/Qwen3.8 DFlash2 & Inkling2: 2..8 default 8)\n"
                    "  --kv-pool-gb GB|auto        FP8 KV cache pool size in GB (supports decimals or 'auto'; default: 18 on >=48GB, auto on <48GB)\n"
                    "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24 on >=48GB, 4 on <48GB, 0=off)\n"
                    "  --no-spec                   Disable speculative decoding\n"

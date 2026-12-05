@@ -96,6 +96,11 @@ struct Qwen4Config {
     static constexpr int MTP_DEFAULT_BLOCK_SIZE  = 4;
     static constexpr int MTP_MAX_BLOCK_SIZE      = 8;
 
+    // External DFlash2 speculative drafter (e.g. RadixArk/Qwen4-35B-A3B-Dflash2, block_size=8)
+    // Draft target_layer_ids=[19,23,27,31,35] map to layer_id+1=[20,24,28,32,36] attn_hc mixed_in captures.
+    static constexpr int DFLASH_NUM_CAPTURE_LAYERS = 5;
+    static constexpr int DFLASH_DEFAULT_CAPTURE_INPUT_LAYERS[DFLASH_NUM_CAPTURE_LAYERS] = {20, 24, 28, 32, 36};
+
     static constexpr bool is_qsa_layer(int layer_idx) {
         return (layer_idx % FULL_ATTN_INTERVAL) == (FULL_ATTN_INTERVAL - 1);
     }

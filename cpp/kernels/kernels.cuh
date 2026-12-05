@@ -4,6 +4,7 @@
 #include <cuda_fp8.h>
 #include <cublas_v2.h>
 #include <cstdint>
+#include "model/model_config.hpp"
 #include "weights/weight_backend.hpp"
 
 namespace amperegen {
@@ -236,21 +237,22 @@ void launch_gdn_chunked_prefill(
 // K12: DFlash2 Draft & Speculative Verification Kernels
 // ============================================================================
 // Dynamic 2-tap grouped conv along block positions (block_size tokens per seq)
-// base_kernel: [2, 5120] BF16 for this side (0=prepare, 1=finish)
-// delta: [B * block_size, 2, 320] BF16 (from kernel_projection split)
+// base_kernel: [2, hidden_size] BF16 for this side (0=prepare, 1=finish)
+// delta: [B * block_size, 4 * (hidden_size / 16)] BF16 (from kernel_projection split)
 void launch_dflash_grouped_conv(
-    const __nv_bfloat16* x,            // [B * block_size, 5120]
-    const __nv_bfloat16* delta_all,    // [B * block_size, 1280] (side0: [0..639], side1: [640..1279])
-    const __nv_bfloat16* base_kernel,  // [2, 5120] for this side
-    __nv_bfloat16* out,                // [B * block_size, 5120]
+    const __nv_bfloat16* x,            // [B * block_size, hidden_size]
+    const __nv_bfloat16* delta_all,    // [B * block_size, conv_proj_out]
+    const __nv_bfloat16* base_kernel,  // [2, hidden_size] for this side
+    __nv_bfloat16* out,                // [B * block_size, hidden_size]
     int B,
     int block_size,
     int side,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int hidden_size = DFlash2Config::HIDDEN_SIZE);
 
-// Draft QK plain-RMSNorm + full 128-dim NeoX RoPE (in-place on qkv [N, 6144])
+// Draft QK plain-RMSNorm + full 128-dim NeoX RoPE (in-place on qkv [N, qkv_dim])
 void launch_dflash_qk_norm_rope(
-    __nv_bfloat16* qkv,                // [N, 6144] -> q[4096] | k[1024] | v[1024]
+    __nv_bfloat16* qkv,                // [N, q_dim + 2*kv_dim]
     const __nv_bfloat16* q_norm_w,     // [128]
     const __nv_bfloat16* k_norm_w,     // [128]
     const float* rope_cos,             // [max_pos, 64]
@@ -258,38 +260,44 @@ void launch_dflash_qk_norm_rope(
     const int32_t* positions,          // [N]
     int N,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int num_q_heads = DFlash2Config::NUM_Q_HEADS,
+    int num_kv_heads = DFlash2Config::NUM_KV_HEADS);
 
-// Draft KV-only K-norm + RoPE + ring-buffer append into draft KV pool [num_slots, 2048, 8, 128] BF16
+// Draft KV-only K-norm + RoPE + ring-buffer append into draft KV pool [num_slots, 2048, num_kv_heads, 128] BF16
 void launch_dflash_append_ctx_kv(
-    const __nv_bfloat16* kv,           // [total_tokens, 2048] (k[1024] | v[1024])
+    const __nv_bfloat16* kv,           // [total_tokens, 2 * kv_dim]
     const __nv_bfloat16* k_norm_w,     // [128]
     const float* rope_cos,             // [max_pos, 64]
     const float* rope_sin,             // [max_pos, 64]
     const int32_t* positions,          // [total_tokens]
     const int32_t* slot_ids,           // [total_tokens] draft slot for each token
     const int32_t* commit_lens,        // [B] (nullable; if non-null, skips col >= commit_lens[b]!)
-    __nv_bfloat16* draft_k_cache,      // [num_slots, 2048, 8, 128]
-    __nv_bfloat16* draft_v_cache,      // [num_slots, 2048, 8, 128]
+    __nv_bfloat16* draft_k_cache,      // [num_slots, 2048, num_kv_heads, 128]
+    __nv_bfloat16* draft_v_cache,      // [num_slots, 2048, num_kv_heads, 128]
     int total_tokens,
     int block_size,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int num_kv_heads = DFlash2Config::NUM_KV_HEADS);
 
-// Draft bidirectional sliding-window attention (32 Q / 8 KV heads, hd=128)
+// Draft sliding-window attention (bidirectional when is_causal=false, causal within block when is_causal=true)
 // Attends over [ctx in ring buffer (len = min(prefix_len, 2048))] + [current block (block_size tokens)]!
 void launch_dflash_bidirectional_attn(
-    const __nv_bfloat16* qkv,          // [B * block_size, 6144]
-    const __nv_bfloat16* draft_k_cache,// [num_slots, 2048, 8, 128]
-    const __nv_bfloat16* draft_v_cache,// [num_slots, 2048, 8, 128]
+    const __nv_bfloat16* qkv,          // [B * block_size, qkv_dim]
+    const __nv_bfloat16* draft_k_cache,// [num_slots, 2048, num_kv_heads, 128]
+    const __nv_bfloat16* draft_v_cache,// [num_slots, 2048, num_kv_heads, 128]
     const int32_t* draft_slots,        // [B]
     const int32_t* prefix_lens,        // [B]
-    __nv_bfloat16* out,                // [B * block_size, 4096]
-    float* split_out,                  // [B * block_size, 32, 16, 128]
-    float* split_lse,                  // [B * block_size, 32, 16, 2]
+    __nv_bfloat16* out,                // [B * block_size, q_dim]
+    float* split_out,                  // [B * block_size, num_q_heads, 16, 128]
+    float* split_lse,                  // [B * block_size, num_q_heads, 16, 2]
     int B,
     int block_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int num_q_heads = DFlash2Config::NUM_Q_HEADS,
+    int num_kv_heads = DFlash2Config::NUM_KV_HEADS,
+    bool is_causal = false);
 
 // CandidateSelector top-16 extraction + lattice scoring + path walk (fused for single-graph capture!)
 void launch_dflash_topk16(
@@ -298,7 +306,9 @@ void launch_dflash_topk16(
     float* topk_vals,                  // [M, 16]
     int M,
     int vocab_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t* partial_ids = nullptr,    // optional [M, 256] scratch for fast 2-stage split-V kernel
+    float* partial_vals = nullptr);    // optional [M, 256] scratch for fast 2-stage split-V kernel
 
 void launch_dflash_selector_walk(
     const int32_t* candidate_ids,      // [B, num_pred, 16]
@@ -369,13 +379,15 @@ void launch_sample_topkp(
     int vocab_size,
     cudaStream_t stream);
 
-// Aux hidden capture gather (copies residual [T, 5120] into aux_buf [T, 5 * 5120] at slot_idx)
+// Aux hidden capture gather (copies residual [T, hidden_size] into aux_buf [T, num_capture * hidden_size] at slot_idx)
 void launch_copy_aux_hidden(
-    const __nv_bfloat16* residual,     // [T, 5120]
-    __nv_bfloat16* aux_concat,         // [T, 25600]
+    const __nv_bfloat16* residual,     // [T, hidden_size]
+    __nv_bfloat16* aux_concat,         // [T, num_capture * hidden_size]
     int T,
     int slot_idx,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int hidden_size = Qwen35Config::HIDDEN_SIZE,
+    int num_capture = Qwen35Config::NUM_CAPTURE_LAYERS);
 
 // Prepare draft input block [anchor, MASK, ..., MASK] and positions on GPU (for CUDA graph!)
 void launch_prepare_draft_block(
@@ -407,7 +419,8 @@ void launch_slice_pred_hidden(
     __nv_bfloat16* pred_hidden,
     int B,
     int block_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int hidden_size = DFlash2Config::HIDDEN_SIZE);
 
 // Hybrid prefix cache fast single-launch D2D state & KV block copies
 void launch_copy_gdn_state_slot(

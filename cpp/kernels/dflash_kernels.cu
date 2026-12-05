@@ -3,6 +3,8 @@
 #include "model/model_config.hpp"
 #include <cmath>
 #include <cfloat>
+#include <cstdio>
+#include <cstdlib>
 
 namespace amperegen {
 
@@ -17,8 +19,8 @@ __device__ __forceinline__ float warp_sum(float v) {
 // ============================================================================
 // DFlash2 Dynamic 2-Tap Grouped Depthwise Conv along block dim
 // Exact match to dflash.py::_grouped_conv:
-//   delta_all: [B * block_size, 2 (side), 2 (taps), 320 (groups)] flattened as [N, 1280]
-//   base_kernel: [2 (taps), 5120] BF16 for this side
+//   delta_all: [B * block_size, 2 (side), 2 (taps), hidden_size/16 (groups)]
+//   base_kernel: [2 (taps), hidden_size] BF16 for this side
 //   out[pos, g*16 + k] = (base[0, c] + delta[pos, side, 0, g]) * x[pos, c]
 //                      + (pos_in_blk >= 1 ? (base[1, c] + delta[pos, side, 1, g]) * x[pos-1, c] : 0)
 // Grid: (B * block_size), Block: 256 threads
@@ -26,27 +28,30 @@ __device__ __forceinline__ float warp_sum(float v) {
 __global__ void dflash_grouped_conv_kernel(
     const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* __restrict__ delta_all,
-    const __nv_bfloat16* __restrict__ base_kernel, // [2, 5120]
+    const __nv_bfloat16* __restrict__ base_kernel, // [2, hidden_size]
     __nv_bfloat16* __restrict__ out,
     int B,
     int block_size,
-    int side
+    int side,
+    int hidden_size
 ) {
     int tok = blockIdx.x;
     int total = B * block_size;
     if (tok >= total) return;
 
     int pos_in_blk = tok % block_size;
-    const __nv_bfloat16* x_cur = x + (size_t)tok * DFlash2Config::HIDDEN_SIZE;
-    const __nv_bfloat16* x_prev = (pos_in_blk >= 1) ? (x + (size_t)(tok - 1) * DFlash2Config::HIDDEN_SIZE) : nullptr;
-    const __nv_bfloat16* d_row = delta_all + (size_t)tok * DFlash2Config::CONV_PROJ_OUT + side * (2 * DFlash2Config::CONV_NUM_GROUPS);
+    int conv_num_groups = hidden_size >> 4; // group_size = 16
+    int conv_proj_out = 4 * conv_num_groups;
+    const __nv_bfloat16* x_cur = x + (size_t)tok * hidden_size;
+    const __nv_bfloat16* x_prev = (pos_in_blk >= 1) ? (x + (size_t)(tok - 1) * hidden_size) : nullptr;
+    const __nv_bfloat16* d_row = delta_all + (size_t)tok * conv_proj_out + side * (2 * conv_num_groups);
     const __nv_bfloat16* d_tap0 = d_row;
-    const __nv_bfloat16* d_tap1 = d_row + DFlash2Config::CONV_NUM_GROUPS;
+    const __nv_bfloat16* d_tap1 = d_row + conv_num_groups;
     const __nv_bfloat16* b_tap0 = base_kernel;
-    const __nv_bfloat16* b_tap1 = base_kernel + DFlash2Config::HIDDEN_SIZE;
-    __nv_bfloat16* o_row = out + (size_t)tok * DFlash2Config::HIDDEN_SIZE;
+    const __nv_bfloat16* b_tap1 = base_kernel + hidden_size;
+    __nv_bfloat16* o_row = out + (size_t)tok * hidden_size;
 
-    for (int c = threadIdx.x; c < DFlash2Config::HIDDEN_SIZE; c += blockDim.x) {
+    for (int c = threadIdx.x; c < hidden_size; c += blockDim.x) {
         int g = c >> 4; // group_size = 16
         float c0 = __bfloat162float(b_tap0[c]) + __bfloat162float(d_tap0[g]);
         float val = c0 * __bfloat162float(x_cur[c]);
@@ -59,8 +64,8 @@ __global__ void dflash_grouped_conv_kernel(
 }
 
 // ============================================================================
-// Draft QK Plain-RMSNorm + Full 128-dim NeoX RoPE in-place on qkv [N, 6144]
-// Grid: (N, 40) -> 32 Q heads + 8 K heads, Block: 64 threads (pairs (d, d+64) in 1 thread!)
+// Draft QK Plain-RMSNorm + Full 128-dim NeoX RoPE in-place on qkv [N, qkv_dim]
+// Grid: (N, num_q_heads + num_kv_heads), Block: 64 threads (pairs (d, d+64) in 1 thread!)
 // ============================================================================
 __global__ void dflash_qk_norm_rope_kernel(
     __nv_bfloat16* __restrict__ qkv,
@@ -70,16 +75,21 @@ __global__ void dflash_qk_norm_rope_kernel(
     const float* __restrict__ rope_sin, // [max_pos, 64]
     const int32_t* __restrict__ positions,
     int N,
-    float eps
+    float eps,
+    int num_q_heads,
+    int num_kv_heads
 ) {
     int t = blockIdx.x;
-    int h = blockIdx.y; // 0..31 Q, 32..39 K
+    int h = blockIdx.y; // 0..num_q_heads-1 Q, num_q_heads..num_q_heads+num_kv_heads-1 K
     int tid = threadIdx.x; // 0..63 -> handles pair (tid, tid + 64)!
     if (t >= N) return;
 
-    __nv_bfloat16* row = qkv + (size_t)t * DFlash2Config::QKV_DIM;
-    __nv_bfloat16* ptr = (h < 32) ? (row + h * 128) : (row + DFlash2Config::Q_DIM + (h - 32) * 128);
-    const __nv_bfloat16* nw = (h < 32) ? q_norm_w : k_norm_w;
+    int q_dim = num_q_heads * 128;
+    int kv_dim = num_kv_heads * 128;
+    int qkv_dim = q_dim + 2 * kv_dim;
+    __nv_bfloat16* row = qkv + (size_t)t * qkv_dim;
+    __nv_bfloat16* ptr = (h < num_q_heads) ? (row + h * 128) : (row + q_dim + (h - num_q_heads) * 128);
+    const __nv_bfloat16* nw = (h < num_q_heads) ? q_norm_w : k_norm_w;
 
     float v0 = __bfloat162float(ptr[tid]);
     float v1 = __bfloat162float(ptr[tid + 64]);
@@ -105,12 +115,12 @@ __global__ void dflash_qk_norm_rope_kernel(
 
 // ============================================================================
 // Draft Context KV Materialization: K-norm + RoPE + ring-buffer append into
-// draft_k_cache / draft_v_cache [num_slots, 2048, 8, 128] BF16!
+// draft_k_cache / draft_v_cache [num_slots, 2048, num_kv_heads, 128] BF16!
 // Ring-buffer index for logical position p is simply (p & 2047)!
-// Grid: (total_tokens, 8), Block: 64 threads
+// Grid: (total_tokens, num_kv_heads), Block: 64 threads
 // ============================================================================
 __global__ void dflash_append_ctx_kv_kernel(
-    const __nv_bfloat16* __restrict__ kv, // [total_tokens, 2048]
+    const __nv_bfloat16* __restrict__ kv, // [total_tokens, 2 * kv_dim]
     const __nv_bfloat16* __restrict__ k_norm_w,
     const float* __restrict__ rope_cos,
     const float* __restrict__ rope_sin,
@@ -121,10 +131,11 @@ __global__ void dflash_append_ctx_kv_kernel(
     __nv_bfloat16* __restrict__ draft_v_cache,
     int total_tokens,
     int block_size,
-    float eps
+    float eps,
+    int num_kv_heads
 ) {
     int t = blockIdx.x;
-    int h = blockIdx.y; // 0..7
+    int h = blockIdx.y; // 0..num_kv_heads-1
     int tid = threadIdx.x; // 0..63
     if (t >= total_tokens) return;
 
@@ -139,8 +150,9 @@ __global__ void dflash_append_ctx_kv_kernel(
     int pos = positions[t];
     int ring_pos = pos & (DFlash2Config::SLIDING_WINDOW - 1);
 
-    const __nv_bfloat16* k_src = kv + (size_t)t * 2048 + h * 128;
-    const __nv_bfloat16* v_src = kv + (size_t)t * 2048 + 1024 + h * 128;
+    int kv_dim = num_kv_heads * 128;
+    const __nv_bfloat16* k_src = kv + (size_t)t * (2 * kv_dim) + h * 128;
+    const __nv_bfloat16* v_src = kv + (size_t)t * (2 * kv_dim) + kv_dim + h * 128;
 
     float v0 = __bfloat162float(k_src[tid]);
     float v1 = __bfloat162float(k_src[tid + 64]);
@@ -157,7 +169,7 @@ __global__ void dflash_append_ctx_kv_kernel(
     float c = rope_cos[(size_t)pos * 64 + tid];
     float s = rope_sin[(size_t)pos * 64 + tid];
 
-    size_t dst_off = ((((size_t)slot * DFlash2Config::SLIDING_WINDOW + ring_pos) * 8 + h) * 128);
+    size_t dst_off = ((((size_t)slot * DFlash2Config::SLIDING_WINDOW + ring_pos) * num_kv_heads + h) * 128);
     draft_k_cache[dst_off + tid]      = __float2bfloat16(n0 * c - n1 * s);
     draft_k_cache[dst_off + tid + 64] = __float2bfloat16(n1 * c + n0 * s);
     draft_v_cache[dst_off + tid]      = v_src[tid];
@@ -165,11 +177,12 @@ __global__ void dflash_append_ctx_kv_kernel(
 }
 
 // ============================================================================
-// Draft Bidirectional Sliding-Window Attention (32 Q / 8 KV heads, hd=128) — TENSOR CORE SPLIT-K!
-// Packs ALL (4 Q-heads x block_size <= 32) queries per KV head (2 M16-tiles!)
+// Draft Sliding-Window Attention (Tensor Core Split-K, bidirectional or causal within block!)
+// Supports:
+//   - Qwen3.8: <32, 8, false> -> GQA=4, M_TILES=2 (32 Q rows), 128 threads, 24 KB SMEM
+//   - Qwen4:   <16, 2, true>  -> GQA=8, M_TILES=4 (64 Q rows), 256 threads, 32 KB SMEM
 // Processes BKV=32 context KV tokens per tile via mma.sync.aligned.m16n8k16 + Split-K=16!
-// Cuts 5-layer draft attention at ctx=2048 from ~1.80ms -> ~0.12ms!
-// Grid: (DRAFT_ATTN_SPLITS=16, 8 [kv_head], B), Block: 128 threads (4 warps: 2 M16-tiles x 2 D-halves!)
+// Grid: (DRAFT_ATTN_SPLITS=16, NUM_KV_HEADS, B), Block: M_TILES * 2 * 32 threads
 // ============================================================================
 static constexpr int DRAFT_ATTN_SPLITS = 16;
 
@@ -178,24 +191,33 @@ __device__ __forceinline__ uint32_t dflash_pack_bf16x2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__global__ void dflash_bidirectional_attn_splitk_kernel(
-    const __nv_bfloat16* __restrict__ qkv,           // [B * block_size, 6144]
-    const __nv_bfloat16* __restrict__ draft_k_cache, // [num_slots, 2048, 8, 128]
-    const __nv_bfloat16* __restrict__ draft_v_cache, // [num_slots, 2048, 8, 128]
+template <int NUM_Q_HEADS, int NUM_KV_HEADS, bool IS_CAUSAL>
+__global__ void dflash_attn_splitk_kernel(
+    const __nv_bfloat16* __restrict__ qkv,           // [B * block_size, QKV_DIM]
+    const __nv_bfloat16* __restrict__ draft_k_cache, // [num_slots, 2048, NUM_KV_HEADS, 128]
+    const __nv_bfloat16* __restrict__ draft_v_cache, // [num_slots, 2048, NUM_KV_HEADS, 128]
     const int32_t* __restrict__ draft_slots,         // [B]
     const int32_t* __restrict__ prefix_lens,         // [B]
-    float* __restrict__ split_out,                   // [B * block_size, 32, DRAFT_ATTN_SPLITS, 128]
-    float* __restrict__ split_lse,                   // [B * block_size, 32, DRAFT_ATTN_SPLITS, 2]
+    float* __restrict__ split_out,                   // [B * block_size, NUM_Q_HEADS, DRAFT_ATTN_SPLITS, 128]
+    float* __restrict__ split_lse,                   // [B * block_size, NUM_Q_HEADS, DRAFT_ATTN_SPLITS, 2]
     int B,
     int block_size
 ) {
+    constexpr int GQA = NUM_Q_HEADS / NUM_KV_HEADS;
+    constexpr int Q_DIM = NUM_Q_HEADS * 128;
+    constexpr int KV_DIM = NUM_KV_HEADS * 128;
+    constexpr int QKV_DIM = Q_DIM + 2 * KV_DIM;
+    constexpr int M_TILES = (GQA * DFlash2Config::MAX_BLOCK_SIZE + 15) / 16; // 2 for GQA=4, 4 for GQA=8
+    constexpr int MAX_Q_ROWS = M_TILES * 16;                                // 32 or 64
+    constexpr int NUM_THREADS = M_TILES * 2 * 32;                           // 128 or 256
+
     int split_id = blockIdx.x;
-    int kv_head = blockIdx.y; // 0..7
+    int kv_head = blockIdx.y; // 0..NUM_KV_HEADS-1
     int b = blockIdx.z;
     if (b >= B) return;
 
-    int tid = threadIdx.x; // 0..127
-    int wid = tid >> 5;    // 0..3 -> mt = wid>>1 (0..1), ds = wid&1 (0..1 -> 64 dims each!)
+    int tid = threadIdx.x; // 0..NUM_THREADS-1
+    int wid = tid >> 5;    // 0..(2*M_TILES-1) -> mt = wid>>1, ds = wid&1 (64 dims each!)
     int lane = tid & 31;
     int g = lane >> 2;     // 0..7
     int t = lane & 3;      // 0..3
@@ -203,25 +225,25 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
     int ds = wid & 1;
     int d_base = ds * 64;
 
-    __shared__ __nv_bfloat16 sQ[32][128];   // 8 KB (up to 4 Q-heads * 8 tokens = 32 rows)
-    __shared__ __nv_bfloat16 sK[32][128];   // 8 KB
-    __shared__ uint32_t sV_T[128][16];      // 8 KB (transposed pairs (V[2k,d], V[2k+1,d]) + XOR swizzle!)
+    __shared__ __nv_bfloat16 sQ[MAX_Q_ROWS][128]; // 8 KB (GQA=4) or 16 KB (GQA=8)
+    __shared__ __nv_bfloat16 sK[32][128];         // 8 KB
+    __shared__ uint32_t sV_T[128][16];            // 8 KB (transposed pairs (V[2k,d], V[2k+1,d]) + XOR swizzle!)
 
-    int total_q_rows = block_size * 4;
+    int total_q_rows = block_size * GQA;
     int blk_base = b * block_size;
     constexpr float SCALE = 0.08838834764831845f; // 128^-0.5
 
-    // Load sQ[32][128] scaled by 128^-0.5: row r = qi * 4 + gh
-    for (int idx = tid; idx < 32 * 16; idx += 128) {
+    // Load sQ[MAX_Q_ROWS][128] scaled by 128^-0.5: row r = qi * GQA + gh
+    for (int idx = tid; idx < MAX_Q_ROWS * 16; idx += NUM_THREADS) {
         int r = idx >> 4;
         int c8 = (idx & 15) << 3;
         uint4 val = make_uint4(0, 0, 0, 0);
         if (r < total_q_rows) {
-            int qi = r >> 2;
-            int gh = r & 3;
-            int q_head = kv_head * 4 + gh;
+            int qi = r / GQA;
+            int gh = r - qi * GQA;
+            int q_head = kv_head * GQA + gh;
             val = *reinterpret_cast<const uint4*>(
-                qkv + (size_t)(blk_base + qi) * DFlash2Config::QKV_DIM + q_head * 128 + c8);
+                qkv + (size_t)(blk_base + qi) * QKV_DIM + q_head * 128 + c8);
             __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&val);
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
@@ -244,11 +266,15 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
     int tile_start = split_id * tiles_per_split;
     int tile_end = min(total_tiles32, tile_start + tiles_per_split);
 
-    const __nv_bfloat16* k_slot_base = draft_k_cache + (size_t)slot * DFlash2Config::SLIDING_WINDOW * 8 * 128;
-    const __nv_bfloat16* v_slot_base = draft_v_cache + (size_t)slot * DFlash2Config::SLIDING_WINDOW * 8 * 128;
+    const __nv_bfloat16* k_slot_base = draft_k_cache + (size_t)slot * DFlash2Config::SLIDING_WINDOW * NUM_KV_HEADS * 128;
+    const __nv_bfloat16* v_slot_base = draft_v_cache + (size_t)slot * DFlash2Config::SLIDING_WINDOW * NUM_KV_HEADS * 128;
 
     int r_lo = mt * 16 + g;
     int r_hi = r_lo + 8;
+    int qi_lo = r_lo / GQA;
+    int qi_hi = r_hi / GQA;
+    int lim_lo = IS_CAUSAL ? min(total_kv, ctx_len + qi_lo + 1) : total_kv;
+    int lim_hi = IS_CAUSAL ? min(total_kv, ctx_len + qi_hi + 1) : total_kv;
 
     float m_lo = -FLT_MAX, l_lo = 0.0f;
     float m_hi = -FLT_MAX, l_hi = 0.0f;
@@ -259,14 +285,14 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
     auto kv_ptrs = [&](int kv_idx, const __nv_bfloat16*& kp, const __nv_bfloat16*& vp) {
         if (kv_idx < ctx_len) {
             int ring_pos = (ctx_start + kv_idx) & (DFlash2Config::SLIDING_WINDOW - 1);
-            size_t off = ((size_t)ring_pos * 8 + kv_head) * 128;
+            size_t off = ((size_t)ring_pos * NUM_KV_HEADS + kv_head) * 128;
             kp = k_slot_base + off;
             vp = v_slot_base + off;
         } else {
             int j = kv_idx - ctx_len;
-            const __nv_bfloat16* row = qkv + (size_t)(blk_base + j) * DFlash2Config::QKV_DIM;
-            kp = row + DFlash2Config::Q_DIM + kv_head * 128;
-            vp = row + DFlash2Config::Q_DIM + DFlash2Config::KV_DIM + kv_head * 128;
+            const __nv_bfloat16* row = qkv + (size_t)(blk_base + j) * QKV_DIM;
+            kp = row + Q_DIM + kv_head * 128;
+            vp = row + Q_DIM + KV_DIM + kv_head * 128;
         }
     };
 
@@ -275,7 +301,7 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
         int valid_kv = min(32, total_kv - kv_base);
 
         // Load sK[32][128]
-        for (int idx = tid; idx < 32 * 16; idx += 128) {
+        for (int idx = tid; idx < 32 * 16; idx += NUM_THREADS) {
             int r = idx >> 4;
             int c8 = (idx & 15) << 3;
             uint4 kv = make_uint4(0, 0, 0, 0);
@@ -287,7 +313,7 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
             *reinterpret_cast<uint4*>(&sK[r][c8]) = kv;
         }
         // Load & transpose sV_T[128][16] uint32_t (16 pairs * 32 dim-quads = 512 quads)
-        for (int idx = tid; idx < 16 * 32; idx += 128) {
+        for (int idx = tid; idx < 16 * 32; idx += NUM_THREADS) {
             int k = idx >> 5;          // 0..15 -> tokens (2k, 2k+1)
             int c4 = (idx & 31) << 2;  // 0, 4, ..., 124
             int r0 = k * 2, r1 = r0 + 1;
@@ -331,13 +357,16 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
             }
         }
 
-        // 2) Bidirectional valid-length mask + register-resident online softmax
+        // 2) Valid-length & optional causal mask + register-resident online softmax
         float rmax_lo = -FLT_MAX, rmax_hi = -FLT_MAX;
         #pragma unroll
         for (int nt = 0; nt < 4; ++nt) {
-            int c0 = nt * 8 + 2 * t, c1 = c0 + 1;
-            if (c0 >= valid_kv) { s0[nt] = -FLT_MAX; s2[nt] = -FLT_MAX; }
-            if (c1 >= valid_kv) { s1[nt] = -FLT_MAX; s3[nt] = -FLT_MAX; }
+            int g0 = kv_base + nt * 8 + 2 * t;
+            int g1 = g0 + 1;
+            if (g0 >= lim_lo) s0[nt] = -FLT_MAX;
+            if (g1 >= lim_lo) s1[nt] = -FLT_MAX;
+            if (g0 >= lim_hi) s2[nt] = -FLT_MAX;
+            if (g1 >= lim_hi) s3[nt] = -FLT_MAX;
             rmax_lo = fmaxf(rmax_lo, fmaxf(s0[nt], s1[nt]));
             rmax_hi = fmaxf(rmax_hi, fmaxf(s2[nt], s3[nt]));
         }
@@ -413,11 +442,11 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
 
     auto store_row = [&](int r, float m_v, float l_v, bool is_hi) {
         if (r >= total_q_rows) return;
-        int qi = r >> 2;
-        int gh = r & 3;
+        int qi = r / GQA;
+        int gh = r - qi * GQA;
         int tok_idx = blk_base + qi;
-        int q_head = kv_head * 4 + gh;
-        size_t base_h = (size_t)tok_idx * 32 + q_head;
+        int q_head = kv_head * GQA + gh;
+        size_t base_h = (size_t)tok_idx * NUM_Q_HEADS + q_head;
         size_t soff = base_h * DRAFT_ATTN_SPLITS + split_id;
         if (ds == 0 && t == 0) {
             split_lse[soff * 2 + 0] = m_v;
@@ -436,7 +465,8 @@ __global__ void dflash_bidirectional_attn_splitk_kernel(
     store_row(r_hi, m_hi, l_hi, true);
 }
 
-__global__ void dflash_bidirectional_attn_reduce_kernel(
+template <int NUM_Q_HEADS>
+__global__ void dflash_attn_reduce_kernel(
     const float* __restrict__ split_out,
     const float* __restrict__ split_lse,
     __nv_bfloat16* __restrict__ out
@@ -445,7 +475,7 @@ __global__ void dflash_bidirectional_attn_reduce_kernel(
     int q_head = blockIdx.y;
     int d = threadIdx.x; // 0..127
 
-    size_t base_h = (size_t)tok_idx * 32 + q_head;
+    size_t base_h = (size_t)tok_idx * NUM_Q_HEADS + q_head;
     const float* lse = split_lse + base_h * DRAFT_ATTN_SPLITS * 2;
     const float* sout = split_out + base_h * DRAFT_ATTN_SPLITS * 128;
 
@@ -545,6 +575,189 @@ __global__ void dflash_topk16_exact_kernel(
         }
         if (tid == s_thr[0]) ++cur;
         __syncthreads();
+    }
+}
+
+static constexpr int DFLASH_TOPK_SPLITS = 16;
+
+// Fast 2-stage Split-V vectorized uint4 exact Top-16 kernel (16 CTAs/row -> full SM occupancy,
+// zero local-memory spill via SMEM top-16 + register threshold, warp-shuffle reduction!)
+__global__ void dflash_topk16_split_kernel(
+    const __nv_bfloat16* __restrict__ logits, // [M, vocab_size]
+    int32_t* __restrict__ partial_ids,        // [M, 16, 16]
+    float* __restrict__ partial_vals,         // [M, 16, 16]
+    int M,
+    int vocab_size
+) {
+    int s = blockIdx.x;   // 0..15
+    int row = blockIdx.y; // 0..M-1
+    if (row >= M) return;
+    int tid = threadIdx.x; // 0..127 (4 warps)
+
+    __shared__ float s_val[16][128];
+    __shared__ int32_t s_id[16][128];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+        s_val[k][tid] = -FLT_MAX;
+        s_id[k][tid] = -1;
+    }
+    float thresh = -FLT_MAX;
+
+    auto insert = [&](float v, int32_t idx) {
+        if (v > thresh || (v == thresh && idx < s_id[15][tid])) {
+            int pos = 15;
+            while (pos > 0) {
+                float pv = s_val[pos - 1][tid];
+                int32_t pi = s_id[pos - 1][tid];
+                if (v > pv || (v == pv && idx < pi)) {
+                    s_val[pos][tid] = pv;
+                    s_id[pos][tid] = pi;
+                    --pos;
+                } else {
+                    break;
+                }
+            }
+            s_val[pos][tid] = v;
+            s_id[pos][tid] = idx;
+            thresh = s_val[15][tid];
+        }
+    };
+
+    const __nv_bfloat16* row_ptr = logits + (size_t)row * vocab_size;
+    int total_v8 = vocab_size >> 3;
+    int v8_per_split = (total_v8 + DFLASH_TOPK_SPLITS - 1) / DFLASH_TOPK_SPLITS;
+    int v8_start = s * v8_per_split;
+    int v8_end = min(total_v8, v8_start + v8_per_split);
+    const uint4* src8 = reinterpret_cast<const uint4*>(row_ptr);
+
+    for (int v8 = v8_start + tid; v8 < v8_end; v8 += 128) {
+        uint4 pack = __ldg(src8 + v8);
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&pack);
+        int base = v8 << 3;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(p[j]);
+            insert(f.x, base + 2 * j);
+            insert(f.y, base + 2 * j + 1);
+        }
+    }
+    if (s == DFLASH_TOPK_SPLITS - 1) {
+        int tail = total_v8 << 3;
+        if (tail + tid < vocab_size) {
+            insert(__bfloat162float(row_ptr[tail + tid]), tail + tid);
+        }
+    }
+
+    __shared__ float w_val[4];
+    __shared__ int32_t w_id[4];
+    __shared__ int32_t w_thr[4];
+    __shared__ int32_t s_win_thr;
+    int lane = tid & 31;
+    int wid = tid >> 5;
+    int cur = 0;
+
+    for (int k = 0; k < 16; ++k) {
+        float v = (cur < 16) ? s_val[cur][tid] : -FLT_MAX;
+        int32_t id = (cur < 16) ? s_id[cur][tid] : -1;
+        int32_t th = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffff, v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffff, id, off);
+            int32_t ot = __shfl_xor_sync(0xffffffff, th, off);
+            if (ov > v || (ov == v && oi >= 0 && (id < 0 || oi < id))) {
+                v = ov; id = oi; th = ot;
+            }
+        }
+        if (lane == 0) {
+            w_val[wid] = v;
+            w_id[wid] = id;
+            w_thr[wid] = th;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = w_val[0];
+            int32_t bi = w_id[0];
+            int32_t bt = w_thr[0];
+            #pragma unroll
+            for (int w = 1; w < 4; ++w) {
+                if (w_val[w] > bv || (w_val[w] == bv && w_id[w] >= 0 && (bi < 0 || w_id[w] < bi))) {
+                    bv = w_val[w];
+                    bi = w_id[w];
+                    bt = w_thr[w];
+                }
+            }
+            size_t out_off = ((size_t)row * DFLASH_TOPK_SPLITS + s) * 16 + k;
+            partial_ids[out_off] = bi;
+            partial_vals[out_off] = bv;
+            s_win_thr = bt;
+        }
+        __syncthreads();
+        if (tid == s_win_thr) ++cur;
+    }
+}
+
+__global__ void dflash_topk16_merge_kernel(
+    const int32_t* __restrict__ partial_ids, // [M, 256]
+    const float* __restrict__ partial_vals,  // [M, 256]
+    int32_t* __restrict__ topk_ids,          // [M, 16]
+    float* __restrict__ topk_vals,           // [M, 16]
+    int M
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+    int tid = threadIdx.x; // 0..255
+    int lane = tid & 31;
+    int wid = tid >> 5;
+
+    float my_v = partial_vals[(size_t)row * 256 + tid];
+    int32_t my_i = partial_ids[(size_t)row * 256 + tid];
+
+    __shared__ float w_val[8];
+    __shared__ int32_t w_id[8];
+    __shared__ int32_t w_thr[8];
+    __shared__ int32_t s_win_thr;
+
+    for (int k = 0; k < 16; ++k) {
+        float v = my_v;
+        int32_t id = my_i;
+        int32_t th = tid;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffff, v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffff, id, off);
+            int32_t ot = __shfl_xor_sync(0xffffffff, th, off);
+            if (ov > v || (ov == v && oi >= 0 && (id < 0 || oi < id))) {
+                v = ov; id = oi; th = ot;
+            }
+        }
+        if (lane == 0) {
+            w_val[wid] = v;
+            w_id[wid] = id;
+            w_thr[wid] = th;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            float bv = w_val[0];
+            int32_t bi = w_id[0];
+            int32_t bt = w_thr[0];
+            #pragma unroll
+            for (int w = 1; w < 8; ++w) {
+                if (w_val[w] > bv || (w_val[w] == bv && w_id[w] >= 0 && (bi < 0 || w_id[w] < bi))) {
+                    bv = w_val[w];
+                    bi = w_id[w];
+                    bt = w_thr[w];
+                }
+            }
+            topk_ids[(size_t)row * 16 + k] = bi;
+            topk_vals[(size_t)row * 16 + k] = bv;
+            s_win_thr = bt;
+        }
+        __syncthreads();
+        if (tid == s_win_thr) {
+            my_v = -FLT_MAX;
+            my_i = -1;
+        }
     }
 }
 
@@ -945,11 +1158,12 @@ void launch_dflash_grouped_conv(
     const __nv_bfloat16* delta_all,
     const __nv_bfloat16* base_kernel,
     __nv_bfloat16* out,
-    int B, int block_size, int side, cudaStream_t stream
+    int B, int block_size, int side, cudaStream_t stream,
+    int hidden_size
 ) {
     if (B == 0) return;
     dflash_grouped_conv_kernel<<<B * block_size, 256, 0, stream>>>(
-        x, delta_all, base_kernel, out, B, block_size, side);
+        x, delta_all, base_kernel, out, B, block_size, side, hidden_size);
 }
 
 void launch_dflash_qk_norm_rope(
@@ -959,12 +1173,15 @@ void launch_dflash_qk_norm_rope(
     const float* rope_cos,
     const float* rope_sin,
     const int32_t* positions,
-    int N, float eps, cudaStream_t stream
+    int N, float eps, cudaStream_t stream,
+    int num_q_heads,
+    int num_kv_heads
 ) {
     if (N == 0) return;
-    dim3 grid(N, 40);
+    dim3 grid(N, num_q_heads + num_kv_heads);
     dflash_qk_norm_rope_kernel<<<grid, 64, 0, stream>>>(
-        qkv, q_norm_w, k_norm_w, rope_cos, rope_sin, positions, N, eps);
+        qkv, q_norm_w, k_norm_w, rope_cos, rope_sin, positions, N, eps,
+        num_q_heads, num_kv_heads);
 }
 
 void launch_dflash_append_ctx_kv(
@@ -977,13 +1194,14 @@ void launch_dflash_append_ctx_kv(
     const int32_t* commit_lens,
     __nv_bfloat16* draft_k_cache,
     __nv_bfloat16* draft_v_cache,
-    int total_tokens, int block_size, float eps, cudaStream_t stream
+    int total_tokens, int block_size, float eps, cudaStream_t stream,
+    int num_kv_heads
 ) {
     if (total_tokens == 0) return;
-    dim3 grid(total_tokens, 8);
+    dim3 grid(total_tokens, num_kv_heads);
     dflash_append_ctx_kv_kernel<<<grid, 64, 0, stream>>>(
         kv, k_norm_w, rope_cos, rope_sin, positions, slot_ids, commit_lens,
-        draft_k_cache, draft_v_cache, total_tokens, block_size, eps);
+        draft_k_cache, draft_v_cache, total_tokens, block_size, eps, num_kv_heads);
 }
 
 void launch_dflash_bidirectional_attn(
@@ -995,26 +1213,61 @@ void launch_dflash_bidirectional_attn(
     __nv_bfloat16* out,
     float* split_out,
     float* split_lse,
-    int B, int block_size, cudaStream_t stream
+    int B, int block_size, cudaStream_t stream,
+    int num_q_heads,
+    int num_kv_heads,
+    bool is_causal
 ) {
     if (B == 0) return;
-    dim3 g1(DRAFT_ATTN_SPLITS, 8, B);
-    dflash_bidirectional_attn_splitk_kernel<<<g1, 128, 0, stream>>>(
-        qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
-        split_out, split_lse, B, block_size);
-    dim3 g2(B * block_size, 32);
-    dflash_bidirectional_attn_reduce_kernel<<<g2, 128, 0, stream>>>(
-        split_out, split_lse, out);
+    dim3 g1(DRAFT_ATTN_SPLITS, num_kv_heads, B);
+    dim3 g2(B * block_size, num_q_heads);
+    if (num_q_heads == 32 && num_kv_heads == 8) {
+        if (is_causal) {
+            dflash_attn_splitk_kernel<32, 8, true><<<g1, 128, 0, stream>>>(
+                qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                split_out, split_lse, B, block_size);
+        } else {
+            dflash_attn_splitk_kernel<32, 8, false><<<g1, 128, 0, stream>>>(
+                qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                split_out, split_lse, B, block_size);
+        }
+        dflash_attn_reduce_kernel<32><<<g2, 128, 0, stream>>>(
+            split_out, split_lse, out);
+    } else if (num_q_heads == 16 && num_kv_heads == 2) {
+        if (is_causal) {
+            dflash_attn_splitk_kernel<16, 2, true><<<g1, 256, 0, stream>>>(
+                qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                split_out, split_lse, B, block_size);
+        } else {
+            dflash_attn_splitk_kernel<16, 2, false><<<g1, 256, 0, stream>>>(
+                qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                split_out, split_lse, B, block_size);
+        }
+        dflash_attn_reduce_kernel<16><<<g2, 128, 0, stream>>>(
+            split_out, split_lse, out);
+    } else {
+        fprintf(stderr, "[dflash] FATAL: unsupported DFlash2 head geometry (%d Q / %d KV)\n",
+                num_q_heads, num_kv_heads);
+        std::abort();
+    }
 }
 
 void launch_dflash_topk16(
     const __nv_bfloat16* logits,
     int32_t* topk_ids,
     float* topk_vals,
-    int M, int vocab_size, cudaStream_t stream
+    int M, int vocab_size, cudaStream_t stream,
+    int32_t* partial_ids,
+    float* partial_vals
 ) {
     if (M == 0) return;
-    dflash_topk16_exact_kernel<<<M, 256, 0, stream>>>(logits, topk_ids, topk_vals, M, vocab_size);
+    if (partial_ids != nullptr && partial_vals != nullptr && (vocab_size >= 4096)) {
+        dim3 g1(DFLASH_TOPK_SPLITS, M);
+        dflash_topk16_split_kernel<<<g1, 128, 0, stream>>>(logits, partial_ids, partial_vals, M, vocab_size);
+        dflash_topk16_merge_kernel<<<M, 256, 0, stream>>>(partial_ids, partial_vals, topk_ids, topk_vals, M);
+    } else {
+        dflash_topk16_exact_kernel<<<M, 256, 0, stream>>>(logits, topk_ids, topk_vals, M, vocab_size);
+    }
 }
 
 void launch_dflash_selector_walk(

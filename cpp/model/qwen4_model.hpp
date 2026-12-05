@@ -3,6 +3,7 @@
 #include "loader/qwen4_loader.hpp"
 #include "model/qwen4_config.hpp"
 #include "runtime/cuda_utils.cuh"
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -122,6 +123,7 @@ struct Qwen4Workspace {
     __nv_bfloat16* final_mixed = nullptr;  // [max_tokens, 2048]
     __nv_bfloat16* gathered_h = nullptr;   // [max_logits_rows, 2048]
     __nv_bfloat16* logits = nullptr;       // [max_logits_rows, 248320]
+    __nv_bfloat16* aux_hidden = nullptr;   // [max_tokens, 5 * 2048] optional DFlash2 aux hidden capture
 
     // Non-destructive spec verify staging (committed selectively by commit_verify!)
     __nv_bfloat16* gdn_ver_conv_out[Qwen4Config::NUM_GDN_LAYERS] = {};
@@ -184,6 +186,21 @@ public:
     Qwen4Weights weights;
     Qwen4StatePools pools;
     Qwen4Workspace ws;
+    int dflash_capture_layers[Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS] = {20, 24, 28, 32, 36};
+
+    void set_dflash_capture_layers(const int* target_layer_ids, int count) {
+        int n = std::min(count, Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS);
+        for (int i = 0; i < n; ++i) {
+            dflash_capture_layers[i] = target_layer_ids[i] + 1;
+        }
+    }
+
+    int dflash_capture_slot(int layer_idx) const {
+        for (int i = 0; i < Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS; ++i) {
+            if (dflash_capture_layers[i] == layer_idx) return i;
+        }
+        return -1;
+    }
 
     void init_context();
     void load_weights(const std::string& model_dir, const std::string& ple_offload = "auto");
@@ -193,7 +210,8 @@ public:
         int max_verify_bs,
         int max_block_size,
         size_t kv_pool_bytes,
-        int max_rope_pos = 262144);
+        int max_rope_pos = 262144,
+        bool alloc_aux_hidden = false);
 
     void reset_state_slot(int slot, cudaStream_t stream);
     void copy_state_slot(int dst_slot, int src_slot, cudaStream_t stream);
@@ -220,7 +238,8 @@ public:
         int max_blocks_per_seq,
         cudaStream_t stream,
         bool compute_logits = true,
-        const Qwen4DebugCallback* debug = nullptr);
+        const Qwen4DebugCallback* debug = nullptr,
+        bool capture_aux_hidden = false);
 
     // Decode (q_len=1, commit_inplace=true) or Speculative Verify (q_len=2..8, commit_inplace=false).
     // Returns logits [B * q_len, VOCAB].
@@ -238,7 +257,8 @@ public:
         int max_seq_len_hint,
         bool commit_inplace,
         cudaStream_t stream,
-        Qwen4ProfileStats* prof = nullptr);
+        Qwen4ProfileStats* prof = nullptr,
+        bool capture_aux_hidden = false);
 
     // Selective commit of non-destructive spec verify states (GDN replay + PLE + QSA index_k_tail).
     // 100% CUDA-graph safe!

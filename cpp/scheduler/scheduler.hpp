@@ -125,6 +125,7 @@ struct EngineConfig {
     bool explicit_block_size = false;
     bool explicit_kv_pool = false;
     bool explicit_prefix_cache = false;
+    bool explicit_draft_dir = false;
 };
 
 struct EngineMetrics {
@@ -205,7 +206,10 @@ public:
     int active_kv_block_size() const { return 16; }
     size_t active_weight_bytes() const {
         if (is_qwen4()) {
-            return qwen4.weights.vram_bytes() + (enable_qwen4_mtp_ ? qwen4_mtp.weights.arena.used() : 0);
+            size_t spec_w = enable_qwen4_dflash_
+                ? draft.total_weight_bytes()
+                : (enable_qwen4_mtp_ ? (qwen4_mtp.weights.arena.used() + qwen4_mtp.draft_lm_arena.used()) : 0);
+            return qwen4.weights.vram_bytes() + spec_w;
         }
         if (is_inkling2()) {
             return inkling2.weights.arena.used() + (enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0);
@@ -214,8 +218,10 @@ public:
     }
     size_t active_kv_cache_bytes() const {
         if (is_qwen4()) {
-            return qwen4.pools.kv_arena.used() + qwen4.pools.state_arena.used() +
-                   (enable_qwen4_mtp_ ? (qwen4_mtp.pools.kv_arena.used() + qwen4_mtp.pools.state_arena.used()) : 0);
+            size_t spec_kv = enable_qwen4_dflash_
+                ? draft.total_kv_bytes()
+                : (enable_qwen4_mtp_ ? (qwen4_mtp.pools.kv_arena.used() + qwen4_mtp.pools.state_arena.used()) : 0);
+            return qwen4.pools.kv_arena.used() + qwen4.pools.state_arena.used() + spec_kv;
         }
         if (is_inkling2()) {
             return inkling2.pools.kv_arena.used() + inkling2.pools.state_arena.used() +
@@ -238,7 +244,10 @@ public:
         return target.weights.backend ? target.weights.backend->description() : "unknown";
     }
     std::string spec_algorithm_name() const {
-        if (is_qwen4()) return enable_qwen4_mtp_ ? "QWEN4_MTP" : "NONE";
+        if (is_qwen4()) {
+            if (enable_qwen4_dflash_) return "DFLASH";
+            return enable_qwen4_mtp_ ? "QWEN4_MTP" : "NONE";
+        }
         if (is_inkling2()) return enable_inkling2_mtp_ ? "DSPARK" : "NONE";
         return cfg.enable_dflash ? "DFLASH" : "NONE";
     }
@@ -252,6 +261,7 @@ private:
     bool enable_inkling2_mtp_ = false;
     bool qwen4_has_mtp_ = false;
     bool enable_qwen4_mtp_ = false;
+    bool enable_qwen4_dflash_ = false;
 
     cudaStream_t active_stream() const {
         if (is_qwen4()) return qwen4.ctx.stream;
@@ -281,7 +291,8 @@ private:
     void active_copy_state_slot(int dst, int src, cudaStream_t st) {
         if (is_qwen4()) {
             qwen4.copy_state_slot(dst, src, st);
-            if (enable_qwen4_mtp_) qwen4_mtp.copy_state_slot(dst, src, st);
+            if (enable_qwen4_dflash_) draft.copy_kv_slot(dst, src, st);
+            else if (enable_qwen4_mtp_) qwen4_mtp.copy_state_slot(dst, src, st);
         } else if (is_inkling2()) {
             inkling2.copy_state_slot(dst, src, st);
             if (enable_inkling2_mtp_) inkling2_mtp.copy_state_slot(dst, src, st);

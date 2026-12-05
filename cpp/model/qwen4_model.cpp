@@ -87,7 +87,8 @@ void Qwen4Model::init_workspace_and_pools(
     int max_verify_bs,
     int max_block_size,
     size_t kv_pool_bytes,
-    int max_rope_pos
+    int max_rope_pos,
+    bool alloc_aux_hidden
 ) {
     constexpr int H = Qwen4Config::HIDDEN_SIZE;            // 2048
     constexpr int HC_H = Qwen4Config::HC_HIDDEN_SIZE;      // 8192
@@ -135,6 +136,9 @@ void Qwen4Model::init_workspace_and_pools(
     ws_bytes += (size_t)max_prefill_chunk * H * 2;
     ws_bytes += (size_t)ws.max_logits_rows * H * 2;
     ws_bytes += (size_t)ws.max_logits_rows * VOCAB * 2;
+    if (alloc_aux_hidden) {
+        ws_bytes += (size_t)max_prefill_chunk * Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS * H * 2;
+    }
     // Non-destructive verify staging
     ws_bytes += (size_t)Qwen4Config::NUM_GDN_LAYERS * ws.max_verify_tokens * (Qwen4Config::GDN_CONV_DIM * 4 + Qwen4Config::GDN_BA_DIM) * 2;
     ws_bytes += (size_t)Qwen4Config::NUM_QSA_LAYERS * ws.max_verify_tokens * Qwen4Config::INDEX_HEAD_DIM * 2;
@@ -211,6 +215,9 @@ void Qwen4Model::init_workspace_and_pools(
     ws.final_mixed = ws.arena.alloc_typed<__nv_bfloat16>((size_t)max_prefill_chunk * H);
     ws.gathered_h  = ws.arena.alloc_typed<__nv_bfloat16>((size_t)ws.max_logits_rows * H);
     ws.logits      = ws.arena.alloc_typed<__nv_bfloat16>((size_t)ws.max_logits_rows * VOCAB);
+    ws.aux_hidden  = alloc_aux_hidden
+        ? ws.arena.alloc_typed<__nv_bfloat16>((size_t)max_prefill_chunk * Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS * H)
+        : nullptr;
 
     for (int g = 0; g < Qwen4Config::NUM_GDN_LAYERS; ++g) {
         ws.gdn_ver_conv_out[g]   = ws.arena.alloc_typed<__nv_bfloat16>((size_t)ws.max_verify_tokens * Qwen4Config::GDN_CONV_DIM);
@@ -604,7 +611,8 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
     int max_blocks_per_seq,
     cudaStream_t stream,
     bool compute_logits,
-    const Qwen4DebugCallback* debug
+    const Qwen4DebugCallback* debug,
+    bool capture_aux_hidden
 ) {
     constexpr int H = Qwen4Config::HIDDEN_SIZE;
     constexpr int HC_H = Qwen4Config::HC_HIDDEN_SIZE;
@@ -638,6 +646,14 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
 
         // Attention sublayer (GDN or QSA)
         run_hc_mix(lw.attn_hc, ws.hc_hidden, ws.mixed_in, ws.hc_inj, total_T, true, stream);
+        if (capture_aux_hidden && ws.aux_hidden) {
+            int cap_slot = dflash_capture_slot(l);
+            if (cap_slot >= 0) {
+                launch_copy_aux_hidden(
+                    ws.mixed_in, ws.aux_hidden, total_T, cap_slot, stream,
+                    H, Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS);
+            }
+        }
 
         if (!lw.is_qsa) {
             int gi = Qwen4Config::gdn_idx(l);
@@ -748,7 +764,8 @@ __nv_bfloat16* Qwen4Model::forward_decode(
     int max_seq_len_hint,
     bool commit_inplace,
     cudaStream_t stream,
-    Qwen4ProfileStats* prof
+    Qwen4ProfileStats* prof,
+    bool capture_aux_hidden
 ) {
     constexpr int H = Qwen4Config::HIDDEN_SIZE;
     constexpr int HC_H = Qwen4Config::HC_HIDDEN_SIZE;
@@ -788,6 +805,14 @@ __nv_bfloat16* Qwen4Model::forward_decode(
         }
 
         run_hc_mix(lw.attn_hc, ws.hc_hidden, ws.mixed_in, ws.hc_inj, T, true, stream, prof, false, norm_done);
+        if (capture_aux_hidden && ws.aux_hidden) {
+            int cap_slot = dflash_capture_slot(l);
+            if (cap_slot >= 0) {
+                launch_copy_aux_hidden(
+                    ws.mixed_in, ws.aux_hidden, T, cap_slot, stream,
+                    H, Qwen4Config::DFLASH_NUM_CAPTURE_LAYERS);
+            }
+        }
 
         if (!lw.is_qsa) {
             int gi = Qwen4Config::gdn_idx(l);

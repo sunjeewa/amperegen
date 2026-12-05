@@ -392,6 +392,119 @@ qwen4_hc_down_inj_fused_kernel(
 }
 
 // ============================================================================
+// 5c-TC. Tensor Core Split-K HC w_down_inj [260 or 256, 8192] x X[M, 8192]^T
+//        for M = 1..8: mma.m16n8k16 computes all 16 N-rows x 8 tokens in 1 MMA!
+//        Grid: (ceil(N/16)=17, SK=8) = 136 CTAs (2 waves/SM on 70 SMs!), 256 threads!
+//        Issues all 4 uint4 weight+act loads upfront -> ~1+ TB/s, identical speed M=1..8!
+// ============================================================================
+template <int SK>
+__global__ void __launch_bounds__(256)
+qwen4_hc_down_inj_tc_kernel(
+    const __nv_bfloat16* __restrict__ x,          // [M, 8192]
+    const __nv_bfloat16* __restrict__ w_down_inj, // [260 or 256, 8192]
+    __nv_bfloat16* __restrict__ down_out,         // [M, 256]
+    __nv_bfloat16* __restrict__ inj_out,          // [M, 4] (nullable)
+    float* __restrict__ splitk_buf,               // [17 * SK * 128]
+    int32_t* __restrict__ splitk_cnt,             // [17] (zero-init, self-reset)
+    int M
+) {
+    constexpr int K_TOTAL = Qwen4Config::HC_HIDDEN_SIZE; // 8192
+    constexpr int K_SPLIT = K_TOTAL / SK;                // 1024 for SK=8
+    constexpr int K_WARP  = K_SPLIT / 8;                 // 128 for SK=8
+    constexpr int ITERS   = K_WARP / 32;                 // 4 steps of 32 cols (= 4 uint4s)
+
+    const int tile_n = blockIdx.x;
+    const int sk     = blockIdx.y;
+    const int n_base = tile_n * 16;
+    const int n_tot  = (inj_out != nullptr) ? (Qwen4Config::HC_LOWRANK + Qwen4Config::HC_COUNT)
+                                            : Qwen4Config::HC_LOWRANK;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;   // 0..7
+    const int lane = tid & 31;
+    const int g    = lane >> 2;  // 0..7
+    const int t    = lane & 3;   // 0..3
+
+    const int r_lo = n_base + g;
+    const int r_hi = r_lo + 8;
+    const uint4* w4_lo = (r_lo < n_tot) ? reinterpret_cast<const uint4*>(w_down_inj + (size_t)r_lo * K_TOTAL) : nullptr;
+    const uint4* w4_hi = (r_hi < n_tot) ? reinterpret_cast<const uint4*>(w_down_inj + (size_t)r_hi * K_TOTAL) : nullptr;
+    const uint4* x4_g  = (g < M)        ? reinterpret_cast<const uint4*>(x + (size_t)g * K_TOTAL) : nullptr;
+
+    const int kv_base = ((sk * K_SPLIT + wid * K_WARP) >> 3) + t;
+
+    uint4 wlo[ITERS], whi[ITERS], xv[ITERS];
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        int kv = kv_base + it * 4;
+        wlo[it] = w4_lo ? __ldcg(w4_lo + kv) : make_uint4(0, 0, 0, 0);
+        whi[it] = w4_hi ? __ldcg(w4_hi + kv) : make_uint4(0, 0, 0, 0);
+        xv[it]  = x4_g  ? __ldg(x4_g + kv)   : make_uint4(0, 0, 0, 0);
+    }
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                     : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                     : "r"(wlo[it].x), "r"(whi[it].x), "r"(wlo[it].y), "r"(whi[it].y), "r"(xv[it].x), "r"(xv[it].y));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                     : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+                     : "r"(wlo[it].z), "r"(whi[it].z), "r"(wlo[it].w), "r"(whi[it].w), "r"(xv[it].z), "r"(xv[it].w));
+    }
+
+    __shared__ float sRed[8][16][8];
+    sRed[wid][g][2 * t]         = c0;
+    sRed[wid][g][2 * t + 1]     = c1;
+    sRed[wid][g + 8][2 * t]     = c2;
+    sRed[wid][g + 8][2 * t + 1] = c3;
+    __syncthreads();
+
+    if (tid < 128) {
+        int r = tid >> 3;
+        int m = tid & 7;
+        float sum = sRed[0][r][m] + sRed[1][r][m] + sRed[2][r][m] + sRed[3][r][m] +
+                    sRed[4][r][m] + sRed[5][r][m] + sRed[6][r][m] + sRed[7][r][m];
+        splitk_buf[(tile_n * SK + sk) * 128 + tid] = sum;
+    }
+    __threadfence();
+    __syncthreads();
+
+    __shared__ int s_last;
+    if (tid == 0) {
+        int prev = atomicAdd(&splitk_cnt[tile_n], 1);
+        s_last = (prev == SK - 1) ? 1 : 0;
+    }
+    __syncthreads();
+
+    if (s_last) {
+        if (tid < 128) {
+            int r = tid >> 3;
+            int m = tid & 7;
+            int n = n_base + r;
+            if (m < M && n < n_tot) {
+                const volatile float* vbuf = splitk_buf + tile_n * SK * 128 + tid;
+                float tot = 0.0f;
+                #pragma unroll
+                for (int s = 0; s < SK; ++s) {
+                    tot += vbuf[s * 128];
+                }
+                if (n < Qwen4Config::HC_LOWRANK) {
+                    float v = __bfloat162float(__float2bfloat16(tot)) * (1.0f / (float)Qwen4Config::HC_COUNT);
+                    down_out[(size_t)m * Qwen4Config::HC_LOWRANK + n] = __float2bfloat16(silu_f(v));
+                } else if (inj_out != nullptr) {
+                    inj_out[(size_t)m * Qwen4Config::HC_COUNT + (n - Qwen4Config::HC_LOWRANK)] = __float2bfloat16(tot);
+                }
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            splitk_cnt[tile_n] = 0;
+        }
+    }
+}
+
+// ============================================================================
 // 5d. Fused Tensor Core HC w_up [8192, 256] + Sigmoid Mix (never materializes hc_up!)
 //     Grid: 128 CTAs (16 dims d/CTA), Block: 256 threads = 8 warps (4 streams x 2 K-halves)
 //     100% mma.m16n8k16 -> IDENTICAL speed for M=1..8, 0 SMEM bank conflicts!
@@ -1503,11 +1616,16 @@ void qwen4_hc_down_inj_fused_launch(
     int T,
     cudaStream_t stream
 ) {
-    (void)splitk_buf;
-    (void)splitk_cnt;
     if (T <= 0 || T > 8) return;
     int n_blocks = (inj_out != nullptr) ? (Qwen4Config::HC_LOWRANK + Qwen4Config::HC_COUNT)
                                         : Qwen4Config::HC_LOWRANK;
+    if (splitk_buf != nullptr && splitk_cnt != nullptr) {
+        constexpr int SK = 8;
+        dim3 grid((n_blocks + 15) / 16, SK);
+        qwen4_hc_down_inj_tc_kernel<SK><<<grid, 256, 0, stream>>>(
+            hc_normed, w_down_inj, down_out, inj_out, splitk_buf, splitk_cnt, T);
+        return;
+    }
     switch (T) {
         case 1: qwen4_hc_down_inj_fused_kernel<1><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
         case 2: qwen4_hc_down_inj_fused_kernel<2><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;

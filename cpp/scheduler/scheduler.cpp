@@ -51,9 +51,18 @@ void Scheduler::init(const EngineConfig& config) {
         }
         model_family_ = ModelFamily::QWEN4_MOE;
         qwen4_has_mtp_ = q4_probe.has_mtp;
-        enable_qwen4_mtp_ = q4_probe.has_mtp && config.enable_dflash;
-        cfg.enable_dflash = false; // Qwen4 uses native 1-layer BF16 MTP
-        if (enable_qwen4_mtp_) {
+        enable_qwen4_dflash_ = config.enable_dflash && cfg.explicit_draft_dir && !cfg.draft_dir.empty();
+        enable_qwen4_mtp_ = !enable_qwen4_dflash_ && q4_probe.has_mtp && config.enable_dflash;
+        cfg.enable_dflash = false; // Qwen4 uses enable_qwen4_dflash_ or enable_qwen4_mtp_
+        DFlash2Spec dflash_spec = DFlash2Spec::qwen4();
+        if (enable_qwen4_dflash_) {
+            dflash_spec = parse_dflash2_spec(cfg.draft_dir);
+            if (!cfg.explicit_block_size) {
+                cfg.block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, dflash_spec.block_size));
+            } else {
+                cfg.block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, cfg.block_size));
+            }
+        } else if (enable_qwen4_mtp_) {
             if (!cfg.explicit_block_size) {
                 cfg.block_size = Qwen4Config::MTP_DEFAULT_BLOCK_SIZE; // 4 (1 anchor + 3 drafts)
             } else {
@@ -91,19 +100,28 @@ void Scheduler::init(const EngineConfig& config) {
                                    (size_t)Qwen4Config::GDN_CONV_DIM * 3 * 2);
             size_t ple_qsa_per_slot = (size_t)Qwen4Config::NUM_QSA_LAYERS * 3 * 128 * 2 +
                                       (size_t)Qwen4Config::PLE_CONV_STATE_LEN * Qwen4Config::HC_HIDDEN_SIZE * 2;
-            size_t mtp_per_slot = enable_qwen4_mtp_
-                ? ((size_t)3 * 128 * 2 + (size_t)Qwen4Config::HC_HIDDEN_SIZE * 2)
-                : 0;
+            size_t spec_per_slot = 0;
+            if (enable_qwen4_dflash_) {
+                spec_per_slot = (size_t)dflash_spec.num_layers * 2 *
+                                dflash_spec.sliding_window * dflash_spec.num_kv_heads * dflash_spec.head_dim * 2;
+            } else if (enable_qwen4_mtp_) {
+                spec_per_slot = (size_t)3 * 128 * 2 + (size_t)Qwen4Config::HC_HIDDEN_SIZE * 2;
+            }
             size_t logits_per_slot = (size_t)Qwen4Config::VOCAB_SIZE * 2;
-            size_t bytes_per_slot = gdn_per_slot + ple_qsa_per_slot + mtp_per_slot + logits_per_slot;
+            size_t bytes_per_slot = gdn_per_slot + ple_qsa_per_slot + spec_per_slot + logits_per_slot;
 
             size_t ws_est = (size_t)cfg.chunked_prefill_size * 460000ULL +
                             (size_t)cfg.max_running_requests * std::max(1, cfg.block_size) * 3200000ULL +
                             (256ULL * 1024 * 1024);
-            size_t mtp_fixed = enable_qwen4_mtp_ ? (2048ULL * 1024 * 1024) : 0;
+            size_t spec_fixed = 0;
+            if (enable_qwen4_dflash_) {
+                spec_fixed = (cfg.draft_fp8 ? 1400ULL : 1700ULL) * 1024 * 1024;
+            } else if (enable_qwen4_mtp_) {
+                spec_fixed = 2048ULL * 1024 * 1024;
+            }
             size_t headroom_b = ultra_compact ? (768ULL * 1024 * 1024)
                               : (compact_vram ? (1024ULL * 1024 * 1024) : (1280ULL * 1024 * 1024));
-            size_t base_fixed = ws_est + mtp_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t base_fixed = ws_est + spec_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
 
             if ((!cfg.explicit_kv_pool && (compact_vram || cfg.kv_pool_bytes > avail_pools)) || cfg.kv_pool_bytes == 0) {
@@ -139,7 +157,8 @@ void Scheduler::init(const EngineConfig& config) {
         int max_slots = active_slots + cfg.prefix_cache_slots;
         int rope_max_pos = std::max(262144, cfg.context_length + 1024);
 
-        // Share --kv-pool-gb across 10 target QSA layers + 1 MTP QSA layer (11 total)
+        // Share --kv-pool-gb across 10 target QSA layers + 1 MTP QSA layer (11 total) when using MTP;
+        // DFlash2 uses its own sliding-window ring buffer so target gets 100% of kv_pool_bytes!
         size_t target_kv_bytes = enable_qwen4_mtp_ ? (cfg.kv_pool_bytes * 10 / 11) : cfg.kv_pool_bytes;
         qwen4.init_workspace_and_pools(
             cfg.chunked_prefill_size,
@@ -147,9 +166,18 @@ void Scheduler::init(const EngineConfig& config) {
             cfg.max_running_requests,
             std::max(1, cfg.block_size),
             target_kv_bytes,
-            rope_max_pos);
+            rope_max_pos,
+            /*alloc_aux_hidden=*/enable_qwen4_dflash_);
 
-        if (enable_qwen4_mtp_) {
+        if (enable_qwen4_dflash_) {
+            draft.init_for_qwen4(
+                cfg.draft_dir, qwen4, cfg.draft_fp8, cfg.fp8_lm_draft,
+                max_slots, cfg.max_running_requests, cfg.block_size,
+                rope_max_pos, qwen4.ctx.stream);
+            qwen4.set_dflash_capture_layers(
+                draft.weights.spec.target_layer_ids,
+                draft.weights.spec.num_capture_layers);
+        } else if (enable_qwen4_mtp_) {
             qwen4_mtp.init(
                 cfg.model_dir, qwen4, max_slots, cfg.max_running_requests,
                 cfg.block_size, cfg.chunked_prefill_size, qwen4.ctx.stream);
@@ -450,6 +478,7 @@ void Scheduler::stop() {
     checkpoints_.clear();
 
     if (is_qwen4()) {
+        if (enable_qwen4_dflash_) draft.destroy();
         if (enable_qwen4_mtp_) qwen4_mtp.destroy();
         qwen4.destroy();
     } else if (is_inkling2()) {
@@ -1012,12 +1041,32 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
     if (is_qwen4()) {
+        int aux_lo = chunk;
+        if (enable_qwen4_dflash_) {
+            int win = draft.weights.spec.sliding_window;
+            if (off + chunk > prompt_len - win) {
+                aux_lo = std::min(aux_lo, std::max(0, (prompt_len - win) - off));
+            }
+            if (want_sys_ckpt && off + chunk > req->sys_prefix_len - win) {
+                aux_lo = std::min(aux_lo, std::max(0, (req->sys_prefix_len - win) - off));
+            }
+        }
+        bool need_aux = enable_qwen4_dflash_ && (aux_lo < chunk);
         qwen4.forward_prefill(
             d_tok_, d_pos_, d_slots_, d_bt_, d_sslots_, d_cu_, d_kvlen_,
             d_last_idx_, nullptr,
             1, chunk, chunk, off + chunk, max_blocks_per_seq_, st,
-            /*compute_logits=*/is_last, nullptr);
-        if (enable_qwen4_mtp_) {
+            /*compute_logits=*/is_last, nullptr, /*capture_aux_hidden=*/need_aux);
+        if (need_aux) {
+            int n_mat = chunk - aux_lo;
+            int32_t* h_cs = h_meta_ + chunk;
+            for (int i = 0; i < n_mat; ++i) h_cs[i] = sslot;
+            CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, h_cs, (size_t)n_mat * 4, cudaMemcpyHostToDevice, st));
+            draft.materialize_context_kv(
+                qwen4,
+                qwen4.ws.aux_hidden + (size_t)aux_lo * draft.weights.spec.fc_in_dim(),
+                d_pos_ + aux_lo, d_ctx_slots_, n_mat, st);
+        } else if (enable_qwen4_mtp_) {
             qwen4_mtp.materialize_prefill(
                 qwen4, d_tok_, qwen4.ws.hc_hidden,
                 req->kv_blocks.data(), d_bt_, d_sslots_,
@@ -1166,8 +1215,10 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         if (!r->sampling.is_greedy()) { all_greedy = false; break; }
     }
 
-    // Use Qwen4 MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) speculative decoding when enabled!
-    bool run_spec = is_qwen4() ? enable_qwen4_mtp_ : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash);
+    // Use Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) speculative decoding when enabled!
+    bool run_spec = is_qwen4()
+        ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
+        : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash);
     int q_len = run_spec ? cfg.block_size : 1;
 
     // Ensure KV blocks for q_len tokens for every request in batch
@@ -1255,7 +1306,34 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         }
 
         auto enqueue_spec = [&]() {
-            if (is_qwen4()) {
+            if (is_qwen4() && enable_qwen4_dflash_) {
+                draft.propose_candidates(
+                    qwen4, d_anchor_, d_prefix_len_, d_sslots_,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_ids_, d_draft_pos_, d_candidates_,
+                    B, q_len, st);
+                qwen4.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_sslots_, d_kvlen_,
+                    B, q_len, max_blocks_per_seq_, q4_seq_hint,
+                    /*commit_inplace=*/false, st, nullptr, /*capture_aux_hidden=*/true);
+                if (all_greedy) {
+                    launch_argmax(qwen4.ws.logits, d_top1_, B * q_len, Qwen4Config::VOCAB_SIZE, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        B, q_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        qwen4.ws.logits, d_candidates_, draft.ws.topk_ids, draft.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        B, q_len, Qwen4Config::VOCAB_SIZE, st);
+                }
+                qwen4.commit_verify(d_sslots_, d_prefix_len_, d_commit_, B, q_len, st);
+                draft.materialize_context_kv(
+                    qwen4, qwen4.ws.aux_hidden, d_draft_pos_, d_ctx_slots_, B * q_len, st, d_commit_, q_len);
+            } else if (is_qwen4()) {
                 qwen4_mtp.propose_candidates(
                     qwen4, d_anchor_, d_prefix_len_, d_sslots_,
                     d_bt_, max_blocks_per_seq_, q4_seq_hint,

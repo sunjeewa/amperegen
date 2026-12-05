@@ -97,4 +97,67 @@ struct DFlash2Config {
     static constexpr float RMS_EPS = 1e-6f;
 };
 
+// Runtime-parameterized DFlash2 draft model specification (supports Qwen3.8 H=5120 & Qwen4 H=2048).
+struct DFlash2Spec {
+    static constexpr int MAX_LAYERS = 8;
+    static constexpr int MAX_CAPTURE_LAYERS = 8;
+
+    int num_layers = 5;
+    int hidden_size = 5120;
+    int intermediate_size = 17408;
+    int num_q_heads = 32;
+    int num_kv_heads = 8;
+    int head_dim = 128;
+    int sliding_window = 2048;
+    int vocab_size = 248320;
+    int block_size = 8;
+    int mask_token_id = 248070;
+    int selector_rank = 256;
+    int selector_top_k = 16;
+    int conv_group_size = 16;
+    int conv_taps = 2;
+    bool is_causal = false;
+    float rope_theta = 10000000.0f;
+    float rms_eps = 1e-6f;
+    int num_capture_layers = 5;
+    int target_layer_ids[MAX_CAPTURE_LAYERS] = {5, 19, 33, 47, 61, 0, 0, 0};
+
+    int gqa_ratio() const { return num_q_heads / num_kv_heads; }
+    int q_dim() const { return num_q_heads * head_dim; }
+    int kv_dim() const { return num_kv_heads * head_dim; }
+    int qkv_dim() const { return q_dim() + 2 * kv_dim(); }
+    int conv_num_groups() const { return hidden_size / conv_group_size; }
+    int conv_proj_out() const { return 2 * conv_taps * conv_num_groups(); }
+    int fc_in_dim() const { return num_capture_layers * hidden_size; }
+
+    static DFlash2Spec qwen35() {
+        return DFlash2Spec{};
+    }
+
+    static DFlash2Spec qwen4() {
+        DFlash2Spec s;
+        s.num_layers = 5;
+        s.hidden_size = 2048;
+        s.intermediate_size = 6144;
+        s.num_q_heads = 16;
+        s.num_kv_heads = 2;
+        s.head_dim = 128;
+        s.sliding_window = 2048;
+        s.vocab_size = 248320;
+        s.block_size = 8;
+        s.mask_token_id = 248077;
+        s.selector_rank = 256;
+        s.selector_top_k = 16;
+        s.conv_group_size = 16;
+        s.conv_taps = 2;
+        s.is_causal = true;
+        s.rope_theta = 10000000.0f;
+        s.rms_eps = 1e-6f;
+        s.num_capture_layers = 5;
+        const int ids[5] = {19, 23, 27, 31, 35};
+        for (int i = 0; i < 5; ++i) s.target_layer_ids[i] = ids[i];
+        return s;
+    }
+};
+
 } // namespace amperegen
