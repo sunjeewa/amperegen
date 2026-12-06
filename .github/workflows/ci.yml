@@ -8,29 +8,24 @@ on:
 
 jobs:
   cpu-tests:
-    name: CPU Unit Tests
+    name: CPU Unit Tests (GoogleTest)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install native tokenizer deps (PCRE2 & utf8proc)
+      - name: Install build & test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pkg-config libpcre2-dev libutf8proc-dev
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev libgtest-dev
 
-      - name: Build and run C++ unit tests
+      - name: Configure, build, and run CPU GoogleTest suites
         run: |
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Icpp tests/test_tool_parser.cpp -o /tmp/amperegen_unit_tests
-          /tmp/amperegen_unit_tests
-
-          g++ -std=c++20 -O2 -Wall -Wextra -Werror -Icpp tests/test_bpe_detokenizer.cpp -o /tmp/amperegen_bpe_detok_tests
-          /tmp/amperegen_bpe_detok_tests
-
-          g++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Icpp -isystem third_party \
-            cpp/server/tokenizer.cpp tests/test_native_tokenizer.cpp \
-            $(pkg-config --libs libpcre2-8 libutf8proc) \
-            -o /tmp/amperegen_tokenizer_tests
-          /tmp/amperegen_tokenizer_tests
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAMPEREGEN_CPU_ONLY=ON
+          ninja -C build
+          ctest --test-dir build --output-on-failure -V
 
       - name: Check helper benchmark/reference script syntax
         run: python3 -m py_compile ref/torch_ref.py tools/*.py
@@ -46,19 +41,18 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev libgtest-dev
 
       - name: Configure & Build (portable x86-64-v3, sm_80)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DAMPEREGEN_PORTABLE=ON
-          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests
+          ninja -C build
 
-      - name: Run CPU unit tests & verify binary linkage
+      - name: Run CPU GoogleTest suites & verify binary linkage
         run: |
-          ./build/amperegen_unit_tests
-          ./build/amperegen_bpe_detok_tests
-          ./build/amperegen_tokenizer_tests
+          ctest --test-dir build --output-on-failure -LE gpu
           ./build/amperegen --list-weight-backends
           ldd ./build/amperegen

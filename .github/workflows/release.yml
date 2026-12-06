@@ -37,20 +37,18 @@ jobs:
       - name: Install build dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev libgtest-dev
 
       - name: Configure & Build (portable x86-64-v3, sm_80)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DAMPEREGEN_PORTABLE=ON
-          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests
+          ninja -C build
 
-      - name: Run CPU unit tests
-        run: |
-          ./build/amperegen_unit_tests
-          ./build/amperegen_bpe_detok_tests
-          ./build/amperegen_tokenizer_tests
+      - name: Run CPU GoogleTest suites
+        run: ctest --test-dir build --output-on-failure -LE gpu
 
       - name: Package release archive
         run: |

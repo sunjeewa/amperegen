@@ -16,3 +16,6 @@ Vendored under `third_party/nlohmann/` (Copyright Niels Lohmann, MIT License,
 
 ## PCRE2 (BSD-3-Clause) & utf8proc (MIT)
 Linked dynamically at runtime for Unicode regex pre-tokenization (`libpcre2-8`) and Unicode normalization (`libutf8proc`).
+
+## GoogleTest (BSD-3-Clause)
+Used strictly for unit test binaries when `AMPEREGEN_BUILD_TESTS=ON` (not linked into the `amperegen` server or `amperegen_test` binaries); resolved via system `GTest` or fetched automatically from [google/googletest](https://github.com/google/googletest) via CMake `FetchContent`.

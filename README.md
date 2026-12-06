@@ -60,11 +60,19 @@ Quick sizing guide:
 
 ## Build
 
-By default, CMake auto-detects the local GPU architecture (`CMAKE_CUDA_ARCHITECTURES=native`):
+By default, CMake auto-detects the local GPU architecture (`CMAKE_CUDA_ARCHITECTURES=native`) and builds all server, test, and GoogleTest targets (using system GTest if installed, or fetching `googletest v1.17.0` automatically via `FetchContent`; pass `-DAMPEREGEN_BUILD_TESTS=OFF` to skip tests):
 
 ```bash
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests
+ninja -C build
+```
+
+For CPU-only unit tests (no CUDA toolkit required):
+
+```bash
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAMPEREGEN_CPU_ONLY=ON
+ninja -C build
+ctest --test-dir build --output-on-failure
 ```
 
 To target a specific GPU (for example RTX 5090 `sm_120`, or a multi-arch binary):
@@ -89,7 +97,7 @@ export CC=/usr/bin/gcc-15 CXX=/usr/bin/g++-15 CUDACXX=/usr/local/cuda/bin/nvcc
 export NVCC_PREPEND_FLAGS="-allow-unsupported-compiler -ccbin /usr/bin/g++-15 -D_GLIBCXX_DO_NOT_USE_BUILTIN_TRAITS -D__cpp_structured_bindings=201606L"
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-ninja -C build amperegen amperegen_test amperegen_bpe_detok_tests amperegen_tokenizer_tests
+ninja -C build
 ```
 
 </details>
@@ -149,12 +157,18 @@ sudo restorecon -v /path/to/amperegen/build/amperegen
 ## Tests & Benchmarks
 
 ```bash
-# CPU-only unit tests (tool parser, BPE detokenizer, native tokenizer + minja)
-./build/amperegen_unit_tests
-./build/amperegen_bpe_detok_tests
-./build/amperegen_tokenizer_tests
+# Run all GoogleTest unit suites (CPU + synthetic GPU kernels & weight plugins) via CTest
+ctest --test-dir build --output-on-failure
 
-# GPU self-tests for all compiled weight plugins
+# Or filter strictly by label:
+ctest --test-dir build --output-on-failure -L cpu   # tool parser, BPE detokenizer, tokenizer + minja, JSON, safetensors
+ctest --test-dir build --output-on-failure -L gpu   # GPU discovery, GpuArena, FP8/INT4 plugin self-tests, BF16 TC GEMM
+
+# Individual binaries also support GoogleTest flags (e.g. --gtest_filter=...) and CLI utilities:
+./build/amperegen_bpe_detok_tests /path/to/tokenizer.json /path/to/tokenizer_config.json
+./build/amperegen_tokenizer_tests --parity /path/to/model_dir
+
+# Standalone GPU self-tests for all compiled weight plugins
 ./build/amperegen_test --test-weights
 
 # Verify Qwen4-35B-A3B-NVFP4 forward, native MTP, DFlash2 exact greedy parity, and prefill profile
