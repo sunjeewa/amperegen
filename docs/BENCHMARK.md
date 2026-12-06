@@ -4,62 +4,63 @@ Measured end-to-end over live OpenAI HTTP/SSE on an **NVIDIA CMP 170HX 64GB** (G
 
 ---
 
-## 1. Qwen4-35B-A3B-NVFP4 (DFlash2 `b=8` & Native MTP `b=4`) vs SGLang Day-0 (`sm_80`)
+## 1. Qwen4-35B-A3B-NVFP4 + DFlash2 (`b=8`) vs SGLang v1 (`sm_80`)
 
-Measured with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** (NVIDIA ModelOpt NVFP4) checkpoint and pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
+Measured apples-to-apples with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** target, exact same **`RadixArk/Qwen4-35B-A3B-Dflash2`** (`b=8`) draft, same **CMP 170HX 64GB (210W)**, and same pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
 
-- **Speculative Drafter Comparison:** `amperegen` is shown in both its single-checkpoint **Native MTP (`b=4`)** mode (identical drafter to SGLang Day-0) and with external **`RadixArk/Qwen4-35B-A3B-Dflash2` (`b=8`)** + the optimized `sm_80` grouped NVFP4 / union-bitmask QSA prefill (`--chunked-prefill-size 8192`). Cold prefill speed is independent of the speculative drafter.
-- **Note on SGLang `Qwen4-35B-A3B-FP8` on `sm_80`:** Unsupported on Ampere. Default Triton FP8 MoE fails with `ValueError: type fp8e4nv not supported in this architecture`, and `--moe-runner-backend marlin` crashes in `Fp8MoEMethod` (`AttributeError: 'NoneType' object has no attribute 'runner_backend'`).
-- **Note on SGLang `Qwen4-35B-A3B-NVFP4` on `sm_80`:** Runs with `--moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled`, plus a 1-line local switch in `qwen_sparse_attn_backend.py` to enable SGLang's native `sparse_gqa_packed_decode_triton` kernel (working around an `sm_80` MLIR crash in vendored CuTe `FlashAttentionForwardSm80` `pack_gqa.py` when FA2 wheels are unavailable). SGLang was pre-warmed across Triton prefill and prefix-cache paths prior to timing so zero JIT latency affected TTFT.
+- **Note on SGLang v1.0 & `sm_80`:** Tagged `sglang v1.0.0` (and `main`) only register `qwen4_exp` and fail with `KeyError: 'qwen4_moe'`. SGLang's **`qwen4` branch** (`b69214f3`, built on the exact `v1.0.0` stack: `torch 2.14.1`, `flashinfer 0.7.4`, `sglang-kernel 0.4.11`) supports `qwen4_moe` + `dflash_worker_v2`. On `sm_80`, it runs with `--moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled --mem-fraction-static 0.85 --disable-radix-cache` plus two minimal `sm_80` compatibility patches (uint8 FP8 pinned-PLE decode in `qwen4_exp.py` and the 1-line `sparse_gqa_packed_decode_triton` fallback in `qwen_sparse_attn_backend.py`). SGLang was pre-warmed prior to timing; for fairness, `pp4K` and `pp16K` below report SGLang's warm non-JIT trials (`400.6 ms` and `1,646.8 ms`).
+- **Built-in MTP (`b=4`) reference:** Without an external draft checkpoint, `amperegen`'s built-in 1-layer QSA+MoE MTP (`b=4`) achieves **266.0 mean / 264.2 geomean / 331.6 peak tok/s** (**1.49× faster** than SGLang Day-0's **177.9 mean / 177.1 geomean / 198.0 peak tok/s** on the same MTP `b=4`).
 
-### 1a. Summary & Resource Efficiency
+### 1a. Apples-to-Apples Summary (`DFlash2 b=8` vs `DFlash2 b=8`)
 
-| Metric | SGLang Day-0 (NVFP4 Marlin, MTP `b=4`) | `amperegen` Native MTP (`b=4`) | **`amperegen` DFlash2 (`b=8`, `c8192`)** | Best vs SGLang |
-|---|---:|---:|---:|---:|
-| **Out-of-the-box `sm_80` support** | FP8 blocked; NVFP4 needs Marlin flags + 1-line QSA patch + ~9 min JIT | **Works out-of-the-box** (zero Python, zero JIT) | **Works out-of-the-box** (zero Python, zero JIT) | — |
-| **Warm startup to `/health`** | `96–102 s` | **`15.85 s`** | **`~18 s`** | **~5.5–6.1× faster** |
-| **Usable KV Cache Pool (~52–59 GB)** | `615,680` tokens (BF16) | `2,153,216` tokens | **`2,368,544` tokens** (FP8 + compressed idx K) | **3.85× larger** |
-| **Cold Prefill (`pp512` / `pp4K` / `pp8K`)** | `3,083` / `10,142` / `10,485 tok/s` | — *(pre-opt: `1,682–5,453`)* | **`7,376`* / `11,350` / `11,186 tok/s`** | **2.39× / 1.12× / 1.07×** |
-| **6-Domain Mean / Geomean Decode (`tg=256`)** | `177.9` / `177.1 tok/s` (`τ=2.41`) | `266.0` / `264.2 tok/s` (`τ=2.42`) | **`340.0` / `316.1 tok/s`** (`τ=3.65`) | **1.91× (1.49× MTP)** |
-| **Peak Decode (`math` / `rag_qa_4k`)** | `198.0` / `178.7 tok/s` | `331.6` / `278.4 tok/s` | **`550.3`* / `494.6 tok/s`** | **2.78× / 2.77× faster** |
-| **32K-Context Decode (`pp32K_tg128`)** | `197.2 tok/s` | `303.4 tok/s` | **`302.0–332.4 tok/s`** | **1.53–1.69× faster** |
-| **8K Multi-Turn Warm Prefix TTFT** | `974.6 ms` (`0.97×`, 0 cached) | `337.4 ms` (`5.39×`) | **`101.7–102.0 ms`** (`88.2K` eff tok/s, **8.3×**) | **9.58× lower TTFT** |
-| **Serving Concurrency (`C=4` / `C=8` agg)** | `450.9` / **`623.8 tok/s`** | `293.4` / `349.7 tok/s` | **`559.0`** / `554.2* tok/s` | **`C=4` 1.24× faster** |
+| Metric | SGLang v1 (`qwen4`, DFlash2 `b=8`) | **`amperegen` (`DFlash2 b=8`, `c8192`)** | `amperegen` vs SGLang |
+|---|---:|---:|---:|
+| **Out-of-the-box `sm_80` support** | Needs `qwen4` branch + 2 `sm_80` patches + ~12 min cold JIT | **Works out-of-the-box** (zero Python, zero JIT) | — |
+| **Warm startup to `/health`** | `120 s` | **`~18 s`** | **6.7× faster** |
+| **Usable KV Cache Pool** | `803,456` tokens (BF16 @ 85% VRAM) | **`2,368,544` tokens** (FP8 + compressed idx K) | **2.95× larger** |
+| **Speculative Step Latency (`b=8`)** | `15.7–17.1 ms/step` | **`10.1–11.1 ms/step`** | **1.55× faster/step** |
+| **Cold Prefill (`pp512` / `pp4K` / `pp8K`)** | `3,417` / `10,369`* / `10,817 tok/s` | **`7,376`† / `11,350` / `11,186 tok/s`** | **2.16× / 1.09× / 1.03×** |
+| **6-Domain Mean / Geomean Decode (`tg=256`)** | `251.0` / `238.6 tok/s` | **`340.0` / `316.1 tok/s`** (`τ=3.65`) | **1.35× mean / 1.32× geo** |
+| **Peak Decode (`math` / `rag_qa_4k`)** | `381.3` / `343.6 tok/s` | **`550.3`† / `494.6 tok/s`** | **1.44× / 1.44× faster** |
+| **32K-Context Decode (`pp32K_tg128`)** | `191.7 tok/s` | **`302.0–332.4 tok/s`** | **1.58–1.73× faster** |
+| **8K Multi-Turn Warm Prefix TTFT** | `940.7 ms` (`--disable-radix-cache`) | **`101.7–102.0 ms`** (`88.2K` eff PP, **8.3×**) | **9.22× lower TTFT** |
+| **Serving Concurrency (`C=4` / `C=8` agg)** | `525.7` / **`697.6 tok/s`** | **`559.0`** / `554.2`† `tok/s` | **`C=4` 1.06×** / SGLang `C=8` 1.26× |
 
-*\*`c4096` run recorded `7,376 tok/s` (`64.1 ms`) on `pp512`, `550.3 tok/s` on `math`, `332.4 tok/s` on `pp32K`, `101.7 ms` warm TTFT, and `554.2 tok/s` at `C=8`; `c8192` recorded `7,165` (`66.5 ms`), `545.1`, `302.0`, `102.0 ms`, and `542.1 tok/s` respectively.*
+*\*SGLang warm non-JIT trial on `pp4K` (`400.6 ms`) and `pp16K` (`1,646.8 ms`); raw 2-run averages including mid-run Triton specialization were `6,224 tok/s` (`1,196 ms`) and `9,047 tok/s` (`1,832 ms`).*
+*†`c4096` run recorded `7,376 tok/s` (`64.1 ms`) on `pp512`, `550.3 tok/s` on `math`, `332.4 tok/s` on `pp32K`, `101.7 ms` warm TTFT, and `554.2 tok/s` at `C=8`; `c8192` recorded `7,165` (`66.5 ms`), `545.1`, `302.0`, `102.0 ms`, and `542.1 tok/s` respectively.*
 
 ### 1b. Context-Depth Sweep (Cold Prefill + Decode, `tg=128`, 2 runs/depth)
 
-| Case | SGLang PP (TTFT) | **`amperegen` `c8192` PP (TTFT)** | PP Speedup | SGLang Decode | `amperegen` MTP `b=4` | **`amperegen` DFlash2 `b=8`** |
+| Case | SGLang v1 PP (TTFT) | **`amperegen` `c8192` PP (TTFT)** | PP Speedup | SGLang v1 DFlash2 TG | **`amperegen` DFlash2 TG** | TG Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `pp512_tg128` | `3,083` (`154 ms`) | **`7,165`** (`66.5 ms`; `7,376` @ `c4096`) | **2.32–2.39×** | `177.0 tok/s` | `277.8 tok/s` | **`367.6–376.0 tok/s`** |
-| `pp4K_tg128` | `10,142` (`409 ms`) | **`11,350`** (`365.5 ms`) | **1.12×** | `168.2 tok/s` | `265.0 tok/s` | **`319.0–349.9 tok/s`** |
-| `pp8K_tg128` | `10,485` (`779 ms`) | **`11,186`** (`729.9 ms`) | **1.07×** | `173.3 tok/s` | **`284.6 tok/s`** | `268.3–270.7 tok/s` |
-| `pp16K_tg128` | `9,494` (`1,728 ms`) | **`10,189`** (`1,610 ms`) | **1.07×** | `181.3 tok/s` | `280.6 tok/s` | **`259.0–286.4 tok/s`** |
-| `pp32K_tg128` | **`9,680`** (`3,401 ms`) | `9,463` (`3,479 ms`) | `0.98×` | `197.2 tok/s` | `303.4 tok/s` | **`302.0–332.4 tok/s`** |
+| `pp512_tg128` | `3,417` (`138.5 ms`) | **`7,165`** (`66.5 ms`; `7,376` @ `c4096`) | **2.10–2.16×** | `308.8 tok/s` | **`367.6–376.0 tok/s`** | **1.19–1.22×** |
+| `pp4K_tg128` | `10,369`* (`400.6 ms`) | **`11,350`** (`365.5 ms`) | **1.09×** | `245.5 tok/s` | **`319.0–349.9 tok/s`** | **1.30–1.43×** |
+| `pp8K_tg128` | `10,817` (`754.9 ms`) | **`11,186`** (`729.9 ms`) | **1.03×** | `192.3 tok/s` | **`268.3–270.7 tok/s`** | **1.39–1.41×** |
+| `pp16K_tg128` | `9,964`* (`1,647 ms`) | **`10,189`** (`1,610 ms`) | **1.02×** | `173.6 tok/s` | **`259.0–286.4 tok/s`** | **1.49–1.65×** |
+| `pp32K_tg128` | **`9,969`** (`3,303 ms`) | `9,463` (`3,479 ms`) | `0.95×` | `191.7 tok/s` | **`302.0–332.4 tok/s`** | **1.58–1.73×** |
 
 ### 1c. 6-Domain Speculative Decode Mix (`tg=256`, `temperature=0.0`)
 
-| Domain | SGLang MTP `b=4` (`τ`) | `amperegen` MTP `b=4` (`τ`) | **`amperegen` DFlash2 `b=8` (`τ`)** | DFlash2 TTFT | Speedup vs SGLang |
+| Domain | SGLang v1 DFlash2 `b=8` | **`amperegen` DFlash2 `b=8` (`τ`)** | Speedup (DFlash2) | `amperegen` MTP `b=4` (`τ`) | `amperegen` TTFT |
 |---|---:|---:|---:|---:|---:|
-| `code` | `183.2 tok/s` (`2.25`) | `253.2 tok/s` (`2.27`) | **`275.6 tok/s`** (`2.88`) | `29.5 ms` | **1.50×** |
-| `math` | `198.0 tok/s` (`2.38`) | `331.6 tok/s` (`2.93`) | **`545.1 tok/s`** (`5.69`) | `35.9 ms` | **2.75×** |
-| `json` | `177.6 tok/s` (`2.45`) | `249.7 tok/s` (`2.25`) | **`264.7 tok/s`** (`2.77`) | `31.7 ms` | **1.49×** |
-| `reasoning` | `186.6 tok/s` (`2.75`) | `237.0 tok/s` (`2.13`) | **`276.8 tok/s`** (`2.91`) | `30.4 ms` | **1.48×** |
-| `prose` | `143.4 tok/s` (`1.82`) | **`245.8 tok/s`** (`2.20`) | `183.3 tok/s` (`1.92`) | `30.2 ms` | **1.28×** |
-| `rag_qa_4k` | `178.7 tok/s` (`2.83`) | `278.4 tok/s` (`2.71`) | **`494.6 tok/s`** (`5.71`) | `369.3 ms` | **2.77×** |
-| **Mean / Geomean** | `177.9` / `177.1 tok/s` (`2.41`) | `266.0` / `264.2 tok/s` (`2.42`) | **`340.0` / `316.1 tok/s`** (`3.65`) | **`87.8 ms`** | **1.91× (1.78× geo)** |
+| `code` | `192.2 tok/s` | **`275.6 tok/s`** (`2.88`) | **1.43×** | `253.2` (`2.27`) | `29.5 ms` |
+| `math` | `381.3 tok/s` | **`545.1 tok/s`** (`5.69`) | **1.43×** | `331.6` (`2.93`) | `35.9 ms` |
+| `json` | `208.0 tok/s` | **`264.7 tok/s`** (`2.77`) | **1.27×** | `249.7` (`2.25`) | `31.7 ms` |
+| `reasoning` | `222.3 tok/s` | **`276.8 tok/s`** (`2.91`) | **1.24×** | `237.0` (`2.13`) | `30.4 ms` |
+| `prose` | `158.3 tok/s` | **`183.3 tok/s`** (`1.92`) | **1.16×** | `245.8` (`2.20`) | `30.2 ms` |
+| `rag_qa_4k` | `343.6 tok/s` | **`494.6 tok/s`** (`5.71`, 280/280 ch parity) | **1.44×** | `278.4` (`2.71`) | `369.3 ms` |
+| **Mean / Geomean** | `251.0` / `238.6 tok/s` | **`340.0` / `316.1 tok/s`** (`3.65`) | **1.35× / 1.32×** | `266.0` / `264.2` | **`87.8 ms`** |
 
 ### 1d. Serving Concurrency (`ISL ~1K`, `OSL=256`, unique prompts) & 8K Prefix Cache
 
-| Workload | SGLang (`user TG` / `agg TG`) | **`amperegen` DFlash2 `b=8` `c8192` (`user` / `agg`)** | Winner |
+| Workload | SGLang v1 DFlash2 (`user` / `agg`) | **`amperegen` DFlash2 `c8192` (`user` / `agg`)** | Winner |
 |---|---:|---:|---|
-| `C=1` | `175.8` / `158.6 tok/s` | **`460.5` / `384.4 tok/s`** (`110 ms` TTFT) | `amperegen` **2.62× user / 2.42× agg** |
-| `C=2` | `168.6` / `286.7 tok/s` | **`271.7` / `438.0 tok/s`** (`166 ms` TTFT p50) | `amperegen` **1.61× user / 1.53× agg** |
-| `C=4` | `144.6` / `450.9 tok/s` | **`193.5` / `559.0 tok/s`** (`324 ms` TTFT p50) | `amperegen` **1.34× user / 1.24× agg** |
-| `C=8` | `107.3` / **`623.8 tok/s`** | **`128.9`** / `542.1 tok/s` (`554.2` @ `c4096`) | `amperegen` **1.20× user** / SGLang 1.13× agg |
-| **8K Cold Turn 1** | `943.9 ms` (`8,873` PP, `200.4` TG) | **`825.1 ms` (`10,148` PP, `399.6` TG)** | `amperegen` **1.14× PP / 1.99× TG** |
-| **8K Warm Turn 2** | `974.6 ms` (`0.97×`, `152.5` TG) | **`102.0 ms` (`8.09×`, `88.0K` eff PP, `267.9` TG)** | `amperegen` **9.55× warm TTFT / 1.76× TG** |
+| `C=1` | `340.4` / `284.5 tok/s` (`149 ms` TTFT) | **`460.5` / `384.4 tok/s`** (`110 ms` TTFT) | `amperegen` **1.35× user / 1.35× agg** |
+| `C=2` | `228.9` / `322.0 tok/s` (`406 ms` TTFT p50) | **`271.7` / `438.0 tok/s`** (`166 ms` TTFT p50) | `amperegen` **1.19× user / 1.36× agg** |
+| `C=4` | `201.3` / `525.7 tok/s` (`360 ms` TTFT p50) | `193.5` / **`559.0 tok/s`** (`324 ms` TTFT p50) | `amperegen` **1.06× agg / lower TTFT** |
+| `C=8` | **`151.1` / `697.6 tok/s`** (`735 ms` TTFT p50) | `128.9` / `542.1 tok/s` (`554.2` @ `c4096`) | SGLang **1.26× agg** |
+| **8K Cold Turn 1** | `900.2 ms` (`9,304` PP, `220.6` TG) | **`825.1 ms` (`10,148` PP, `399.6` TG)** | `amperegen` **1.09× PP / 1.81× TG** |
+| **8K Warm Turn 2** | `940.7 ms` (`0.96×`, `178.4` TG) | **`102.0 ms` (`8.09×`, `88.0K` eff PP, `267.9` TG)** | `amperegen` **9.22× warm TTFT / 1.50× TG** |
 
 - **Lossless target parity:** Both `--test-qwen4-mtp` (`8.82 ms/step` graphed `b=4`) and `--test-qwen4-dflash` (`10.06 ms/step` graphed `b=8`) match greedy `q=1` (`154–163 tok/s`, `5.96 ms/step` graphed) **bit-for-bit**: **128/128** short dense tokens and **48/48** long sparse tokens (`ctx > 2051`).
 - **Prefill architecture (`--profile-qwen4-prefill` = `11,720 tok/s` @ 4K, `11,298 tok/s` @ 8K standalone):** Achieved via (1) 2D-tiled vectorized GDN conv1d (`12–13×` faster), (2) 100%-GPU grouped NVFP4 Tensor Core MoE prefill (`W13+SwiGLU` dual-N16/warp + `W2` `cp.async` 2-stage pipeline, eliminating 40 host syncs + ~51K expert launches and freeing ~372 MB workspace VRAM), (3) 6-op native FP16 `fp8x4_to_f16x2_raw` dequant + `BQ=16` union-bitmask sparse QSA attention, and (4) fused HC norm/inject + vectorized GDN chunk-state staging.

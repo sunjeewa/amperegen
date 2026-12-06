@@ -72,23 +72,33 @@ jobs:
           name: amperegen ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           body: |
-            Prebuilt portable Linux `x86_64` (`x86-64-v3` / AVX2) binary compiled with **CUDA 12.8** targeting **NVIDIA Ampere (`sm_80`)** GPUs (CMP 170HX 64GB, A100 80GB), supporting **Qwen4-35B-A3B-NVFP4** (+ native MTP), **Inkling-2-Mini** (+ DSpark MTP), and **Qwen3.8-27B** (+ DFlash2).
+            Prebuilt portable Linux `x86_64` (`x86-64-v3` / AVX2) binary compiled with **CUDA 12.8** targeting **NVIDIA Ampere (`sm_80`)** GPUs (CMP 170HX 64GB, A100 80GB), supporting **Qwen4-35B-A3B-NVFP4** (+ **DFlash2 `b=8`** & built-in MTP `b=4`), **Inkling-2-Mini** (+ DSpark MTP), and **Qwen3.8-27B** (+ DFlash2).
+
+            ### Highlights
+            - **Native Qwen4 DFlash2 (`b=8`)**: Lossless 5-layer causal GQA draft (`RadixArk/Qwen4-35B-A3B-Dflash2`), `10.06 ms/step` graphed, **340 tok/s mean / up to 550 tok/s peak decode** (**1.35× mean / 1.58× at 32K** vs SGLang v1 DFlash2 `b=8` on CMP 170HX 64GB @ 210W).
+            - **2×+ Faster `sm_80` Qwen4 Prefill**: 100%-GPU grouped NVFP4 Tensor Core MoE prefill (-372 MB VRAM), `BQ=16` union-bitmask FP16-dequant QSA sparse prefill, 2D-tiled GDN conv1d, and HC fusions — **11,350 tok/s** live HTTP at 4K (`365 ms` TTFT) and **7,376 tok/s** at `pp512` (`64 ms`).
+            - **GPU Discovery**: `--list-gpus` CLI flag and `"gpus"` field in `GET /get_server_info`.
 
             ### Runtime Requirements
             - Linux `x86_64` with glibc >= 2.35 (Ubuntu 22.04+, Debian 12+, Fedora 36+, RHEL/Rocky 9+)
             - NVIDIA Driver supporting CUDA 12.8+ and CUDA 12 runtime libraries (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`)
             - `libpcre2-8` and `libutf8proc` runtime libraries
 
-            ### Quick Start (Qwen4-35B-A3B-NVFP4 + Native MTP)
+            ### Quick Start (Qwen4-35B-A3B-NVFP4 + DFlash2 `b=8`)
             ```bash
             tar -xzf ${{ steps.meta.outputs.archive }}
             cd amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-sm80
+            ./bin/amperegen --list-gpus
+
+            # Omit --draft-path (and set --block-size 4) to use the built-in 1-layer MTP drafter.
             ./bin/amperegen \
               --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
+              --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
               --served-model-name Qwen4-35B-A3B-NVFP4 \
               --ple-offload cpu \
               --context-length 262144 \
-              --block-size 4 \
+              --chunked-prefill-size 8192 \
+              --block-size 8 \
               --kv-pool-gb 24 \
               --prefix-cache-slots 48
             ```
