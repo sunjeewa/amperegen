@@ -171,6 +171,10 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
+__device__ __forceinline__ void prefetch_l2(const void* ptr) {
+    asm volatile("prefetch.global.L2 [%0];\n" :: "l"(ptr));
+}
+
 // ============================================================================
 // 1. MoE Router Top-8 over 256 Experts (BF16 Logits -> FP32 Softmax -> Top-8 -> Renorm)
 //    Grid: (T), Block: 32 (1 warp per token, 8 experts/lane)
@@ -917,6 +921,16 @@ qwen4_nvfp4_w13_tc_kernel(
             wu_n = __ldcg(wu_base + (step + 1) * 32);
             sg_n = __ldcg(sg_base + (step + 1) * 8);
             su_n = __ldcg(su_base + (step + 1) * 8);
+            if (step < 6) {
+                if ((lane & 7) == 0) {
+                    prefetch_l2(wg_base + (step + 2) * 32);
+                    prefetch_l2(wu_base + (step + 2) * 32);
+                }
+                if (lane == 0) {
+                    prefetch_l2(sg_base + (step + 2) * 8);
+                    prefetch_l2(su_base + (step + 2) * 8);
+                }
+            }
         }
 
         const uint2* sx_ptr = active_m ? &sh.sX[g][(wk * 8 + step) * 16 + t] : nullptr;
@@ -1051,6 +1065,10 @@ qwen4_nvfp4_w2_tc_kernel(
         if (step < 7) {
             w_n = __ldcg(w_base + (step + 1) * 32);
             s_n = __ldcg(s_base + (step + 1) * 8);
+            if (step < 6) {
+                if ((lane & 7) == 0) prefetch_l2(w_base + (step + 2) * 32);
+                if (lane == 0) prefetch_l2(s_base + (step + 2) * 8);
+            }
         }
 
         const uint2* sm_ptr = active_m ? &sM[g][step * 16 + t] : nullptr;
@@ -1281,10 +1299,14 @@ __global__ void qwen4_moe_swiglu_weighted_kernel(
     out[(size_t)r * INTER + col] = __float2bfloat16(silu_f(g) * u * weights[r]);
 }
 
+template <bool FUSE_SHARED>
 __global__ void __launch_bounds__(256)
 qwen4_moe_scatter_reduce_kernel(
     const __nv_bfloat16* __restrict__ expert_out,
     const int32_t* __restrict__ src2dst,
+    const __nv_bfloat16* __restrict__ x_in,       // [T, 2048] (when FUSE_SHARED)
+    const __nv_bfloat16* __restrict__ sh_down,    // [T, 2048] (when FUSE_SHARED)
+    const __nv_bfloat16* __restrict__ w_sh_gate,  // [1, 2048] (when FUSE_SHARED)
     __nv_bfloat16* __restrict__ out,
     int T
 ) {
@@ -1294,10 +1316,37 @@ qwen4_moe_scatter_reduce_kernel(
     int tid = threadIdx.x;
 
     __shared__ int32_t s_dst[Qwen4Config::TOP_K];
+    __shared__ float s_gate_red[8];
+    __shared__ float s_gate_s;
     if (tid < Qwen4Config::TOP_K) {
         s_dst[tid] = src2dst[t * Qwen4Config::TOP_K + tid];
     }
+
+    float g_partial = 0.0f;
+    if constexpr (FUSE_SHARED) {
+        uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_in + (size_t)t * D) + tid);
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_sh_gate) + tid);
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 xf = __bfloat1622float2(xp[j]);
+            float2 wf = __bfloat1622float2(wp[j]);
+            g_partial = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, g_partial));
+        }
+        g_partial = warp_sum(g_partial);
+        if ((tid & 31) == 0) s_gate_red[tid >> 5] = g_partial;
+    }
     __syncthreads();
+
+    if constexpr (FUSE_SHARED) {
+        if (tid == 0) {
+            float g_dot = s_gate_red[0] + s_gate_red[1] + s_gate_red[2] + s_gate_red[3] +
+                          s_gate_red[4] + s_gate_red[5] + s_gate_red[6] + s_gate_red[7];
+            s_gate_s = sigmoid_f(__bfloat162float(__float2bfloat16(g_dot)));
+        }
+        __syncthreads();
+    }
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
@@ -1315,11 +1364,69 @@ qwen4_moe_scatter_reduce_kernel(
 
     uint4 ov;
     __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        op[j] = __floats2bfloat162_rn(acc[j * 2 + 0], acc[j * 2 + 1]);
+    if constexpr (FUSE_SHARED) {
+        float gs = s_gate_s;
+        uint4 sv = __ldg(reinterpret_cast<const uint4*>(sh_down + (size_t)t * D) + tid);
+        const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 sf = __bfloat1622float2(sp[j]);
+            float r0 = __bfloat162float(__float2bfloat16(acc[j * 2 + 0]));
+            float r1 = __bfloat162float(__float2bfloat16(acc[j * 2 + 1]));
+            op[j] = __floats2bfloat162_rn(fmaf(sf.x, gs, r0), fmaf(sf.y, gs, r1));
+        }
+    } else {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            op[j] = __floats2bfloat162_rn(acc[j * 2 + 0], acc[j * 2 + 1]);
+        }
     }
     reinterpret_cast<uint4*>(out + (size_t)t * D)[tid] = ov;
+}
+
+// ============================================================================
+// 5a. Graph-Capturable L2 Expert Weight Prefetch Kernel
+//     Grid: 64 CTAs (4 experts/CTA = 256 experts), Block: 256 threads.
+//     Zero global stores, zero host sync, 100% CUDA-graph safe on aux_stream!
+// ============================================================================
+__global__ void __launch_bounds__(256)
+qwen4_moe_l2_prefetch_experts_kernel(
+    const int32_t* __restrict__ topk_ids,
+    const uint8_t* __restrict__ w_u8,
+    size_t expert_bytes,
+    size_t prefetch_bytes_per_expert,
+    int total_pairs
+) {
+    const int e_base = blockIdx.x * 4;
+    const int tid = threadIdx.x;
+    __shared__ uint32_t s_active;
+    if (tid == 0) s_active = 0u;
+    __syncthreads();
+
+    uint32_t local_mask = 0u;
+    for (int i = tid; i < total_pairs; i += 256) {
+        int e = topk_ids[i];
+        int rel = e - e_base;
+        if ((unsigned)rel < 4u) {
+            local_mask |= (1u << rel);
+        }
+    }
+    if (local_mask) atomicOr(&s_active, local_mask);
+    __syncthreads();
+
+    uint32_t mask = s_active;
+    if (!mask) return;
+
+    const size_t n_lines = prefetch_bytes_per_expert >> 7; // 128B L2 cache lines
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        if (mask & (1u << r)) {
+            const uint8_t* base = w_u8 + (size_t)(e_base + r) * expert_bytes;
+            for (size_t ln = (size_t)tid; ln < n_lines; ln += 256) {
+                prefetch_l2(base + (ln << 7));
+            }
+        }
+    }
 }
 
 // ============================================================================
@@ -1530,7 +1637,7 @@ __device__ __forceinline__ void mma_nvfp4_block16_prefill_dual_n16(
 // Block: 256 threads (8 warps, each warp computes BOTH gate AND up for 16 rows -> BN_half=128, ONLY 4 N-blocks!)
 // 1 LDS.64 feeds 2 HMMAs, ZERO FP32 sGU SMEM (only 16 KB SMEM total!), 2-stage cp.async pipeline!
 template <int BM, bool ALL_NORMAL_SCALES>
-__global__ void __launch_bounds__(256, BM == 16 ? 3 : 2)
+__global__ void __launch_bounds__(256, BM <= 16 ? 3 : 2)
 qwen4_moe_w13_swiglu_nvfp4_prefill_kernel(
     const uint2* __restrict__ x_mma,              // [T, 512] uint2 (FP16*8 MMA-B layout)
     const int4* __restrict__ d_tile_meta,         // [num_tiles] (e, row_start, row_cnt, 0)
@@ -1615,30 +1722,81 @@ qwen4_moe_w13_swiglu_nvfp4_prefill_kernel(
     cp_async_wait_all();
     __syncthreads();
 
-    if (row_cnt <= BM / 2) {
-        constexpr int HALF_SUBS = M_SUBS / 2;
-        #pragma unroll 1
-        for (int k64 = 0; k64 < KT; ++k64) {
-            int cur = k64 & 1;
-            uint4 wg_n, wu_n;
-            uint2 sg_n, su_n;
-            if (k64 + 1 < KT) {
-                issue_load_x(cur ^ 1, k64 + 1);
-                wg_n = __ldcg(wg_base + (k64 + 1) * 32);
-                wu_n = __ldcg(wu_base + (k64 + 1) * 32);
-                sg_n = __ldcg(sg_base + (k64 + 1) * 8);
-                su_n = __ldcg(su_base + (k64 + 1) * 8);
+    if constexpr (M_SUBS >= 2) {
+        if (row_cnt <= BM / 2) {
+            constexpr int HALF_SUBS = M_SUBS / 2;
+            #pragma unroll 1
+            for (int k64 = 0; k64 < KT; ++k64) {
+                int cur = k64 & 1;
+                uint4 wg_n, wu_n;
+                uint2 sg_n, su_n;
+                if (k64 + 1 < KT) {
+                    issue_load_x(cur ^ 1, k64 + 1);
+                    wg_n = __ldcg(wg_base + (k64 + 1) * 32);
+                    wu_n = __ldcg(wu_base + (k64 + 1) * 32);
+                    sg_n = __ldcg(sg_base + (k64 + 1) * 8);
+                    su_n = __ldcg(su_base + (k64 + 1) * 8);
+                    if constexpr (BM <= 32) {
+                        if (k64 + 2 < KT) {
+                            if ((lane & 7) == 0) {
+                                prefetch_l2(wg_base + (k64 + 2) * 32);
+                                prefetch_l2(wu_base + (k64 + 2) * 32);
+                            }
+                            if (lane == 0) {
+                                prefetch_l2(sg_base + (k64 + 2) * 8);
+                                prefetch_l2(su_base + (k64 + 2) * 8);
+                            }
+                        }
+                    }
+                }
+
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 0>(wg.x, sg, wu.x, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 1>(wg.y, sg, wu.y, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 2>(wg.z, sg, wu.z, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 3>(wg.w, sg, wu.w, su, sh.sX[cur], g, t, cg, cu);
+
+                if (k64 + 1 < KT) {
+                    wg = wg_n; wu = wu_n; sg = sg_n; su = su_n;
+                    cp_async_wait_all();
+                    __syncthreads();
+                }
             }
+        } else {
+            #pragma unroll 1
+            for (int k64 = 0; k64 < KT; ++k64) {
+                int cur = k64 & 1;
+                uint4 wg_n, wu_n;
+                uint2 sg_n, su_n;
+                if (k64 + 1 < KT) {
+                    issue_load_x(cur ^ 1, k64 + 1);
+                    wg_n = __ldcg(wg_base + (k64 + 1) * 32);
+                    wu_n = __ldcg(wu_base + (k64 + 1) * 32);
+                    sg_n = __ldcg(sg_base + (k64 + 1) * 8);
+                    su_n = __ldcg(su_base + (k64 + 1) * 8);
+                    if constexpr (BM <= 32) {
+                        if (k64 + 2 < KT) {
+                            if ((lane & 7) == 0) {
+                                prefetch_l2(wg_base + (k64 + 2) * 32);
+                                prefetch_l2(wu_base + (k64 + 2) * 32);
+                            }
+                            if (lane == 0) {
+                                prefetch_l2(sg_base + (k64 + 2) * 8);
+                                prefetch_l2(su_base + (k64 + 2) * 8);
+                            }
+                        }
+                    }
+                }
 
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 0>(wg.x, sg, wu.x, su, sh.sX[cur], g, t, cg, cu);
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 1>(wg.y, sg, wu.y, su, sh.sX[cur], g, t, cg, cu);
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 2>(wg.z, sg, wu.z, su, sh.sX[cur], g, t, cg, cu);
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 3>(wg.w, sg, wu.w, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 0>(wg.x, sg, wu.x, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 1>(wg.y, sg, wu.y, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 2>(wg.z, sg, wu.z, su, sh.sX[cur], g, t, cg, cu);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 3>(wg.w, sg, wu.w, su, sh.sX[cur], g, t, cg, cu);
 
-            if (k64 + 1 < KT) {
-                wg = wg_n; wu = wu_n; sg = sg_n; su = su_n;
-                cp_async_wait_all();
-                __syncthreads();
+                if (k64 + 1 < KT) {
+                    wg = wg_n; wu = wu_n; sg = sg_n; su = su_n;
+                    cp_async_wait_all();
+                    __syncthreads();
+                }
             }
         }
     } else {
@@ -1653,6 +1811,16 @@ qwen4_moe_w13_swiglu_nvfp4_prefill_kernel(
                 wu_n = __ldcg(wu_base + (k64 + 1) * 32);
                 sg_n = __ldcg(sg_base + (k64 + 1) * 8);
                 su_n = __ldcg(su_base + (k64 + 1) * 8);
+                if (k64 + 2 < KT) {
+                    if ((lane & 7) == 0) {
+                        prefetch_l2(wg_base + (k64 + 2) * 32);
+                        prefetch_l2(wu_base + (k64 + 2) * 32);
+                    }
+                    if (lane == 0) {
+                        prefetch_l2(sg_base + (k64 + 2) * 8);
+                        prefetch_l2(su_base + (k64 + 2) * 8);
+                    }
+                }
             }
 
             mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 0>(wg.x, sg, wu.x, su, sh.sX[cur], g, t, cg, cu);
@@ -1707,7 +1875,7 @@ qwen4_moe_w13_swiglu_nvfp4_prefill_kernel(
 // Fused W2 NVFP4 Tensor Core Prefill reading MMA-B uint2 mid_mma_in directly!
 // Block: 256 threads (8 warps x 2 N16-tiles/warp -> BN=256, ONLY 8 N-blocks across H=2048!)
 template <int BM, bool ALL_NORMAL_SCALES>
-__global__ void __launch_bounds__(256, BM == 16 ? 3 : 2)
+__global__ void __launch_bounds__(256, BM <= 16 ? 3 : 2)
 qwen4_moe_w2_nvfp4_prefill_kernel(
     const uint2* __restrict__ mid_mma_in,         // [T * 8, 128] uint2 (already sorted & MMA-B!)
     const int4* __restrict__ d_tile_meta,         // [num_tiles] (e, row_start, row_cnt, 0)
@@ -1783,30 +1951,81 @@ qwen4_moe_w2_nvfp4_prefill_kernel(
     cp_async_wait_all();
     __syncthreads();
 
-    if (row_cnt <= BM / 2) {
-        constexpr int HALF_SUBS = M_SUBS / 2;
-        #pragma unroll 1
-        for (int k64 = 0; k64 < KT; ++k64) {
-            int cur = k64 & 1;
-            uint4 w0_n, w1_n;
-            uint2 s0_n, s1_n;
-            if (k64 + 1 < KT) {
-                issue_load_m(cur ^ 1, k64 + 1);
-                w0_n = __ldcg(w0_base + (k64 + 1) * 32);
-                w1_n = __ldcg(w1_base + (k64 + 1) * 32);
-                s0_n = __ldcg(s0_base + (k64 + 1) * 8);
-                s1_n = __ldcg(s1_base + (k64 + 1) * 8);
+    if constexpr (M_SUBS >= 2) {
+        if (row_cnt <= BM / 2) {
+            constexpr int HALF_SUBS = M_SUBS / 2;
+            #pragma unroll 1
+            for (int k64 = 0; k64 < KT; ++k64) {
+                int cur = k64 & 1;
+                uint4 w0_n, w1_n;
+                uint2 s0_n, s1_n;
+                if (k64 + 1 < KT) {
+                    issue_load_m(cur ^ 1, k64 + 1);
+                    w0_n = __ldcg(w0_base + (k64 + 1) * 32);
+                    w1_n = __ldcg(w1_base + (k64 + 1) * 32);
+                    s0_n = __ldcg(s0_base + (k64 + 1) * 8);
+                    s1_n = __ldcg(s1_base + (k64 + 1) * 8);
+                    if constexpr (BM <= 32) {
+                        if (k64 + 2 < KT) {
+                            if ((lane & 7) == 0) {
+                                prefetch_l2(w0_base + (k64 + 2) * 32);
+                                prefetch_l2(w1_base + (k64 + 2) * 32);
+                            }
+                            if (lane == 0) {
+                                prefetch_l2(s0_base + (k64 + 2) * 8);
+                                prefetch_l2(s1_base + (k64 + 2) * 8);
+                            }
+                        }
+                    }
+                }
+
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 0>(w0.x, s0, w1.x, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 1>(w0.y, s0, w1.y, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 2>(w0.z, s0, w1.z, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 3>(w0.w, s0, w1.w, s1, sh.sM[cur], g, t, c0, c1);
+
+                if (k64 + 1 < KT) {
+                    w0 = w0_n; w1 = w1_n; s0 = s0_n; s1 = s1_n;
+                    cp_async_wait_all();
+                    __syncthreads();
+                }
             }
+        } else {
+            #pragma unroll 1
+            for (int k64 = 0; k64 < KT; ++k64) {
+                int cur = k64 & 1;
+                uint4 w0_n, w1_n;
+                uint2 s0_n, s1_n;
+                if (k64 + 1 < KT) {
+                    issue_load_m(cur ^ 1, k64 + 1);
+                    w0_n = __ldcg(w0_base + (k64 + 1) * 32);
+                    w1_n = __ldcg(w1_base + (k64 + 1) * 32);
+                    s0_n = __ldcg(s0_base + (k64 + 1) * 8);
+                    s1_n = __ldcg(s1_base + (k64 + 1) * 8);
+                    if constexpr (BM <= 32) {
+                        if (k64 + 2 < KT) {
+                            if ((lane & 7) == 0) {
+                                prefetch_l2(w0_base + (k64 + 2) * 32);
+                                prefetch_l2(w1_base + (k64 + 2) * 32);
+                            }
+                            if (lane == 0) {
+                                prefetch_l2(s0_base + (k64 + 2) * 8);
+                                prefetch_l2(s1_base + (k64 + 2) * 8);
+                            }
+                        }
+                    }
+                }
 
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 0>(w0.x, s0, w1.x, s1, sh.sM[cur], g, t, c0, c1);
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 1>(w0.y, s0, w1.y, s1, sh.sM[cur], g, t, c0, c1);
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 2>(w0.z, s0, w1.z, s1, sh.sM[cur], g, t, c0, c1);
-            mma_nvfp4_block16_prefill_dual_n16<HALF_SUBS, ALL_NORMAL_SCALES, 3>(w0.w, s0, w1.w, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 0>(w0.x, s0, w1.x, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 1>(w0.y, s0, w1.y, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 2>(w0.z, s0, w1.z, s1, sh.sM[cur], g, t, c0, c1);
+                mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 3>(w0.w, s0, w1.w, s1, sh.sM[cur], g, t, c0, c1);
 
-            if (k64 + 1 < KT) {
-                w0 = w0_n; w1 = w1_n; s0 = s0_n; s1 = s1_n;
-                cp_async_wait_all();
-                __syncthreads();
+                if (k64 + 1 < KT) {
+                    w0 = w0_n; w1 = w1_n; s0 = s0_n; s1 = s1_n;
+                    cp_async_wait_all();
+                    __syncthreads();
+                }
             }
         }
     } else {
@@ -1821,6 +2040,16 @@ qwen4_moe_w2_nvfp4_prefill_kernel(
                 w1_n = __ldcg(w1_base + (k64 + 1) * 32);
                 s0_n = __ldcg(s0_base + (k64 + 1) * 8);
                 s1_n = __ldcg(s1_base + (k64 + 1) * 8);
+                if (k64 + 2 < KT) {
+                    if ((lane & 7) == 0) {
+                        prefetch_l2(w0_base + (k64 + 2) * 32);
+                        prefetch_l2(w1_base + (k64 + 2) * 32);
+                    }
+                    if (lane == 0) {
+                        prefetch_l2(s0_base + (k64 + 2) * 8);
+                        prefetch_l2(s1_base + (k64 + 2) * 8);
+                    }
+                }
             }
 
             mma_nvfp4_block16_prefill_dual_n16<M_SUBS, ALL_NORMAL_SCALES, 0>(w0.x, s0, w1.x, s1, sh.sM[cur], g, t, c0, c1);
@@ -2377,11 +2606,13 @@ void qwen4_moe_nvfp4_prefill_launch(
     __nv_bfloat16* out,
     int T,
     cudaStream_t stream,
-    bool all_normal_scales
+    bool all_normal_scales,
+    const __nv_bfloat16* sh_down,
+    const __nv_bfloat16* w_sh_gate
 ) {
     if (T <= 0) return;
     const int total_pairs = T * Qwen4Config::TOP_K;
-    const int BM = (T <= 256) ? 16 : ((T <= 1024) ? 32 : 64);
+    const int BM = (T <= 128) ? 8 : ((T <= 256) ? 16 : ((T <= 1024) ? 32 : 64));
     const int max_tiles = min(total_pairs, total_pairs / BM + Qwen4Config::NUM_EXPERTS);
 
     qwen4_moe_bf16_to_mma_u2_kernel<<<T, 128, 0, stream>>>(x, x_mma_buf, T);
@@ -2390,7 +2621,12 @@ void qwen4_moe_nvfp4_prefill_launch(
     qwen4_moe_prefill_scatter_idx_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, d_cur, moe_tok_idx, moe_src2dst, moe_w_sorted, total_pairs);
 
-    if (BM == 16) {
+    if (BM == 8) {
+        dispatch_moe_nvfp4_prefill_bm<8>(
+            x_mma_buf, d_tile_meta, d_num_tiles, moe_tok_idx, moe_w_sorted,
+            w13_u8, w13_scale, w13_scale2, w2_u8, w2_scale, w2_scale2,
+            mid_mma_buf, out_sorted, max_tiles, all_normal_scales, stream);
+    } else if (BM == 16) {
         dispatch_moe_nvfp4_prefill_bm<16>(
             x_mma_buf, d_tile_meta, d_num_tiles, moe_tok_idx, moe_w_sorted,
             w13_u8, w13_scale, w13_scale2, w2_u8, w2_scale, w2_scale2,
@@ -2407,7 +2643,29 @@ void qwen4_moe_nvfp4_prefill_launch(
             mid_mma_buf, out_sorted, max_tiles, all_normal_scales, stream);
     }
 
-    qwen4_moe_scatter_reduce_kernel<<<T, 256, 0, stream>>>(out_sorted, moe_src2dst, out, T);
+    if (sh_down != nullptr && w_sh_gate != nullptr) {
+        qwen4_moe_scatter_reduce_kernel<true><<<T, 256, 0, stream>>>(
+            out_sorted, moe_src2dst, x, sh_down, w_sh_gate, out, T);
+    } else {
+        qwen4_moe_scatter_reduce_kernel<false><<<T, 256, 0, stream>>>(
+            out_sorted, moe_src2dst, nullptr, nullptr, nullptr, out, T);
+    }
+}
+
+void qwen4_moe_l2_prefetch_experts_launch(
+    const int32_t* topk_ids,
+    const uint8_t* w_u8,
+    size_t expert_bytes,
+    int T,
+    cudaStream_t stream
+) {
+    if (T <= 0 || expert_bytes == 0) return;
+    int total_pairs = T * Qwen4Config::TOP_K;
+    // Cap per-expert prefetch so active experts fit within sm_80's 40 MB L2 without thrashing.
+    size_t cap = (T <= 16) ? (256ULL * 1024) : (64ULL * 1024);
+    size_t prefetch_bytes = std::min(expert_bytes, cap);
+    qwen4_moe_l2_prefetch_experts_kernel<<<Qwen4Config::NUM_EXPERTS / 4, 256, 0, stream>>>(
+        topk_ids, w_u8, expert_bytes, prefetch_bytes, total_pairs);
 }
 
 void qwen4_moe_scatter_reduce_launch(
@@ -2418,7 +2676,8 @@ void qwen4_moe_scatter_reduce_launch(
     cudaStream_t stream
 ) {
     if (T <= 0) return;
-    qwen4_moe_scatter_reduce_kernel<<<T, 256, 0, stream>>>(expert_out, src2dst, out, T);
+    qwen4_moe_scatter_reduce_kernel<false><<<T, 256, 0, stream>>>(
+        expert_out, src2dst, nullptr, nullptr, nullptr, out, T);
 }
 
 void qwen4_moe_bf16_decode_launch(

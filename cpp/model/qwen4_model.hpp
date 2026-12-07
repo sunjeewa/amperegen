@@ -71,6 +71,8 @@ struct Qwen4Workspace {
     __nv_bfloat16* sub_out = nullptr;      // [max_tokens, 2048]
     float* hc_splitk_buf = nullptr;        // [8 * 17 * 128] FP32 (68 KB)
     int32_t* hc_splitk_cnt = nullptr;      // [17] int32 (zero-init once)
+    cudaEvent_t moe_ev_fork = nullptr;     // Pre-allocated events for graph-capturable L2 prefetch
+    cudaEvent_t moe_ev_join = nullptr;
 
     // PLE layer-1 scratch
     __nv_bfloat16* ple_emb = nullptr;      // [max_tokens, 2048]

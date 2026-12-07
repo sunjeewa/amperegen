@@ -132,7 +132,9 @@ void Qwen4Model::init_workspace_and_pools(
     ws_bytes += (size_t)max_prefill_chunk * (H / 4) * sizeof(uint2); // moe_x_mma
     ws_bytes += (size_t)max_prefill_chunk * Qwen4Config::TOP_K * H * 2; // moe_out_sorted
     ws_bytes += (size_t)max_prefill_chunk * Qwen4Config::TOP_K * (sizeof(int32_t) * 2 + sizeof(float));
-    size_t max_pf_tiles = (size_t)max_prefill_chunk * Qwen4Config::TOP_K / 16 + Qwen4Config::NUM_EXPERTS + 16;
+    size_t max_pf_tiles = std::max(
+        (size_t)max_prefill_chunk * Qwen4Config::TOP_K / 16 + Qwen4Config::NUM_EXPERTS + 16,
+        (size_t)ws.max_verify_tokens * Qwen4Config::TOP_K / 8 + Qwen4Config::NUM_EXPERTS + 16);
     ws_bytes += (size_t)Qwen4Config::NUM_EXPERTS * sizeof(int32_t) + max_pf_tiles * sizeof(int4) + sizeof(int32_t);
     // Logits
     ws_bytes += (size_t)max_prefill_chunk * H * 2;
@@ -163,6 +165,8 @@ void Qwen4Model::init_workspace_and_pools(
     ws.hc_splitk_buf = ws.arena.alloc_typed<float>(8 * 17 * 128);
     ws.hc_splitk_cnt = ws.arena.alloc_typed<int32_t>(64);
     CUDA_CHECK(cudaMemsetAsync(ws.hc_splitk_cnt, 0, 64 * sizeof(int32_t), ctx.stream));
+    if (!ws.moe_ev_fork) CUDA_CHECK(cudaEventCreateWithFlags(&ws.moe_ev_fork, cudaEventDisableTiming));
+    if (!ws.moe_ev_join) CUDA_CHECK(cudaEventCreateWithFlags(&ws.moe_ev_join, cudaEventDisableTiming));
 
     ws.ple_emb     = ws.arena.alloc_typed<__nv_bfloat16>((size_t)max_prefill_chunk * H);
     ws.ple_kv      = ws.arena.alloc_typed<__nv_bfloat16>((size_t)max_prefill_chunk * (HC_H + H));
@@ -365,7 +369,9 @@ void Qwen4Model::run_hc_mix(
         if (!norm_already_done) {
             qwen4_group_rmsnorm_plus1_launch(
                 h_in, hc.hc_norm, ws.hc_normed, T,
-                Qwen4Config::HC_HIDDEN_SIZE, Qwen4Config::HIDDEN_SIZE, Qwen4Config::RMS_EPS, stream);
+                Qwen4Config::HC_HIDDEN_SIZE, Qwen4Config::HIDDEN_SIZE, Qwen4Config::RMS_EPS, stream,
+                (!fast_small_t && do_inj) ? hc.w_inject : nullptr,
+                (!fast_small_t && do_inj) ? inj_out : nullptr);
         }
         if (fast_small_t) {
             qwen4_hc_down_inj_fused_launch(
@@ -377,22 +383,20 @@ void Qwen4Model::run_hc_mix(
             gemm_bf16_tn(ctx.cublas, ws.hc_normed, hc.w_down, ws.hc_down,
                          T, Qwen4Config::HC_LOWRANK, Qwen4Config::HC_HIDDEN_SIZE, stream);
             qwen4_hc_down_silu_scale_launch(ws.hc_down, T, stream);
-            gemm_bf16_tn(ctx.cublas, ws.hc_down, hc.w_up, ws.hc_up,
-                         T, Qwen4Config::HC_HIDDEN_SIZE, Qwen4Config::HC_LOWRANK, stream);
-            qwen4_hc_mix_launch(ws.hc_normed, ws.hc_up, mixed_out, T, stream,
-                                do_inj ? hc.w_inject : nullptr, do_inj ? inj_out : nullptr);
+            qwen4_hc_up_mix_prefill_launch(ws.hc_down, hc.w_up, ws.hc_normed, mixed_out, T, stream);
         }
         return;
     }
     double* d_norm = is_final ? &prof->final_hc_ms : &prof->hc_norm_ms;
     double* d_down = is_final ? &prof->final_hc_ms : &prof->hc_down_ms;
     double* d_up   = is_final ? &prof->final_hc_ms : &prof->hc_up_ms;
-    double* d_mix  = is_final ? &prof->final_hc_ms : &prof->hc_mix_ms;
     if (!norm_already_done) {
         Q4_PROF_BEGIN(d_norm, stream);
         qwen4_group_rmsnorm_plus1_launch(
             h_in, hc.hc_norm, ws.hc_normed, T,
-            Qwen4Config::HC_HIDDEN_SIZE, Qwen4Config::HIDDEN_SIZE, Qwen4Config::RMS_EPS, stream);
+            Qwen4Config::HC_HIDDEN_SIZE, Qwen4Config::HIDDEN_SIZE, Qwen4Config::RMS_EPS, stream,
+            (!fast_small_t && do_inj) ? hc.w_inject : nullptr,
+            (!fast_small_t && do_inj) ? inj_out : nullptr);
         Q4_PROF_END(d_norm);
     }
     if (fast_small_t) {
@@ -412,13 +416,8 @@ void Qwen4Model::run_hc_mix(
           qwen4_hc_down_silu_scale_launch(ws.hc_down, T, stream);
           Q4_PROF_END(d_down); }
         { Q4_PROF_BEGIN(d_up, stream);
-          gemm_bf16_tn(ctx.cublas, ws.hc_down, hc.w_up, ws.hc_up,
-                       T, Qwen4Config::HC_HIDDEN_SIZE, Qwen4Config::HC_LOWRANK, stream);
+          qwen4_hc_up_mix_prefill_launch(ws.hc_down, hc.w_up, ws.hc_normed, mixed_out, T, stream);
           Q4_PROF_END(d_up); }
-        { Q4_PROF_BEGIN(d_mix, stream);
-          qwen4_hc_mix_launch(ws.hc_normed, ws.hc_up, mixed_out, T, stream,
-                              do_inj ? hc.w_inject : nullptr, do_inj ? inj_out : nullptr);
-          Q4_PROF_END(d_mix); }
     }
 }
 
@@ -466,41 +465,65 @@ void Qwen4Model::run_moe_layer(
       qwen4_moe_route_topk8_launch(ws.router_logits, ws.topk_ids, ws.topk_weights, T, stream);
       Q4_PROF_END(prof ? &prof->moe_route_ms : nullptr); }
 
-    // 2) Routed NVFP4 experts
-    //    Decode/verify ALWAYS stays on the 100% GPU, CUDA-graph-safe NVFP4 grouped kernel
-    //    (up to T=128 via s_ids[1024], and ungrouped GPU fallback beyond that).
-    if (T <= 16 || (force_decode_kernel && T <= ws.max_verify_tokens)) {
-        Q4_PROF_BEGIN(prof ? &prof->moe_nvfp4_ms : nullptr, stream);
-        qwen4_moe_nvfp4_decode_launch(
-            x_in, ws.topk_ids, ws.topk_weights,
-            mw.w13_u8, mw.w13_scale, mw.w13_scale2,
-            mw.w2_u8, mw.w2_scale, mw.w2_scale2,
-            ws.moe_mid, ws.moe_partial_f32, ws.moe_grp_buf,
-            out, T, stream, false, mw.all_normal_scales);
-        Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr);
-    } else {
-        Q4_PROF_BEGIN(prof ? &prof->moe_nvfp4_ms : nullptr, stream);
-        qwen4_moe_nvfp4_prefill_launch(
-            x_in, ws.topk_ids, ws.topk_weights,
-            mw.w13_u8, mw.w13_scale, mw.w13_scale2,
-            mw.w2_u8, mw.w2_scale, mw.w2_scale2,
-            ws.moe_pf_cur, ws.moe_pf_tile_meta, ws.moe_pf_num_tiles,
-            ws.moe_tok_idx, ws.moe_src2dst, ws.moe_w_sorted,
-            ws.moe_x_mma,
-            reinterpret_cast<uint2*>(ws.moe_mid),
-            ws.moe_out_sorted, out,
-            T, stream, mw.all_normal_scales);
-        Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr);
-    }
+    // 2) Routed NVFP4 experts + BF16 Shared Expert:
+    //    - T <= 16: grouped decode kernel (MAX_CNT=4) + separate shared expert
+    //    - T > 16 (BOTH prefill AND C>=3..16 multi-request spec-verify!):
+    //      100%-GPU, zero-sync, CUDA-graph-safe Grouped NVFP4 TC kernel (BM=8/16/32/64),
+    //      with graph-capturable aux_stream L2 expert weight prefetch overlapped with shared expert
+    //      and fused shared-gate dot + add inside scatter_reduce!
+    (void)force_decode_kernel;
+    if (T <= 16) {
+        { Q4_PROF_BEGIN(prof ? &prof->moe_nvfp4_ms : nullptr, stream);
+          qwen4_moe_nvfp4_decode_launch(
+              x_in, ws.topk_ids, ws.topk_weights,
+              mw.w13_u8, mw.w13_scale, mw.w13_scale2,
+              mw.w2_u8, mw.w2_scale, mw.w2_scale2,
+              ws.moe_mid, ws.moe_partial_f32, ws.moe_grp_buf,
+              out, T, stream, false, mw.all_normal_scales);
+          Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr); }
 
-    // 3) BF16 Shared Expert + sigmoid(shared_expert_gate) add
-    { Q4_PROF_BEGIN(prof ? &prof->moe_shared_ms : nullptr, stream);
-      gemm_bf16_tn(ctx.cublas, x_in, mw.w_sh_gate_up, ws.sh_gate_up, T, 2 * Qwen4Config::SHARED_INTER, H, stream);
-      launch_silu_mul(ws.sh_gate_up, ws.sh_mid, T, Qwen4Config::SHARED_INTER, stream);
-      gemm_bf16_tn(ctx.cublas, ws.sh_mid, mw.w_sh_down, ws.sh_down, T, H, Qwen4Config::SHARED_INTER, stream);
-      gemm_bf16_tn(ctx.cublas, x_in, mw.w_sh_gate, ws.sh_gate_logit, T, 1, H, stream);
-      qwen4_moe_add_shared_gated_launch(out, ws.sh_down, ws.sh_gate_logit, T, stream);
-      Q4_PROF_END(prof ? &prof->moe_shared_ms : nullptr); }
+        { Q4_PROF_BEGIN(prof ? &prof->moe_shared_ms : nullptr, stream);
+          gemm_bf16_tn(ctx.cublas, x_in, mw.w_sh_gate_up, ws.sh_gate_up, T, 2 * Qwen4Config::SHARED_INTER, H, stream);
+          launch_silu_mul(ws.sh_gate_up, ws.sh_mid, T, Qwen4Config::SHARED_INTER, stream);
+          gemm_bf16_tn(ctx.cublas, ws.sh_mid, mw.w_sh_down, ws.sh_down, T, H, Qwen4Config::SHARED_INTER, stream);
+          gemm_bf16_tn(ctx.cublas, x_in, mw.w_sh_gate, ws.sh_gate_logit, T, 1, H, stream);
+          qwen4_moe_add_shared_gated_launch(out, ws.sh_down, ws.sh_gate_logit, T, stream);
+          Q4_PROF_END(prof ? &prof->moe_shared_ms : nullptr); }
+    } else {
+        // Overlap graph-capturable L2 prefetch of selected experts' W13 on aux_stream
+        // with Shared Expert GEMMs when active expert working set fits cleanly in 40 MB L2 (T <= 512),
+        // then fuse shared-gate dot & add into scatter_reduce!
+        { Q4_PROF_BEGIN(prof ? &prof->moe_shared_ms : nullptr, stream);
+          const bool do_l2_pf = (T <= 512 && ctx.aux_stream && ws.moe_ev_fork && ws.moe_ev_join);
+          if (do_l2_pf) {
+              CUDA_CHECK(cudaEventRecord(ws.moe_ev_fork, stream));
+              CUDA_CHECK(cudaStreamWaitEvent(ctx.aux_stream, ws.moe_ev_fork, 0));
+              qwen4_moe_l2_prefetch_experts_launch(
+                  ws.topk_ids, mw.w13_u8, (size_t)2 * Qwen4Config::MOE_INTER * (H / 2), T, ctx.aux_stream);
+          }
+          gemm_bf16_tn(ctx.cublas, x_in, mw.w_sh_gate_up, ws.sh_gate_up, T, 2 * Qwen4Config::SHARED_INTER, H, stream);
+          launch_silu_mul(ws.sh_gate_up, ws.sh_mid, T, Qwen4Config::SHARED_INTER, stream);
+          gemm_bf16_tn(ctx.cublas, ws.sh_mid, mw.w_sh_down, ws.sh_down, T, H, Qwen4Config::SHARED_INTER, stream);
+          if (do_l2_pf) {
+              CUDA_CHECK(cudaEventRecord(ws.moe_ev_join, ctx.aux_stream));
+              CUDA_CHECK(cudaStreamWaitEvent(stream, ws.moe_ev_join, 0));
+          }
+          Q4_PROF_END(prof ? &prof->moe_shared_ms : nullptr); }
+
+        { Q4_PROF_BEGIN(prof ? &prof->moe_nvfp4_ms : nullptr, stream);
+          qwen4_moe_nvfp4_prefill_launch(
+              x_in, ws.topk_ids, ws.topk_weights,
+              mw.w13_u8, mw.w13_scale, mw.w13_scale2,
+              mw.w2_u8, mw.w2_scale, mw.w2_scale2,
+              ws.moe_pf_cur, ws.moe_pf_tile_meta, ws.moe_pf_num_tiles,
+              ws.moe_tok_idx, ws.moe_src2dst, ws.moe_w_sorted,
+              ws.moe_x_mma,
+              reinterpret_cast<uint2*>(ws.moe_mid),
+              ws.moe_out_sorted, out,
+              T, stream, mw.all_normal_scales,
+              ws.sh_down, mw.w_sh_gate);
+          Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr); }
+    }
 }
 
 __nv_bfloat16* Qwen4Model::forward_prefill(
@@ -592,14 +615,10 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
             { Q4_PROF_BEGIN(prof ? &prof->gdn_ssm_ms : nullptr, stream);
               qwen4_gdn_chunked_prefill_launch(
                   ws.gdn_conv_out, ws.gdn_ba, lw.gdn.A_log, lw.gdn.dt_bias,
-                  pools.gdn_ssm[gi], d_state_slots, d_cu_seqlens_q, ws.gdn_out,
-                  ws.gdn_pf_ws, B, total_T, stream);
+                  pools.gdn_ssm[gi], d_state_slots, d_cu_seqlens_q, ws.gdn_normed,
+                  ws.gdn_pf_ws, B, total_T, stream,
+                  ws.gdn_qkvz, lw.gdn.norm_w, Qwen4Config::RMS_EPS);
               Q4_PROF_END(prof ? &prof->gdn_ssm_ms : nullptr); }
-            { Q4_PROF_BEGIN(prof ? &prof->gdn_norm_ms : nullptr, stream);
-              qwen4_gdn_rmsnorm_sigmoid_gated_launch(
-                  ws.gdn_out, ws.gdn_qkvz, lw.gdn.norm_w, ws.gdn_normed,
-                  total_T, Qwen4Config::RMS_EPS, stream);
-              Q4_PROF_END(prof ? &prof->gdn_norm_ms : nullptr); }
             { Q4_PROF_BEGIN(prof ? &prof->gdn_out_ms : nullptr, stream);
               gemm_bf16_tn(ctx.cublas, ws.gdn_normed, lw.gdn.w_out, ws.sub_out,
                            total_T, H, Qwen4Config::GDN_V_DIM, stream);
@@ -662,11 +681,13 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
               Q4_PROF_END(prof ? &prof->qsa_o_ms : nullptr); }
         }
 
-        // Fused Attention inject_add + MLP GroupRMSNorm(+1) in 1 pass!
+        // Fused Attention inject_add + MLP GroupRMSNorm(+1) (+ MLP w_inject dot when total_T > 8!)
         { Q4_PROF_BEGIN(prof ? &prof->hc_inj_add_ms : nullptr, stream);
           qwen4_hc_inject_add_rmsnorm_launch(
               ws.hc_hidden, ws.sub_out, ws.hc_inj, lw.mlp_hc.hc_norm, ws.hc_normed,
-              total_T, Qwen4Config::RMS_EPS, stream);
+              total_T, Qwen4Config::RMS_EPS, stream,
+              (total_T > 8) ? lw.mlp_hc.w_inject : nullptr,
+              (total_T > 8) ? ws.hc_inj : nullptr);
           Q4_PROF_END(prof ? &prof->hc_inj_add_ms : nullptr); }
 
         // MLP MoE sublayer (norm_already_done=true!)
@@ -678,7 +699,9 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
           if (fuse_next_norm) {
               qwen4_hc_inject_add_rmsnorm_launch(
                   ws.hc_hidden, ws.sub_out, ws.hc_inj, weights.layers[l + 1].attn_hc.hc_norm, ws.hc_normed,
-                  total_T, Qwen4Config::RMS_EPS, stream);
+                  total_T, Qwen4Config::RMS_EPS, stream,
+                  (total_T > 8) ? weights.layers[l + 1].attn_hc.w_inject : nullptr,
+                  (total_T > 8) ? ws.hc_inj : nullptr);
           } else {
               qwen4_hc_inject_add_launch(ws.hc_hidden, ws.sub_out, ws.hc_inj, total_T, stream);
           }
@@ -884,11 +907,13 @@ __nv_bfloat16* Qwen4Model::forward_decode(
               Q4_PROF_END(prof ? &prof->qsa_o_ms : nullptr); }
         }
 
-        // Fused attn inject_add + mlp_hc GroupRMSNorm(+1)
+        // Fused attn inject_add + mlp_hc GroupRMSNorm(+1) (+ mlp_hc w_inject when T > 8)
         { Q4_PROF_BEGIN(prof ? &prof->hc_inj_add_ms : nullptr, stream);
           qwen4_hc_inject_add_rmsnorm_launch(
               ws.hc_hidden, ws.sub_out, ws.hc_inj,
-              lw.mlp_hc.hc_norm, ws.hc_normed, T, Qwen4Config::RMS_EPS, stream);
+              lw.mlp_hc.hc_norm, ws.hc_normed, T, Qwen4Config::RMS_EPS, stream,
+              (T > 8) ? lw.mlp_hc.w_inject : nullptr,
+              (T > 8) ? ws.hc_inj : nullptr);
           Q4_PROF_END(prof ? &prof->hc_inj_add_ms : nullptr); }
 
         run_hc_mix(lw.mlp_hc, ws.hc_hidden, ws.mixed_in, ws.hc_inj, T, true, stream, prof, false, /*norm_already_done=*/true);
@@ -901,13 +926,18 @@ __nv_bfloat16* Qwen4Model::forward_decode(
             Q4_PROF_END(prof ? &prof->hc_inj_add_ms : nullptr);
             norm_done = false;
         } else {
-            const __nv_bfloat16* next_norm_w = (l + 1 < Qwen4Config::NUM_LAYERS)
+            const bool has_next_layer = (l + 1 < Qwen4Config::NUM_LAYERS);
+            const __nv_bfloat16* next_norm_w = has_next_layer
                 ? weights.layers[l + 1].attn_hc.hc_norm
                 : weights.final_mixer.hc_norm;
+            const __nv_bfloat16* next_w_inj = (has_next_layer && T > 8)
+                ? weights.layers[l + 1].attn_hc.w_inject
+                : nullptr;
             Q4_PROF_BEGIN(prof ? &prof->hc_inj_add_ms : nullptr, stream);
             qwen4_hc_inject_add_rmsnorm_launch(
                 ws.hc_hidden, ws.sub_out, ws.hc_inj,
-                next_norm_w, ws.hc_normed, T, Qwen4Config::RMS_EPS, stream);
+                next_norm_w, ws.hc_normed, T, Qwen4Config::RMS_EPS, stream,
+                next_w_inj, next_w_inj ? ws.hc_inj : nullptr);
             Q4_PROF_END(prof ? &prof->hc_inj_add_ms : nullptr);
             norm_done = true;
         }
@@ -1039,6 +1069,8 @@ void Qwen4Model::forward_qsa_layer_debug(
 }
 
 void Qwen4Model::destroy() {
+    if (ws.moe_ev_fork) { cudaEventDestroy(ws.moe_ev_fork); ws.moe_ev_fork = nullptr; }
+    if (ws.moe_ev_join) { cudaEventDestroy(ws.moe_ev_join); ws.moe_ev_join = nullptr; }
     pools.state_arena.release();
     pools.kv_arena.release();
     ws.arena.release();

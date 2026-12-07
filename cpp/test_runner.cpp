@@ -3018,7 +3018,7 @@ int run_profile_qwen4_prefill(
     Qwen4Model model;
     model.init_context();
     model.load_weights(model_dir, ple_offload);
-    model.init_workspace_and_pools(8192, 2, 2, 8, 2ULL * 1024 * 1024 * 1024);
+    model.init_workspace_and_pools(8192, 16, 16, 8, 2ULL * 1024 * 1024 * 1024);
 
     cudaStream_t st = model.ctx.stream;
     constexpr int MAX_T = 8192;
@@ -3050,10 +3050,13 @@ int run_profile_qwen4_prefill(
         CUDA_CHECK(cudaMemcpyAsync(d_kv, &kv, 4, cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_last, &last, 4, cudaMemcpyHostToDevice, st));
 
-        // Warmup
-        model.reset_state_slot(0, st);
-        model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
-                              1, T, T, T, MAX_BLKS, st, true, nullptr, false, nullptr);
+        // Warmup (extra iterations on first T=512 to stabilize GPU boost clocks)
+        int n_warm = (T == 512) ? 3 : 1;
+        for (int w = 0; w < n_warm; ++w) {
+            model.reset_state_slot(0, st);
+            model.forward_prefill(d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+                                  1, T, T, T, MAX_BLKS, st, true, nullptr, false, nullptr);
+        }
         CUDA_CHECK(cudaStreamSynchronize(st));
 
         // Clean wall time (without event profiling overhead)
@@ -3085,6 +3088,79 @@ int run_profile_qwen4_prefill(
                p.qsa_qkv_ms, p.qsa_iqk_ms, p.qsa_idx_ms, p.qsa_attn_ms, p.qsa_o_ms);
         printf("  MoE (40x): route=%.2f nvfp4=%.2f shared=%.2f\n",
                p.moe_route_ms, p.moe_nvfp4_ms, p.moe_shared_ms);
+    }
+
+    // Also benchmark graphed forward_decode verify latency at C=1, 4, 8 (q_len=8 -> T=8, 32, 64)
+    printf("\n=== QWEN4 GRAPHED VERIFY LATENCY (b=8, C=1/4/8) ===\n");
+    {
+        constexpr int Q = 8;
+        constexpr int MAX_B = 8;
+        constexpr int MAX_BLKS_V = 64;
+        int32_t *dv_tok = nullptr, *dv_pos = nullptr, *dv_sl = nullptr, *dv_bt = nullptr, *dv_ss = nullptr, *dv_kv = nullptr;
+        CUDA_CHECK(cudaMalloc(&dv_tok, MAX_B * Q * 4));
+        CUDA_CHECK(cudaMalloc(&dv_pos, MAX_B * Q * 4));
+        CUDA_CHECK(cudaMalloc(&dv_sl, MAX_B * Q * 4));
+        CUDA_CHECK(cudaMalloc(&dv_bt, MAX_B * MAX_BLKS_V * 4));
+        CUDA_CHECK(cudaMalloc(&dv_ss, MAX_B * 4));
+        CUDA_CHECK(cudaMalloc(&dv_kv, MAX_B * 4));
+        std::vector<int32_t> vt(MAX_B * Q), vp(MAX_B * Q), vsl(MAX_B * Q), vbt(MAX_B * MAX_BLKS_V), vss(MAX_B), vkv(MAX_B, 520);
+        for (int b = 0; b < MAX_B; ++b) {
+            vss[b] = b;
+            for (int blk = 0; blk < MAX_BLKS_V; ++blk) vbt[b * MAX_BLKS_V + blk] = b * MAX_BLKS_V + blk;
+            for (int q = 0; q < Q; ++q) {
+                vt[b * Q + q] = 1000 + (b * 97 + q * 31) % 30000;
+                vp[b * Q + q] = 512 + q;
+                vsl[b * Q + q] = (b * MAX_BLKS_V + (512 + q) / 16) * 16 + ((512 + q) & 15);
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(dv_tok, vt.data(), vt.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dv_pos, vp.data(), vp.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dv_sl, vsl.data(), vsl.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dv_bt, vbt.data(), vbt.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dv_ss, vss.data(), vss.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(dv_kv, vkv.data(), vkv.size() * 4, cudaMemcpyHostToDevice, st));
+        for (int b = 0; b < MAX_B; ++b) model.reset_state_slot(b, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        for (int C : {1, 4, 8}) {
+            // Warmup (so cuBLAS workspace/heuristic JIT isn't counted in component profile)
+            model.forward_decode(dv_tok, dv_pos, dv_sl, dv_bt, dv_ss, dv_kv, C, Q, MAX_BLKS_V, 2051, false, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            // Profile
+            Qwen4ProfileStats vp_st;
+            model.forward_decode(dv_tok, dv_pos, dv_sl, dv_bt, dv_ss, dv_kv, C, Q, MAX_BLKS_V, 2051, false, st, &vp_st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            // CUDA Graph capture + replay timing (10 iters)
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            model.forward_decode(dv_tok, dv_pos, dv_sl, dv_bt, dv_ss, dv_kv, C, Q, MAX_BLKS_V, 2051, false, st);
+            CUDA_CHECK(cudaStreamEndCapture(st, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            for (int w = 0; w < 3; ++w) CUDA_CHECK(cudaGraphLaunch(ge, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            cudaEvent_t e0, e1;
+            CUDA_CHECK(cudaEventCreate(&e0));
+            CUDA_CHECK(cudaEventCreate(&e1));
+            CUDA_CHECK(cudaEventRecord(e0, st));
+            for (int it = 0; it < 15; ++it) CUDA_CHECK(cudaGraphLaunch(ge, st));
+            CUDA_CHECK(cudaEventRecord(e1, st));
+            CUDA_CHECK(cudaEventSynchronize(e1));
+            float ms = 0.0f;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            double step_ms = (double)ms / 15.0;
+            printf("  [Verify C=%d, b=%d, T=%2d] graph=%.2f ms (%.0f tok/s @ 100%%) | hc=%.2f gdn=%.2f qsa=%.2f moe(route=%.2f nvfp4=%.2f sh=%.2f) lm=%.2f\n",
+                   C, Q, C * Q, step_ms, (double)(C * Q) * 1000.0 / step_ms,
+                   vp_st.hc_norm_ms + vp_st.hc_down_ms + vp_st.hc_up_ms + vp_st.hc_mix_ms + vp_st.hc_inj_add_ms,
+                   vp_st.gdn_qkvz_ms + vp_st.gdn_ba_ms + vp_st.gdn_conv_ms + vp_st.gdn_ssm_ms + vp_st.gdn_norm_ms + vp_st.gdn_out_ms,
+                   vp_st.qsa_qkv_ms + vp_st.qsa_iqk_ms + vp_st.qsa_attn_ms + vp_st.qsa_o_ms,
+                   vp_st.moe_route_ms, vp_st.moe_nvfp4_ms, vp_st.moe_shared_ms, vp_st.lm_head_ms);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
+        }
+        cudaFree(dv_tok); cudaFree(dv_pos); cudaFree(dv_sl); cudaFree(dv_bt); cudaFree(dv_ss); cudaFree(dv_kv);
     }
 
     cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);

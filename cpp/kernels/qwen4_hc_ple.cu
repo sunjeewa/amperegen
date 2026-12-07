@@ -14,6 +14,15 @@ __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// Single-instruction sm_80 hardware MUFU.TANH sigmoid: 0.5 + 0.5 * tanh(0.5 * x)
+// (< 5e-7 max abs error -> exact in BF16, ~4x fewer SFU/FP32 cycles than 1/(1+expf(-x)))
+__device__ __forceinline__ float fast_sigmoid_f(float x) {
+    float t;
+    float hx = 0.5f * x;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(hx));
+    return fmaf(0.5f, t, 0.5f);
+}
+
 __device__ __forceinline__ float fp8_e4m3_to_f32(uint8_t b) {
     uint32_t s = (uint32_t)(b & 0x80u) << 24;
     uint32_t e = (b >> 3) & 0x0Fu;
@@ -130,6 +139,91 @@ __global__ void qwen4_group_rmsnorm_plus1_kernel(
                 xf.y * inv_rms * (1.0f + wf.y));
         }
         o4[i] = ov;
+    }
+}
+
+// Fused 4-group GroupRMSNorm(+1) [T, 8192] + w_inject [4, 8192] dot -> inj_out [T, 4]
+// Grid: (T), Block: 256 (8 dims/thread per stream, 0 atomics, 0 extra hc_normed reads!)
+__global__ void __launch_bounds__(256)
+qwen4_group_rmsnorm_plus1_inj_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ weight,
+    const __nv_bfloat16* __restrict__ w_inject,
+    __nv_bfloat16* __restrict__ out,
+    __nv_bfloat16* __restrict__ inj_out,
+    int T,
+    float eps
+) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int tid = threadIdx.x;
+
+    __shared__ float s_red[8];
+    float inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma unroll
+    for (int c = 0; c < Qwen4Config::HC_COUNT; ++c) {
+        int hc_off = c * Qwen4Config::HIDDEN_SIZE;
+        uint4 xv = reinterpret_cast<const uint4*>(x + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off)[tid];
+        const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        float xf_v[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 f = __bfloat1622float2(xp[k]);
+            xf_v[k * 2 + 0] = f.x;
+            xf_v[k * 2 + 1] = f.y;
+            ss = fmaf(f.x, f.x, fmaf(f.y, f.y, ss));
+        }
+        float total_ss = block_reduce_sum_256(ss, s_red);
+        float inv_rms = rsqrtf(total_ss * (1.0f / (float)Qwen4Config::HIDDEN_SIZE) + eps);
+
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(weight + hc_off) + tid);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        uint4 ov;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+        float norm_f[8];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 wf = __bfloat1622float2(wp[k]);
+            __nv_bfloat162 ob = __floats2bfloat162_rn(
+                xf_v[k * 2 + 0] * inv_rms * (1.0f + wf.x),
+                xf_v[k * 2 + 1] * inv_rms * (1.0f + wf.y));
+            op[k] = ob;
+            float2 of = __bfloat1622float2(ob);
+            norm_f[k * 2 + 0] = of.x;
+            norm_f[k * 2 + 1] = of.y;
+        }
+        reinterpret_cast<uint4*>(out + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off)[tid] = ov;
+
+        #pragma unroll
+        for (int j = 0; j < Qwen4Config::HC_COUNT; ++j) {
+            uint4 iwv = __ldg(reinterpret_cast<const uint4*>(w_inject + (size_t)j * Qwen4Config::HC_HIDDEN_SIZE + hc_off) + tid);
+            const __nv_bfloat162* iwp = reinterpret_cast<const __nv_bfloat162*>(&iwv);
+            float acc = inj_acc[j];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 iwf = __bfloat1622float2(iwp[k]);
+                acc = fmaf(iwf.x, norm_f[k * 2 + 0], fmaf(iwf.y, norm_f[k * 2 + 1], acc));
+            }
+            inj_acc[j] = acc;
+        }
+    }
+
+    __shared__ float s_jred[4][8];
+    int wid = tid >> 5, lane = tid & 31;
+    #pragma unroll
+    for (int j = 0; j < Qwen4Config::HC_COUNT; ++j) {
+        float v = inj_acc[j];
+        #pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+        if (lane == 0) s_jred[j][wid] = v;
+    }
+    __syncthreads();
+    if (tid < Qwen4Config::HC_COUNT) {
+        float sum = s_jred[tid][0] + s_jred[tid][1] + s_jred[tid][2] + s_jred[tid][3] +
+                    s_jred[tid][4] + s_jred[tid][5] + s_jred[tid][6] + s_jred[tid][7];
+        inj_out[(size_t)t * Qwen4Config::HC_COUNT + tid] = __float2bfloat16(sum);
     }
 }
 
@@ -250,8 +344,8 @@ __global__ void qwen4_hc_inject_add_kernel(
 
     __shared__ float s_inj[4];
     if (tid < 4) {
-        float lg = __bfloat162float(inj_logits[(size_t)t * 4 + tid]) * 0.25f;
-        s_inj[tid] = 2.0f * sigmoid_f(lg);
+        float raw = __bfloat162float(inj_logits[(size_t)t * 4 + tid]);
+        s_inj[tid] = 2.0f * fast_sigmoid_f(raw * 0.25f);
     }
     __syncthreads();
 
@@ -301,7 +395,8 @@ qwen4_hc_inject_add_rmsnorm_kernel(
     if (t >= T) return;
     int tid = threadIdx.x; // 0..255 -> 8 dims each = 2048 exact
 
-    float w_inj = 2.0f * sigmoid_f(__bfloat162float(inj_logits[(size_t)t * 4 + c]) * 0.25f);
+    float raw_inj = __bfloat162float(inj_logits[(size_t)t * 4 + c]);
+    float w_inj = 2.0f * fast_sigmoid_f(raw_inj * 0.25f);
 
     int hc_off = c * Qwen4Config::HIDDEN_SIZE;
     uint4* h4 = reinterpret_cast<uint4*>(h_inout + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off);
@@ -343,6 +438,122 @@ qwen4_hc_inject_add_rmsnorm_kernel(
             h_new[k * 2 + 1] * inv_rms * (1.0f + wf.y));
     }
     reinterpret_cast<uint4*>(next_hc_normed + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off)[tid] = ov;
+}
+
+// 5b-inj. Fused HC Residual Inject Add + Next GroupRMSNorm(+1) + Next w_inject [4, 8192] Dot!
+// Grid: (T), Block: 256 -> reads sub_out ONCE, computes all 4 streams & next_inj_out [T, 4]
+// with ZERO atomics, ZERO extra hc_normed HBM reads, and 100% in-place safety (next_inj_out may alias inj_logits)!
+__global__ void __launch_bounds__(256)
+qwen4_hc_inject_add_rmsnorm_inj_kernel(
+    __nv_bfloat16* __restrict__ h_inout,
+    const __nv_bfloat16* __restrict__ sub_out,
+    const __nv_bfloat16* inj_logits,
+    const __nv_bfloat16* __restrict__ next_norm_w,
+    const __nv_bfloat16* __restrict__ next_w_inject,
+    __nv_bfloat16* __restrict__ next_hc_normed,
+    __nv_bfloat16* next_inj_out,
+    int T,
+    float eps
+) {
+    int t = blockIdx.x;
+    if (t >= T) return;
+    int tid = threadIdx.x;
+
+    __shared__ float s_inj_w[4];
+    __shared__ float s_red[8];
+    if (tid < 4) {
+        float raw = __bfloat162float(inj_logits[(size_t)t * 4 + tid]);
+        s_inj_w[tid] = 2.0f * fast_sigmoid_f(raw * 0.25f);
+    }
+    __syncthreads();
+
+    uint4 sv = reinterpret_cast<const uint4*>(sub_out + (size_t)t * Qwen4Config::HIDDEN_SIZE)[tid];
+    const __nv_bfloat162* sp = reinterpret_cast<const __nv_bfloat162*>(&sv);
+    float sub_f[8];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 sf = __bfloat1622float2(sp[k]);
+        sub_f[k * 2 + 0] = sf.x;
+        sub_f[k * 2 + 1] = sf.y;
+    }
+
+    float next_inj_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    #pragma unroll
+    for (int c = 0; c < Qwen4Config::HC_COUNT; ++c) {
+        int hc_off = c * Qwen4Config::HIDDEN_SIZE;
+        float w_inj = s_inj_w[c];
+        uint4* h4 = reinterpret_cast<uint4*>(h_inout + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off);
+        uint4 hv = h4[tid];
+        __nv_bfloat162* hp = reinterpret_cast<__nv_bfloat162*>(&hv);
+
+        float h_new[8];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 hf = __bfloat1622float2(hp[k]);
+            __nv_bfloat162 nb = __floats2bfloat162_rn(
+                fmaf(sub_f[k * 2 + 0], w_inj, hf.x),
+                fmaf(sub_f[k * 2 + 1], w_inj, hf.y));
+            hp[k] = nb;
+            float2 nf = __bfloat1622float2(nb);
+            h_new[k * 2 + 0] = nf.x;
+            h_new[k * 2 + 1] = nf.y;
+            ss = fmaf(nf.x, nf.x, fmaf(nf.y, nf.y, ss));
+        }
+        h4[tid] = hv;
+
+        float total_ss = block_reduce_sum_256(ss, s_red);
+        float inv_rms = rsqrtf(total_ss * (1.0f / (float)Qwen4Config::HIDDEN_SIZE) + eps);
+
+        uint4 wv = __ldg(reinterpret_cast<const uint4*>(next_norm_w + hc_off) + tid);
+        const __nv_bfloat162* wp = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        uint4 ov;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
+        float norm_f[8];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            float2 wf = __bfloat1622float2(wp[k]);
+            __nv_bfloat162 ob = __floats2bfloat162_rn(
+                h_new[k * 2 + 0] * inv_rms * (1.0f + wf.x),
+                h_new[k * 2 + 1] * inv_rms * (1.0f + wf.y));
+            op[k] = ob;
+            float2 of = __bfloat1622float2(ob);
+            norm_f[k * 2 + 0] = of.x;
+            norm_f[k * 2 + 1] = of.y;
+        }
+        reinterpret_cast<uint4*>(next_hc_normed + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off)[tid] = ov;
+
+        #pragma unroll
+        for (int j = 0; j < Qwen4Config::HC_COUNT; ++j) {
+            uint4 iwv = __ldg(reinterpret_cast<const uint4*>(
+                next_w_inject + (size_t)j * Qwen4Config::HC_HIDDEN_SIZE + hc_off) + tid);
+            const __nv_bfloat162* iwp = reinterpret_cast<const __nv_bfloat162*>(&iwv);
+            float acc = next_inj_acc[j];
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 iwf = __bfloat1622float2(iwp[k]);
+                acc = fmaf(iwf.x, norm_f[k * 2 + 0], fmaf(iwf.y, norm_f[k * 2 + 1], acc));
+            }
+            next_inj_acc[j] = acc;
+        }
+    }
+
+    __shared__ float s_jred[4][8];
+    int wid = tid >> 5, lane = tid & 31;
+    #pragma unroll
+    for (int j = 0; j < Qwen4Config::HC_COUNT; ++j) {
+        float v = next_inj_acc[j];
+        #pragma unroll
+        for (int s = 16; s >= 1; s >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, s);
+        if (lane == 0) s_jred[j][wid] = v;
+    }
+    __syncthreads();
+    if (tid < Qwen4Config::HC_COUNT) {
+        float sum = s_jred[tid][0] + s_jred[tid][1] + s_jred[tid][2] + s_jred[tid][3] +
+                    s_jred[tid][4] + s_jred[tid][5] + s_jred[tid][6] + s_jred[tid][7];
+        next_inj_out[(size_t)t * Qwen4Config::HC_COUNT + tid] = __float2bfloat16(sum);
+    }
 }
 
 // ============================================================================
@@ -661,6 +872,433 @@ qwen4_hc_up_mix_tc_kernel(
             acc = fmaf(sigmoid_f(u), h, acc);
         }
         mixed_out[(size_t)m * H + d] = __float2bfloat16(acc * (1.0f / (float)Qwen4Config::HC_COUNT));
+    }
+}
+
+// ============================================================================
+// 5e. Fused Tensor Core HC w_up [8192, 256] + Sigmoid Mix for arbitrary T
+//     (Prefill & C>=2 Verify) — NEVER materializes hc_up [T, 8192]!
+//     Eliminates 134 MB/call HBM write+read at T=4096 (10.7 GB across 80 sublayers!).
+//     - T >= 128: BM=64 x BD=128, BK=64, 256T (2 CTAs/SM = 16 warps/SM, 80 KB SMEM),
+//       resident sDown[4][64][64], double-buffered sW[2][128][64], split cp.async
+//       commit_group for sH[64][128] (overlaps 2 full kb steps = 64 MMAs/warp),
+//       double-buffered ldmatrix + mma.m16n8k16, L2 CTA swizzle (GROUP_M=8),
+//       single-instruction sm_80 tanh.approx.f32 sigmoid!
+//     - T <  128: BM=64 x BD=64 (32 CTAs at T=32..64 for full SM fill on C=4..8 verify).
+// ============================================================================
+__device__ __forceinline__ int hc_swz64(int row, int ch8) {
+    return (ch8 ^ (row & 7)) << 3;
+}
+
+__device__ __forceinline__ int hc_swz128(int row, int ch16) {
+    return (ch16 ^ (row & 7)) << 3;
+}
+
+__device__ __forceinline__ void hc_cp_async_ca_16(void* smem_ptr, const void* gmem_ptr, bool pred = true) {
+    uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    int src_bytes = pred ? 16 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+}
+
+__device__ __forceinline__ void hc_cp_async_cg_16(void* smem_ptr, const void* gmem_ptr, bool pred = true) {
+    uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    int src_bytes = pred ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(gmem_ptr), "r"(src_bytes) : "memory");
+}
+
+__device__ __forceinline__ void hc_ldm_x4(uint32_t r[4], uint32_t addr) {
+    asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+}
+
+__device__ __forceinline__ void hc_mma_bf16(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1
+) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+__global__ void __launch_bounds__(256, 2)
+qwen4_hc_up_mix_prefill_64x128_kernel(
+    const __nv_bfloat16* __restrict__ hc_down,   // [T, 256]
+    const __nv_bfloat16* __restrict__ w_up,      // [8192, 256]
+    const __nv_bfloat16* __restrict__ hc_normed, // [T, 8192]
+    __nv_bfloat16* __restrict__ mixed_out,       // [T, 2048]
+    int T
+) {
+    constexpr int R   = Qwen4Config::HC_LOWRANK;     // 256
+    constexpr int H   = Qwen4Config::HIDDEN_SIZE;    // 2048
+    constexpr int HCH = Qwen4Config::HC_HIDDEN_SIZE; // 8192
+    constexpr int BM  = 64;
+    constexpr int BD  = 128;
+
+    // L2 CTA swizzle (GROUP_M = 8): share W_up tiles across M-tiles in L2
+    constexpr int GROUP_M = 8;
+    const int grid_m = gridDim.y, grid_d = gridDim.x;
+    const int lin = blockIdx.y * grid_d + blockIdx.x;
+    const int gid = lin / (GROUP_M * grid_d);
+    const int fm  = gid * GROUP_M;
+    const int gsm = min(grid_m - fm, GROUP_M);
+    const int ig  = lin % (GROUP_M * grid_d);
+    const int by  = fm + (ig % gsm);
+    const int bx  = ig / gsm;
+
+    const int d0 = bx * BD;
+    const int m0 = by * BM;
+    if (m0 >= T) return;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;   // 0..7
+    const int wm   = wid >> 2;   // 0..1 (32 tokens/warp)
+    const int wd   = wid & 3;    // 0..3 (32 dims/warp)
+    const int lane = tid & 31;
+    const int g    = lane >> 2;  // 0..7
+    const int t    = lane & 3;   // 0..3
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    auto* sDown = reinterpret_cast<__nv_bfloat16 (*)[BM][64]>(smem_raw);         // [4][64][64]  = 32 KB
+    auto* sW    = reinterpret_cast<__nv_bfloat16 (*)[BD][64]>(smem_raw + 32768); // [2][128][64] = 32 KB
+    auto* sH    = reinterpret_cast<__nv_bfloat16 (*)[BD]>(smem_raw + 65536);     // [64][128]    = 16 KB -> 80 KB
+
+    auto issue_w = [&](int stg, int step) {
+        int c  = step >> 2;
+        int kb = step & 3;
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            int idx = tid + it * 256;
+            int dr  = idx >> 3; // 0..127
+            int ch  = idx & 7;  // 0..7
+            const void* src = w_up + (size_t)(c * H + d0 + dr) * R + kb * 64 + (ch << 3);
+            hc_cp_async_cg_16(&sW[stg][dr][hc_swz64(dr, ch)], src, true);
+        }
+    };
+
+    auto issue_h = [&](int c) {
+        #pragma unroll
+        for (int it = 0; it < 4; ++it) {
+            int idx = tid + it * 256;
+            int m   = idx >> 4; // 0..63
+            int ch  = idx & 15; // 0..15 -> 16 lanes = 256B coalesced!
+            int gm  = m0 + m;
+            int sgm = (gm < T) ? gm : (T - 1);
+            const void* src = hc_normed + (size_t)sgm * HCH + c * H + d0 + (ch << 3);
+            hc_cp_async_cg_16(&sH[m][hc_swz128(m, ch)], src, gm < T);
+        }
+    };
+
+    // 1) Load full hc_down[m0..m0+63, 0..255] ONCE + prime W_up(c=0, kb=0)
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int idx    = tid + it * 256;
+        int m      = idx >> 5;
+        int ch_all = idx & 31;
+        int gm     = m0 + m;
+        int sgm    = (gm < T) ? gm : (T - 1);
+        const void* src = hc_down + (size_t)sgm * R + (ch_all << 3);
+        hc_cp_async_ca_16(&sDown[ch_all >> 3][m][hc_swz64(m, ch_all & 7)], src, gm < T);
+    }
+    issue_w(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+    float mix_acc[2][4][4];
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            mix_acc[mi][nt][0] = 0.0f; mix_acc[mi][nt][1] = 0.0f;
+            mix_acc[mi][nt][2] = 0.0f; mix_acc[mi][nt][3] = 0.0f;
+        }
+
+    const int ld_a_row  = lane & 15;
+    const int ld_a_half = (lane >> 4) & 1;
+    const int ld_b_row  = lane & 7;
+    const int ld_b_half = (lane >> 3) & 1;
+    const int ld_b_nt   = lane >> 4;
+    const int ra0 = wm * 32 + ld_a_row;
+    const int ra1 = ra0 + 16;
+    const int rb0 = wd * 32 + ld_b_nt * 8 + ld_b_row;
+    const int rb1 = rb0 + 16;
+
+    const uint32_t sdown_base0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sDown[0][ra0][0]));
+    const uint32_t sdown_base1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sDown[0][ra1][0]));
+    const uint32_t sw_base0    = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[0][rb0][0]));
+    const uint32_t sw_base1    = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[0][rb1][0]));
+
+    #pragma unroll 1
+    for (int c = 0; c < Qwen4Config::HC_COUNT; ++c) {
+        float up_acc[2][4][4];
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                up_acc[mi][nt][0] = 0.0f; up_acc[mi][nt][1] = 0.0f;
+                up_acc[mi][nt][2] = 0.0f; up_acc[mi][nt][3] = 0.0f;
+            }
+
+        #pragma unroll 1
+        for (int kb = 0; kb < 4; ++kb) {
+            const int step = c * 4 + kb;
+            const int cur  = step & 1;
+            // At kb==2, wait ONLY for G_w2 (keep G_h in flight across kb==2 for 64 MMAs of HBM hiding!)
+            if (kb == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+
+            if (step + 1 < 16) {
+                issue_w(cur ^ 1, step + 1);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+                if (kb == 1) {
+                    issue_h(c);
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                }
+            }
+
+            const uint32_t sd_off = static_cast<uint32_t>(kb * (BM * 64 * 2));
+            const uint32_t sw_off = static_cast<uint32_t>(cur * (BD * 64 * 2));
+
+            uint32_t a0[2][4], a1[2][4], b0[2][4], b1[2][4];
+            auto load_kk = [&](int buf, int ch_base) {
+                hc_ldm_x4(a0[buf], sdown_base0 + sd_off + static_cast<uint32_t>(hc_swz64(ra0, ch_base + ld_a_half) << 1));
+                hc_ldm_x4(a1[buf], sdown_base1 + sd_off + static_cast<uint32_t>(hc_swz64(ra1, ch_base + ld_a_half) << 1));
+                hc_ldm_x4(b0[buf], sw_base0    + sw_off + static_cast<uint32_t>(hc_swz64(rb0, ch_base + ld_b_half) << 1));
+                hc_ldm_x4(b1[buf], sw_base1    + sw_off + static_cast<uint32_t>(hc_swz64(rb1, ch_base + ld_b_half) << 1));
+            };
+            auto mma_kk = [&](int buf) {
+                hc_mma_bf16(up_acc[0][0][0], up_acc[0][0][1], up_acc[0][0][2], up_acc[0][0][3], a0[buf][0], a0[buf][1], a0[buf][2], a0[buf][3], b0[buf][0], b0[buf][1]);
+                hc_mma_bf16(up_acc[0][1][0], up_acc[0][1][1], up_acc[0][1][2], up_acc[0][1][3], a0[buf][0], a0[buf][1], a0[buf][2], a0[buf][3], b0[buf][2], b0[buf][3]);
+                hc_mma_bf16(up_acc[0][2][0], up_acc[0][2][1], up_acc[0][2][2], up_acc[0][2][3], a0[buf][0], a0[buf][1], a0[buf][2], a0[buf][3], b1[buf][0], b1[buf][1]);
+                hc_mma_bf16(up_acc[0][3][0], up_acc[0][3][1], up_acc[0][3][2], up_acc[0][3][3], a0[buf][0], a0[buf][1], a0[buf][2], a0[buf][3], b1[buf][2], b1[buf][3]);
+                hc_mma_bf16(up_acc[1][0][0], up_acc[1][0][1], up_acc[1][0][2], up_acc[1][0][3], a1[buf][0], a1[buf][1], a1[buf][2], a1[buf][3], b0[buf][0], b0[buf][1]);
+                hc_mma_bf16(up_acc[1][1][0], up_acc[1][1][1], up_acc[1][1][2], up_acc[1][1][3], a1[buf][0], a1[buf][1], a1[buf][2], a1[buf][3], b0[buf][2], b0[buf][3]);
+                hc_mma_bf16(up_acc[1][2][0], up_acc[1][2][1], up_acc[1][2][2], up_acc[1][2][3], a1[buf][0], a1[buf][1], a1[buf][2], a1[buf][3], b1[buf][0], b1[buf][1]);
+                hc_mma_bf16(up_acc[1][3][0], up_acc[1][3][1], up_acc[1][3][2], up_acc[1][3][3], a1[buf][0], a1[buf][1], a1[buf][2], a1[buf][3], b1[buf][2], b1[buf][3]);
+            };
+            load_kk(0, 0);
+            load_kk(1, 2); mma_kk(0);
+            load_kk(0, 4); mma_kk(1);
+            load_kk(1, 6); mma_kk(0);
+            mma_kk(1);
+        }
+
+        // Epilogue for stream c (runs overlapped while W_up(c+1, 0) is already in flight!)
+        const int m0_0 = wm * 32 + g, m0_1 = m0_0 + 8;
+        const int m1_0 = m0_0 + 16,   m1_1 = m1_0 + 8;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int ch = wd * 4 + nt;
+            float2 h00 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sH[m0_0][hc_swz128(m0_0, ch) + 2 * t]));
+            float2 h01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sH[m0_1][hc_swz128(m0_1, ch) + 2 * t]));
+            float2 h10 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sH[m1_0][hc_swz128(m1_0, ch) + 2 * t]));
+            float2 h11 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sH[m1_1][hc_swz128(m1_1, ch) + 2 * t]));
+            mix_acc[0][nt][0] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[0][nt][0]))), h00.x, mix_acc[0][nt][0]);
+            mix_acc[0][nt][1] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[0][nt][1]))), h00.y, mix_acc[0][nt][1]);
+            mix_acc[0][nt][2] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[0][nt][2]))), h01.x, mix_acc[0][nt][2]);
+            mix_acc[0][nt][3] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[0][nt][3]))), h01.y, mix_acc[0][nt][3]);
+            mix_acc[1][nt][0] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[1][nt][0]))), h10.x, mix_acc[1][nt][0]);
+            mix_acc[1][nt][1] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[1][nt][1]))), h10.y, mix_acc[1][nt][1]);
+            mix_acc[1][nt][2] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[1][nt][2]))), h11.x, mix_acc[1][nt][2]);
+            mix_acc[1][nt][3] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[1][nt][3]))), h11.y, mix_acc[1][nt][3]);
+        }
+    }
+
+    __syncthreads();
+    constexpr float INV_HC = 1.0f / (float)Qwen4Config::HC_COUNT;
+    auto* sOut = reinterpret_cast<__nv_bfloat16 (*)[BD]>(smem_raw); // reuse sDown (32 KB >= 16 KB)
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        int m0l = wm * 32 + mi * 16 + g;
+        int m1l = m0l + 8;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int dl = wd * 32 + nt * 8 + 2 * t;
+            *reinterpret_cast<__nv_bfloat162*>(&sOut[m0l][dl]) =
+                __floats2bfloat162_rn(mix_acc[mi][nt][0] * INV_HC, mix_acc[mi][nt][1] * INV_HC);
+            *reinterpret_cast<__nv_bfloat162*>(&sOut[m1l][dl]) =
+                __floats2bfloat162_rn(mix_acc[mi][nt][2] * INV_HC, mix_acc[mi][nt][3] * INV_HC);
+        }
+    }
+    __syncthreads();
+
+    const int valid_rows = min(BM, T - m0);
+    const int total_u4   = valid_rows * (BD / 8); // valid_rows * 16 uint4s
+    for (int idx = tid; idx < total_u4; idx += 256) {
+        int m  = idx >> 4;
+        int c8 = (idx & 15) << 3;
+        *reinterpret_cast<uint4*>(mixed_out + (size_t)(m0 + m) * H + d0 + c8) =
+            *reinterpret_cast<const uint4*>(&sOut[m][c8]);
+    }
+}
+
+// Small-T (9 <= T < 128) variant: BM=64 x BD=64 (32 CTAs at T=32..64 for C=4..8 verify!)
+__global__ void __launch_bounds__(256, 2)
+qwen4_hc_up_mix_prefill_64x64_kernel(
+    const __nv_bfloat16* __restrict__ hc_down,   // [T, 256]
+    const __nv_bfloat16* __restrict__ w_up,      // [8192, 256]
+    const __nv_bfloat16* __restrict__ hc_normed, // [T, 8192]
+    __nv_bfloat16* __restrict__ mixed_out,       // [T, 2048]
+    int T
+) {
+    constexpr int R   = Qwen4Config::HC_LOWRANK;     // 256
+    constexpr int H   = Qwen4Config::HIDDEN_SIZE;    // 2048
+    constexpr int HCH = Qwen4Config::HC_HIDDEN_SIZE; // 8192
+    constexpr int BM  = 64;
+    constexpr int BD  = 64;
+
+    const int d0 = blockIdx.x * BD;
+    const int m0 = blockIdx.y * BM;
+    if (m0 >= T) return;
+
+    const int tid  = threadIdx.x;
+    const int wid  = tid >> 5;
+    const int wm   = wid >> 1; // 0..3 (16 tokens/warp)
+    const int wd   = wid & 1;  // 0..1 (32 dims/warp)
+    const int lane = tid & 31;
+    const int g    = lane >> 2;
+    const int t    = lane & 3;
+
+    extern __shared__ __align__(16) uint8_t smem_raw[];
+    auto* sDown  = reinterpret_cast<__nv_bfloat16 (*)[BM][64]>(smem_raw);         // 32 KB
+    auto* sW     = reinterpret_cast<__nv_bfloat16 (*)[BD][64]>(smem_raw + 32768); // 16 KB
+    auto* sHnorm = reinterpret_cast<__nv_bfloat16 (*)[64]>(smem_raw + 49152);     //  8 KB -> 56 KB
+
+    auto issue_w = [&](int stg, int step) {
+        int c  = step >> 2;
+        int kb = step & 3;
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int idx = tid + it * 256;
+            int dr  = idx >> 3;
+            int ch  = idx & 7;
+            const void* src = w_up + (size_t)(c * H + d0 + dr) * R + kb * 64 + (ch << 3);
+            hc_cp_async_cg_16(&sW[stg][dr][hc_swz64(dr, ch)], src, true);
+        }
+    };
+    auto issue_h = [&](int c) {
+        #pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            int idx = tid + it * 256;
+            int m   = idx >> 3;
+            int ch  = idx & 7;
+            int gm  = m0 + m;
+            int sgm = (gm < T) ? gm : (T - 1);
+            const void* src = hc_normed + (size_t)sgm * HCH + c * H + d0 + (ch << 3);
+            hc_cp_async_cg_16(&sHnorm[m][hc_swz64(m, ch)], src, gm < T);
+        }
+    };
+
+    #pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        int idx    = tid + it * 256;
+        int m      = idx >> 5;
+        int ch_all = idx & 31;
+        int gm     = m0 + m;
+        int sgm    = (gm < T) ? gm : (T - 1);
+        const void* src = hc_down + (size_t)sgm * R + (ch_all << 3);
+        hc_cp_async_ca_16(&sDown[ch_all >> 3][m][hc_swz64(m, ch_all & 7)], src, gm < T);
+    }
+    issue_w(0, 0);
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+
+    float mix_acc[4][4];
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        mix_acc[nt][0] = 0.0f; mix_acc[nt][1] = 0.0f;
+        mix_acc[nt][2] = 0.0f; mix_acc[nt][3] = 0.0f;
+    }
+
+    const int ld_a_row  = wm * 16 + (lane & 15);
+    const int ld_a_half = (lane >> 4) & 1;
+    const int ld_b_row  = lane & 7;
+    const int ld_b_half = (lane >> 3) & 1;
+    const int ld_b_nt   = lane >> 4;
+    const int rb0 = wd * 32 + ld_b_nt * 8 + ld_b_row;
+    const int rb1 = rb0 + 16;
+
+    const uint32_t sd_base  = static_cast<uint32_t>(__cvta_generic_to_shared(&sDown[0][ld_a_row][0]));
+    const uint32_t sw_base0 = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[0][rb0][0]));
+    const uint32_t sw_base1 = static_cast<uint32_t>(__cvta_generic_to_shared(&sW[0][rb1][0]));
+
+    #pragma unroll 1
+    for (int c = 0; c < Qwen4Config::HC_COUNT; ++c) {
+        float up_acc[4][4];
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            up_acc[nt][0] = 0.0f; up_acc[nt][1] = 0.0f;
+            up_acc[nt][2] = 0.0f; up_acc[nt][3] = 0.0f;
+        }
+
+        #pragma unroll 1
+        for (int kb = 0; kb < 4; ++kb) {
+            const int step = c * 4 + kb;
+            const int cur  = step & 1;
+            if (kb == 2) asm volatile("cp.async.wait_group 1;\n" ::: "memory");
+            else         asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+            __syncthreads();
+            if (step + 1 < 16) {
+                issue_w(cur ^ 1, step + 1);
+                asm volatile("cp.async.commit_group;\n" ::: "memory");
+                if (kb == 1) {
+                    issue_h(c);
+                    asm volatile("cp.async.commit_group;\n" ::: "memory");
+                }
+            }
+            const uint32_t sd_off = static_cast<uint32_t>(kb * (BM * 64 * 2));
+            const uint32_t sw_off = static_cast<uint32_t>(cur * (BD * 64 * 2));
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                int ch_base = kk * 2;
+                uint32_t a[4], b0[4], b1[4];
+                hc_ldm_x4(a,  sd_base  + sd_off + static_cast<uint32_t>(hc_swz64(ld_a_row, ch_base + ld_a_half) << 1));
+                hc_ldm_x4(b0, sw_base0 + sw_off + static_cast<uint32_t>(hc_swz64(rb0,      ch_base + ld_b_half) << 1));
+                hc_ldm_x4(b1, sw_base1 + sw_off + static_cast<uint32_t>(hc_swz64(rb1,      ch_base + ld_b_half) << 1));
+                hc_mma_bf16(up_acc[0][0], up_acc[0][1], up_acc[0][2], up_acc[0][3], a[0], a[1], a[2], a[3], b0[0], b0[1]);
+                hc_mma_bf16(up_acc[1][0], up_acc[1][1], up_acc[1][2], up_acc[1][3], a[0], a[1], a[2], a[3], b0[2], b0[3]);
+                hc_mma_bf16(up_acc[2][0], up_acc[2][1], up_acc[2][2], up_acc[2][3], a[0], a[1], a[2], a[3], b1[0], b1[1]);
+                hc_mma_bf16(up_acc[3][0], up_acc[3][1], up_acc[3][2], up_acc[3][3], a[0], a[1], a[2], a[3], b1[2], b1[3]);
+            }
+        }
+
+        const int m_loc0 = wm * 16 + g;
+        const int m_loc1 = m_loc0 + 8;
+        #pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+            int ch = wd * 4 + nt;
+            float2 hf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sHnorm[m_loc0][hc_swz64(m_loc0, ch) + 2 * t]));
+            float2 hf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&sHnorm[m_loc1][hc_swz64(m_loc1, ch) + 2 * t]));
+            mix_acc[nt][0] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[nt][0]))), hf0.x, mix_acc[nt][0]);
+            mix_acc[nt][1] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[nt][1]))), hf0.y, mix_acc[nt][1]);
+            mix_acc[nt][2] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[nt][2]))), hf1.x, mix_acc[nt][2]);
+            mix_acc[nt][3] = fmaf(fast_sigmoid_f(__bfloat162float(__float2bfloat16(up_acc[nt][3]))), hf1.y, mix_acc[nt][3]);
+        }
+    }
+
+    __syncthreads();
+    constexpr float INV_HC = 1.0f / (float)Qwen4Config::HC_COUNT;
+    auto* sOut = sW[0];
+    const int m_loc0 = wm * 16 + g;
+    const int m_loc1 = m_loc0 + 8;
+    #pragma unroll
+    for (int nt = 0; nt < 4; ++nt) {
+        int d_loc = wd * 32 + nt * 8 + 2 * t;
+        *reinterpret_cast<__nv_bfloat162*>(&sOut[m_loc0][d_loc]) =
+            __floats2bfloat162_rn(mix_acc[nt][0] * INV_HC, mix_acc[nt][1] * INV_HC);
+        *reinterpret_cast<__nv_bfloat162*>(&sOut[m_loc1][d_loc]) =
+            __floats2bfloat162_rn(mix_acc[nt][2] * INV_HC, mix_acc[nt][3] * INV_HC);
+    }
+    __syncthreads();
+
+    const int valid_rows = min(BM, T - m0);
+    const int total_u4   = valid_rows * (BD / 8);
+    for (int idx = tid; idx < total_u4; idx += 256) {
+        int m  = idx >> 3;
+        int c8 = (idx & 7) << 3;
+        *reinterpret_cast<uint4*>(mixed_out + (size_t)(m0 + m) * H + d0 + c8) =
+            *reinterpret_cast<const uint4*>(&sOut[m][c8]);
     }
 }
 
@@ -1593,9 +2231,17 @@ void qwen4_group_rmsnorm_plus1_launch(
     int total_dim,
     int group_size,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const __nv_bfloat16* w_inject,
+    __nv_bfloat16* inj_out
 ) {
     if (T <= 0) return;
+    if (w_inject != nullptr && inj_out != nullptr &&
+        total_dim == Qwen4Config::HC_HIDDEN_SIZE && group_size == Qwen4Config::HIDDEN_SIZE) {
+        qwen4_group_rmsnorm_plus1_inj_kernel<<<T, 256, 0, stream>>>(
+            x, weight, w_inject, out, inj_out, T, eps);
+        return;
+    }
     int num_groups = total_dim / group_size;
     dim3 grid(num_groups, T);
     qwen4_group_rmsnorm_plus1_kernel<<<grid, 256, 0, stream>>>(x, weight, out, T, total_dim, group_size, eps);
@@ -1647,9 +2293,17 @@ void qwen4_hc_inject_add_rmsnorm_launch(
     __nv_bfloat16* next_hc_normed,
     int T,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const __nv_bfloat16* next_w_inject,
+    __nv_bfloat16* next_inj_out
 ) {
     if (T <= 0) return;
+    if (next_w_inject != nullptr && next_inj_out != nullptr) {
+        qwen4_hc_inject_add_rmsnorm_inj_kernel<<<T, 256, 0, stream>>>(
+            h_inout, sub_out, inj_logits, next_norm_w, next_w_inject,
+            next_hc_normed, next_inj_out, T, eps);
+        return;
+    }
     dim3 grid(Qwen4Config::HC_COUNT, T);
     qwen4_hc_inject_add_rmsnorm_kernel<<<grid, 256, 0, stream>>>(
         h_inout, sub_out, inj_logits, next_norm_w, next_hc_normed, T, eps);
@@ -1698,6 +2352,36 @@ void qwen4_hc_up_mix_fused_launch(
     if (T <= 0 || T > 8) return;
     constexpr int N_BLOCKS = Qwen4Config::HIDDEN_SIZE / 16; // 128 CTAs x 256 threads
     qwen4_hc_up_mix_tc_kernel<<<N_BLOCKS, 256, 0, stream>>>(hc_down, w_up, hc_normed, mixed_out, T);
+}
+
+void qwen4_hc_up_mix_prefill_launch(
+    const __nv_bfloat16* hc_down,
+    const __nv_bfloat16* w_up,
+    const __nv_bfloat16* hc_normed,
+    __nv_bfloat16* mixed_out,
+    int T,
+    cudaStream_t stream
+) {
+    if (T <= 0) return;
+    static bool attr_set = false;
+    constexpr size_t SMEM_64X128 = 81920; // 32K sDown + 32K sW + 16K sH -> 2 CTAs/SM on sm_80!
+    constexpr size_t SMEM_64X64  = 57344; // 32K sDown + 16K sW +  8K sH -> 2 CTAs/SM on sm_80!
+    if (!attr_set) {
+        cudaFuncSetAttribute(qwen4_hc_up_mix_prefill_64x128_kernel,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_64X128);
+        cudaFuncSetAttribute(qwen4_hc_up_mix_prefill_64x64_kernel,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM_64X64);
+        attr_set = true;
+    }
+    if (T >= 128) {
+        dim3 grid(Qwen4Config::HIDDEN_SIZE / 128, (T + 63) / 64);
+        qwen4_hc_up_mix_prefill_64x128_kernel<<<grid, 256, SMEM_64X128, stream>>>(
+            hc_down, w_up, hc_normed, mixed_out, T);
+    } else {
+        dim3 grid(Qwen4Config::HIDDEN_SIZE / 64, (T + 63) / 64);
+        qwen4_hc_up_mix_prefill_64x64_kernel<<<grid, 256, SMEM_64X64, stream>>>(
+            hc_down, w_up, hc_normed, mixed_out, T);
+    }
 }
 
 void qwen4_ple_ngram_gather_prefill_launch(

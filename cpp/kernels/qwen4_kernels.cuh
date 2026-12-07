@@ -21,6 +21,7 @@ void qwen4_embed_repeat_hc_launch(
 
 // Grouped GemmaRMSNorm (+1): normalizes every group of `group_size` elements independently
 // with weight (1.0f + w[col]) in FP32. Supports total_dim=8192, group_size=2048 or 8192, or D=2048.
+// Optionally fuses w_inject [4, 8192] projection into inj_out [T, 4] (when total_dim==8192, group_size==2048).
 void qwen4_group_rmsnorm_plus1_launch(
     const __nv_bfloat16* x,           // [T, total_dim]
     const __nv_bfloat16* weight,      // [total_dim]
@@ -29,7 +30,9 @@ void qwen4_group_rmsnorm_plus1_launch(
     int total_dim,
     int group_size,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* w_inject = nullptr, // [4, 8192] (optional fused inj_proj)
+    __nv_bfloat16* inj_out = nullptr);       // [T, 4]
 
 // Elementwise SiLU(x * 0.25f) in-place on [T, 256] after w_down projection
 void qwen4_hc_down_silu_scale_launch(
@@ -58,8 +61,10 @@ void qwen4_hc_inject_add_launch(
     int T,
     cudaStream_t stream);
 
-// Fused HC residual inject add + next sublayer GroupRMSNorm(+1) in 1 pass (bit-exact!):
-// Updates h_inout in-place AND writes normalized output into next_hc_normed [T, 8192].
+// Fused HC residual inject add + next sublayer GroupRMSNorm(+1) (+ optional next w_inject [4, 8192]) in 1 pass!
+// Updates h_inout in-place, writes normalized output into next_hc_normed [T, 8192], and when
+// next_w_inject != nullptr && next_inj_out != nullptr, computes next_inj_out [T, 4] in-place safely
+// (next_inj_out may alias inj_logits!).
 void qwen4_hc_inject_add_rmsnorm_launch(
     __nv_bfloat16* h_inout,           // [T, 8192]
     const __nv_bfloat16* sub_out,     // [T, 2048]
@@ -68,7 +73,9 @@ void qwen4_hc_inject_add_rmsnorm_launch(
     __nv_bfloat16* next_hc_normed,    // [T, 8192]
     int T,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* next_w_inject = nullptr, // [4, 8192]
+    __nv_bfloat16* next_inj_out = nullptr);       // [T, 4] (may alias inj_logits)
 
 // Fused TC HC w_down [256, 8192] + SiLU(x*0.25) + optional w_inject [4, 8192] for small T (1..8).
 // w_down_inj is contiguous [260, 8192] when inj_out != nullptr, else [256, 8192].
@@ -85,6 +92,16 @@ void qwen4_hc_down_inj_fused_launch(
 
 // Fused TC HC w_up [8192, 256] + sigmoid mix for small T (1..8), never materializing hc_up [T, 8192]!
 void qwen4_hc_up_mix_fused_launch(
+    const __nv_bfloat16* hc_down,     // [T, 256]
+    const __nv_bfloat16* w_up,        // [8192, 256]
+    const __nv_bfloat16* hc_normed,   // [T, 8192]
+    __nv_bfloat16* mixed_out,         // [T, 2048]
+    int T,
+    cudaStream_t stream);
+
+// Fused TC HC w_up [8192, 256] + sigmoid mix for arbitrary T (prefill & C>=2 verify)!
+// Never materializes hc_up [T, 8192] (-134 MB HBM traffic per call at T=4096).
+void qwen4_hc_up_mix_prefill_launch(
     const __nv_bfloat16* hc_down,     // [T, 256]
     const __nv_bfloat16* w_up,        // [8192, 256]
     const __nv_bfloat16* hc_normed,   // [T, 8192]
@@ -394,7 +411,9 @@ void qwen4_gdn_commit_replay_states_launch(
     int q_len,
     cudaStream_t stream);
 
-// Tensor Core Chunk-64 WY prefill (FP32 ssm_states!)
+// Tensor Core Chunk-64 WY prefill (FP32 ssm_states!, warp-specialized inter-state, block-16 tril inverse).
+// When qkvz != nullptr && norm_w != nullptr, fuses per-head RMSNorm + sigmoid(z) directly into chunk_output
+// (eliminating the separate gdn_norm launch and ws.gdn_out HBM round-trip)!
 void qwen4_gdn_chunked_prefill_launch(
     const __nv_bfloat16* conv_out,    // [total_T, 8192]
     const __nv_bfloat16* ba,          // [total_T, 64]
@@ -403,11 +422,14 @@ void qwen4_gdn_chunked_prefill_launch(
     float* ssm_states,                // [num_slots, 32, 128, 128] FP32
     const int32_t* state_slots,       // [B]
     const int32_t* cu_seqlens,        // [B + 1]
-    __nv_bfloat16* out,               // [total_T, 32, 128]
+    __nv_bfloat16* out,               // [total_T, 32, 128] (raw o, or fused normed*sigmoid(z) if qkvz!=null)
     Qwen4GdnPrefillWorkspace& ws,
     int B,
     int total_T,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* qkvz = nullptr,   // [total_T, 12288] (optional fused gdn_norm)
+    const __nv_bfloat16* norm_w = nullptr, // [128] (optional fused gdn_norm)
+    float norm_eps = 1e-6f);
 
 // Plain RMSNorm (NO +1) per 128-dim head, multiplied by SIGMOID(z)!
 // qkvz: [T, 12288], z starts at col 8192.
@@ -655,8 +677,10 @@ void qwen4_moe_nvfp4_decode_launch(
     bool already_grouped = false,
     bool all_normal_scales = false);
 
-// Fused 100%-GPU Grouped-MoE NVFP4 Tensor Core Prefill (zero sync, zero D2H/H2D, zero BF16 weight dequant!)
-// Uses already-packed Warp-MMA weights directly with BM=16/32/64 M-tiling, fused W13+SwiGLU, and vectorized scatter-reduce.
+// Fused 100%-GPU Grouped-MoE NVFP4 Tensor Core Prefill & Multi-Request Verify (T > 16).
+// 100% CUDA-graph safe (zero sync, zero D2H/H2D, zero BF16 weight dequant!).
+// Uses already-packed Warp-MMA weights directly with BM=8/16/32/64 M-tiling, PTX L2 prefetch,
+// fused W13+SwiGLU, and vectorized scatter-reduce (+ optional fused shared-expert gate dot & add!).
 void qwen4_moe_nvfp4_prefill_launch(
     const __nv_bfloat16* x,           // [T, 2048]
     const int32_t* topk_ids,          // [T * 8]
@@ -679,7 +703,18 @@ void qwen4_moe_nvfp4_prefill_launch(
     __nv_bfloat16* out,               // [T, 2048]
     int T,
     cudaStream_t stream,
-    bool all_normal_scales = false);
+    bool all_normal_scales = false,
+    const __nv_bfloat16* sh_down = nullptr,   // optional [T, 2048] fused shared gated add!
+    const __nv_bfloat16* w_sh_gate = nullptr);// optional [1, 2048] fused dot(x, w_sh_gate) -> sigmoid!
+
+// Graph-capturable L2 expert weight prefetcher (issues PTX prefetch.global.L2 on active experts).
+// Safe to launch on an auxiliary stream inside a CUDA graph fork-join branch!
+void qwen4_moe_l2_prefetch_experts_launch(
+    const int32_t* topk_ids,          // [T * 8]
+    const uint8_t* w_u8,              // [256, expert_bytes]
+    size_t expert_bytes,
+    int T,
+    cudaStream_t stream);
 
 // Offline warp-MMA layout packers for NVFP4 MoE weights (zero extra VRAM, zero quality loss!):
 //   W_packed: uint4[N/16, K/64, 32] (512B coalesced per warp LDG.128, matches unpack_e2m1x8_to_h2x4_raw)
