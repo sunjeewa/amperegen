@@ -7,7 +7,7 @@ Single-binary C++20/CUDA (`sm_80+`) LLM inference engine and OpenAI HTTP/SSE ser
 
 **Highlights on a single 210W CMP 170HX 64GB (`sm_80`) running `Qwen4-35B-A3B-NVFP4` + `DFlash2`:**
 - **Prefill:** up to **12,328 tok/s** standalone kernel
-- **Decode:** **340 tok/s** 6-domain mean, up to **550 tok/s** peak 
+- **Decode:** **340 tok/s** 6-domain mean, up to **550 tok/s** peak
 - **Serving:** **2.37M** KV token pool (`--ple-offload cpu`), **~18s** cold boot, **102 ms** warm 8K multi-turn TTFT
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md) for full benchmarks and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for kernel details.
@@ -19,8 +19,8 @@ The model family and weight format are auto-detected from `--model-path`.
 | Model | Format | Weights VRAM | Speculative Draft |
 |---|---|---:|---|
 | [`Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE | 23.8 GB (`--ple-offload cpu`) / 44.3 GB | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) or built-in MTP |
-| [`Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) |
-| [`Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | [`DFlash2`](https://huggingface.co/Qwen/Qwen3.8-27B-DFlash2) |
+| [`Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
+| [`Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 + MXFP8 | 17.6 GB | Built-in DSpark MTP |
 
 ## Build
@@ -87,10 +87,26 @@ Systemd service templates live in [docs/amperegen-qwen4.service](docs/amperegen-
 
 </details>
 
+## API Usage
+
+The server is OpenAI-compatible:
+
+```bash
+curl http://127.0.0.1:8000/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "Explain paged KV caching in two sentences."}],
+    "stream": true
+  }
+```
+
+Responses stream as OpenAI-style SSE chunks; `--served-model-name` overrides the model name reported by `/v1/models`.
+
 ## Tests & Benchmarks
 
 ```bash
-ctest --test-dir build --output-on-failure          # GoogleTest suite (58 CPU + GPU tests; -L cpu / -L gpu)
+ctest --test-dir build --output-on-failure          # GoogleTest suite (CPU + GPU; -L cpu / -L gpu)
 ./build/amperegen_test --test-qwen4-dflash --ple-offload cpu --block-size 8 \
   --model-dir /path/to/Qwen4-35B-A3B-NVFP4 --draft-dir /path/to/Qwen4-35B-A3B-Dflash2
 python3 tools/bench_standard.py --base-url http://127.0.0.1:8000 --preset standard
