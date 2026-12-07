@@ -3,12 +3,13 @@
 [![CI](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml/badge.svg)](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Single-binary C++20/CUDA (`sm_80+`) LLM inference engine and OpenAI HTTP/SSE server. Native BPE tokenization, Jinja chat templates, custom Tensor Core kernels, paged KV + hybrid prefix caching, and lossless speculative decoding.
+Single-binary C++20/CUDA (`sm_80+`) LLM inference engine and OpenAI HTTP/SSE server. Native BPE tokenization, Jinja chat templates, custom Tensor Core kernels, paged KV + hybrid prefix caching, lossless speculative decoding, and OpenAI-compatible streaming tool/function calling.
 
 **Highlights on a single 210W CMP 170HX 64GB (`sm_80`) running `Qwen4-35B-A3B-NVFP4` + `DFlash2`:**
 - **Prefill:** up to **12,328 tok/s** standalone kernel
 - **Decode:** **340 tok/s** 6-domain mean, up to **550 tok/s** peak
 - **Serving:** **2.37M** KV token pool (`--ple-offload cpu`), **~18s** cold boot, **102 ms** warm 8K multi-turn TTFT
+- **Agents:** drop-in OpenAI-compatible backend with streaming tool calls — power coding agents like pi or Claude Code (see [API Usage](#api-usage))
 
 See [docs/BENCHMARK.md](docs/BENCHMARK.md) for full benchmarks and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for kernel details.
 
@@ -23,7 +24,23 @@ The model family and weight format are auto-detected from `--model-path`.
 | [`Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 + MXFP8 | 17.6 GB | Built-in DSpark MTP |
 
+## Verified Hardware
+
+| Hardware | Status |
+|---|---|
+| NVIDIA CMP 170HX 64GB (`sm_80`, 210W) | Fully benchmarked — see [docs/BENCHMARK.md](docs/BENCHMARK.md) (vs SGLang; 200K-context verified, 0 OOM at 16 concurrent requests) |
+| Any `sm_80` datacenter GPU (A100-class) | Supported; portable x86_64-v3 `sm_80` binaries built & linkage-checked in CI |
+| Blackwell / RTX 50-series (`sm_120`) | Supported, requires CUDA 12.8+ (`-DCMAKE_CUDA_ARCHITECTURES="120"`) |
+
 ## Build
+
+**Prebuilt packages:** every [GitHub Release](https://github.com/sunjeewa/amperegen/releases) ships Linux x86_64 (CUDA 12.8) assets as `.tar.gz`, `.deb`, and `.rpm` in two flavors — **Slim** (uses the host's cuBLAS) and **Full** (bundles cuBLAS + cuBLASLt, so no CUDA toolkit is needed on the target):
+
+```bash
+sudo dpkg -i amperegen-slim_*.deb   # or the -full package, .rpm, or .tar.gz
+```
+
+### Building from source
 
 Requires CUDA 12.x (12.8+ for `sm_120`), C++20, CMake ≥ 3.24, Ninja, `pkg-config`, `libpcre2-8`, and `libutf8proc`.
 
@@ -89,19 +106,42 @@ Systemd service templates live in [docs/amperegen-qwen4.service](docs/amperegen-
 
 ## API Usage
 
-The server is OpenAI-compatible:
+The server is OpenAI-compatible (`/v1/chat/completions`, `/v1/completions`, `/v1/models`, `/health`), including **streaming tool/function calling** — tool definitions are parsed per model family and results stream back as `tool_calls` deltas:
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "qwen4-35b-a3b",
-    "messages": [{"role": "user", "content": "Explain paged KV caching in two sentences."}],
+    "messages": [{"role": "user", "content": "What is the weather in Tokyo?"}],
+    "tools": [{"type": "function", "function": {
+      "name": "get_weather", "description": "Get current weather",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }}],
     "stream": true
   }
 ```
 
 Responses stream as OpenAI-style SSE chunks; `--served-model-name` overrides the model name reported by `/v1/models`.
+
+### Use with coding agents
+
+Any OpenAI-compatible agent can point straight at amperegen. **pi** connects directly via a custom provider (`~/.pi/agent/models.json`):
+
+```json
+{
+  "providers": {
+    "amperegen": {
+      "baseUrl": "http://127.0.0.1:8000/v1",
+      "api": "openai-completions",
+      "apiKey": "sk-local",
+      "models": [{ "id": "qwen4-35b-a3b", "name": "Qwen4-35B-A3B (local)" }]
+    }
+  }
+}
+```
+
+**Claude Code** speaks the Anthropic Messages API, so route it through a local gateway such as [claude-code-router](https://github.com/musistudio/claude-code-router) or LiteLLM with `http://127.0.0.1:8000` as an OpenAI-compatible upstream. Tool definitions pass through end-to-end, so agent loops (file edits, shell commands) work unmodified.
 
 ## Tests & Benchmarks
 
