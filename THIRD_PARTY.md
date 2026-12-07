@@ -15,7 +15,10 @@ Vendored under `third_party/nlohmann/` (Copyright Niels Lohmann, MIT License,
 [third_party/nlohmann/LICENSE.MIT](third_party/nlohmann/LICENSE.MIT)) for JSON parsing in `tokenizer.cpp` and `minja`.
 
 ## PCRE2 (BSD-3-Clause) & utf8proc (MIT)
-Linked dynamically at runtime for Unicode regex pre-tokenization (`libpcre2-8`) and Unicode normalization (`libutf8proc`).
+Used for Unicode regex pre-tokenization (`libpcre2-8`) and Unicode normalization (`libutf8proc`); linked dynamically in local builds or statically in portable release packages (`AMPEREGEN_STATIC_DEPS=ON`).
+
+## NVIDIA CUDA Redistributable Libraries (NVIDIA CUDA EULA)
+Full prebuilt release packages (`AMPEREGEN_BUNDLE_CUDA=ON`) bundle NVIDIA CUDA redistributable runtime libraries (`libcudart_static`, `libcublas.so.12`, `libcublasLt.so.12`) under Attachment A of the NVIDIA CUDA Toolkit End User License Agreement. The `amperegen` source code remains licensed under Apache-2.0.
 
 ## GoogleTest (BSD-3-Clause)
 Used strictly for unit test binaries when `AMPEREGEN_BUILD_TESTS=ON` (not linked into the `amperegen` server or `amperegen_test` binaries); resolved via system `GTest` or fetched automatically from [google/googletest](https://github.com/google/googletest) via CMake `FetchContent`.

@@ -1,11 +1,15 @@
 cmake_minimum_required(VERSION 3.22)
 
+set(AMPEREGEN_VERSION "0.3.1" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
 option(AMPEREGEN_CPU_ONLY "Build only CPU libraries and unit tests (no CUDA required)" OFF)
 option(AMPEREGEN_BUILD_TESTS "Build GoogleTest unit test suites" ON)
 option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=native" OFF)
+option(AMPEREGEN_STATIC_DEPS "Statically link cudart, pcre2, utf8proc, libstdc++, libgcc for portable Linux packages" OFF)
+option(AMPEREGEN_BUNDLE_CUDA "Bundle libcublas.so.12 and libcublasLt.so.12 in install/CPack packages" OFF)
+option(AMPEREGEN_STRIP_INSTALL "Strip installed amperegen executables (never touches bundled CUDA libs)" OFF)
 
 if(AMPEREGEN_CPU_ONLY)
-    project(amperegen LANGUAGES CXX)
+    project(amperegen VERSION ${AMPEREGEN_VERSION} LANGUAGES CXX)
 else()
     # Set default CUDA architectures BEFORE project(... LANGUAGES CUDA), otherwise CMake initializes it to 52!
     # Auto-detects native GPU (sm_80, sm_86, sm_89, sm_90, sm_120, etc.) on CMake >= 3.24.
@@ -18,7 +22,7 @@ else()
         endif()
     endif()
 
-    project(amperegen LANGUAGES CXX CUDA)
+    project(amperegen VERSION ${AMPEREGEN_VERSION} LANGUAGES CXX CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
@@ -71,10 +75,24 @@ target_include_directories(amperegen_tokenizer SYSTEM PRIVATE
     ${AMPEREGEN_TOK_SYS_INCLUDES}
 )
 target_compile_options(amperegen_tokenizer PRIVATE ${AMPEREGEN_CXX_FLAGS})
-target_link_libraries(amperegen_tokenizer PRIVATE
-    ${PCRE2_LINK_LIBRARIES}
-    ${UTF8PROC_LINK_LIBRARIES}
-)
+if(AMPEREGEN_STATIC_DEPS)
+    find_library(AMPEREGEN_PCRE2_STATIC NAMES libpcre2-8.a HINTS ${PCRE2_LIBRARY_DIRS} /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib)
+    find_library(AMPEREGEN_UTF8PROC_STATIC NAMES libutf8proc.a HINTS ${UTF8PROC_LIBRARY_DIRS} /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib)
+    if(NOT AMPEREGEN_PCRE2_STATIC OR NOT AMPEREGEN_UTF8PROC_STATIC)
+        message(FATAL_ERROR
+            "AMPEREGEN_STATIC_DEPS=ON requires static libpcre2-8.a (${AMPEREGEN_PCRE2_STATIC}) and libutf8proc.a (${AMPEREGEN_UTF8PROC_STATIC})")
+    endif()
+    message(STATUS "amperegen static deps: pcre2=${AMPEREGEN_PCRE2_STATIC}, utf8proc=${AMPEREGEN_UTF8PROC_STATIC}")
+    target_link_libraries(amperegen_tokenizer PRIVATE
+        ${AMPEREGEN_PCRE2_STATIC}
+        ${AMPEREGEN_UTF8PROC_STATIC}
+    )
+else()
+    target_link_libraries(amperegen_tokenizer PRIVATE
+        ${PCRE2_LINK_LIBRARIES}
+        ${UTF8PROC_LINK_LIBRARIES}
+    )
+endif()
 
 # CPU-only mmap safetensors loader (shared by amperegen_core and CPU unit tests)
 add_library(amperegen_safetensors STATIC
@@ -176,13 +194,25 @@ if(NOT AMPEREGEN_CPU_ONLY)
         $<$<COMPILE_LANGUAGE:CUDA>:${AMPEREGEN_CUDA_FLAGS}>
     )
 
-    target_link_libraries(amperegen_core PUBLIC
-        amperegen_safetensors
-        CUDA::cudart
-        CUDA::cublas
-        CUDA::cublasLt
-        Threads::Threads
-    )
+    if(AMPEREGEN_STATIC_DEPS)
+        target_link_libraries(amperegen_core PUBLIC
+            amperegen_safetensors
+            CUDA::cudart_static
+            CUDA::cublas
+            CUDA::cublasLt
+            Threads::Threads
+            ${CMAKE_DL_LIBS}
+            rt
+        )
+    else()
+        target_link_libraries(amperegen_core PUBLIC
+            amperegen_safetensors
+            CUDA::cudart
+            CUDA::cublas
+            CUDA::cublasLt
+            Threads::Threads
+        )
+    endif()
 
     # Standalone layer & model verification runner (Stage 0/1/2/3 tests + weight plugin self-tests + benchmark)
     add_executable(amperegen_test
@@ -198,6 +228,156 @@ if(NOT AMPEREGEN_CPU_ONLY)
     )
     target_compile_options(amperegen PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen PRIVATE amperegen_core amperegen_tokenizer)
+
+    if(AMPEREGEN_STATIC_DEPS)
+        foreach(_exe IN ITEMS amperegen amperegen_test)
+            target_link_options(${_exe} PRIVATE
+                -static-libstdc++
+                -static-libgcc
+                -Wl,--disable-new-dtags
+            )
+            set_target_properties(${_exe} PROPERTIES
+                INSTALL_RPATH "\$ORIGIN/../lib/amperegen:\$ORIGIN/../lib"
+                BUILD_WITH_INSTALL_RPATH OFF
+            )
+        endforeach()
+    endif()
+
+    # ========================================================================
+    # Install & CPack Packaging (TGZ / DEB / RPM — Slim & Full CUDA bundles)
+    # ========================================================================
+    install(TARGETS amperegen amperegen_test
+        RUNTIME DESTINATION bin
+    )
+    install(FILES
+        README.md
+        LICENSE
+        THIRD_PARTY.md
+        docs/BENCHMARK.md
+        docs/ARCHITECTURE.md
+        docs/amperegen-qwen4.service
+        docs/amperegen.service
+        docs/amperegen-int4.service
+        DESTINATION share/doc/amperegen
+    )
+
+    if(AMPEREGEN_STRIP_INSTALL)
+        find_program(AMPEREGEN_STRIP_EXE strip REQUIRED)
+        install(CODE "
+            foreach(_b IN ITEMS amperegen amperegen_test)
+                set(_p \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/bin/\${_b}\")
+                if(EXISTS \"\${_p}\")
+                    execute_process(
+                        COMMAND \"${AMPEREGEN_STRIP_EXE}\" --strip-unneeded \"\${_p}\"
+                        RESULT_VARIABLE _strip_rc
+                    )
+                    if(NOT _strip_rc EQUAL 0)
+                        message(FATAL_ERROR \"strip failed on \${_p} (exit \${_strip_rc})\")
+                    endif()
+                endif()
+            endforeach()
+        ")
+    endif()
+
+    if(AMPEREGEN_BUNDLE_CUDA)
+        set(_cublas_cand "${CUDAToolkit_LIBRARY_DIR}/libcublas.so.12")
+        set(_cublaslt_cand "${CUDAToolkit_LIBRARY_DIR}/libcublasLt.so.12")
+        if(NOT EXISTS "${_cublas_cand}")
+            get_target_property(_cublas_cand CUDA::cublas IMPORTED_LOCATION)
+        endif()
+        if(NOT EXISTS "${_cublaslt_cand}")
+            get_target_property(_cublaslt_cand CUDA::cublasLt IMPORTED_LOCATION)
+        endif()
+        file(REAL_PATH "${_cublas_cand}" AMPEREGEN_CUBLAS_REAL)
+        file(REAL_PATH "${_cublaslt_cand}" AMPEREGEN_CUBLASLT_REAL)
+        if(NOT EXISTS "${AMPEREGEN_CUBLAS_REAL}" OR NOT EXISTS "${AMPEREGEN_CUBLASLT_REAL}")
+            message(FATAL_ERROR
+                "AMPEREGEN_BUNDLE_CUDA=ON could not locate libcublas.so.12 (${AMPEREGEN_CUBLAS_REAL}) or libcublasLt.so.12 (${AMPEREGEN_CUBLASLT_REAL})")
+        endif()
+        find_program(AMPEREGEN_PATCHELF_EXE patchelf REQUIRED)
+        message(STATUS "amperegen bundling CUDA libs: ${AMPEREGEN_CUBLAS_REAL}, ${AMPEREGEN_CUBLASLT_REAL}")
+        install(FILES "${AMPEREGEN_CUBLAS_REAL}"
+            DESTINATION lib/amperegen
+            RENAME libcublas.so.12
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+        )
+        install(FILES "${AMPEREGEN_CUBLASLT_REAL}"
+            DESTINATION lib/amperegen
+            RENAME libcublasLt.so.12
+            PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE
+        )
+        install(CODE "
+            foreach(_so IN ITEMS libcublas.so.12 libcublasLt.so.12)
+                set(_p \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/lib/amperegen/\${_so}\")
+                if(EXISTS \"\${_p}\")
+                    execute_process(
+                        COMMAND \"${AMPEREGEN_PATCHELF_EXE}\" --force-rpath --set-rpath \"\$ORIGIN\" \"\${_p}\"
+                        RESULT_VARIABLE _patch_rc
+                    )
+                    if(NOT _patch_rc EQUAL 0)
+                        message(FATAL_ERROR \"patchelf failed on \${_p} (exit \${_patch_rc})\")
+                    endif()
+                endif()
+            endforeach()
+        ")
+    endif()
+
+    set(AMPEREGEN_CUDA_TAG "cu${CUDAToolkit_VERSION_MAJOR}${CUDAToolkit_VERSION_MINOR}")
+    if(AMPEREGEN_BUNDLE_CUDA)
+        set(CPACK_PACKAGE_NAME "amperegen")
+        set(AMPEREGEN_PKG_FLAVOR "full")
+        set(AMPEREGEN_PKG_CONFLICTS "amperegen-slim")
+        set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Bare-metal C++20/CUDA LLM inference engine and OpenAI server (bundled CUDA 12 runtime)")
+    else()
+        set(CPACK_PACKAGE_NAME "amperegen-slim")
+        set(AMPEREGEN_PKG_FLAVOR "slim")
+        set(AMPEREGEN_PKG_CONFLICTS "amperegen")
+        set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Bare-metal C++20/CUDA LLM inference engine and OpenAI server (slim; uses host CUDA 12 cuBLAS)")
+    endif()
+
+    set(CPACK_PACKAGE_VENDOR "amperegen")
+    set(CPACK_PACKAGE_CONTACT "https://github.com/sunjeewa/amperegen")
+    set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/sunjeewa/amperegen")
+    set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+    set(CPACK_RESOURCE_FILE_LICENSE "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE")
+    set(CPACK_STRIP_FILES OFF)
+
+    # DEB settings
+    set(CPACK_DEBIAN_PACKAGE_ARCHITECTURE "amd64")
+    set(CPACK_DEBIAN_PACKAGE_SECTION "science")
+    set(CPACK_DEBIAN_PACKAGE_MAINTAINER "amperegen <https://github.com/sunjeewa/amperegen>")
+    set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS OFF)
+    set(CPACK_DEBIAN_PACKAGE_DEPENDS "libc6 (>= 2.34)")
+    set(CPACK_DEBIAN_PACKAGE_CONFLICTS "${AMPEREGEN_PKG_CONFLICTS}")
+    set(CPACK_DEBIAN_PACKAGE_REPLACES "${AMPEREGEN_PKG_CONFLICTS}")
+    set(CPACK_DEBIAN_COMPRESSION_TYPE "gzip")
+
+    # RPM settings
+    set(CPACK_RPM_PACKAGE_ARCHITECTURE "x86_64")
+    set(CPACK_RPM_PACKAGE_RELEASE "1")
+    set(CPACK_RPM_PACKAGE_LICENSE "Apache-2.0")
+    set(CPACK_RPM_PACKAGE_GROUP "Applications/Engineering")
+    set(CPACK_RPM_PACKAGE_AUTOREQPROV " no")
+    set(CPACK_RPM_PACKAGE_REQUIRES "glibc >= 2.34")
+    set(CPACK_RPM_PACKAGE_CONFLICTS "${AMPEREGEN_PKG_CONFLICTS}")
+    set(CPACK_RPM_COMPRESSION_TYPE "gzip")
+    set(CPACK_RPM_SPEC_MORE_DEFINE "%define __os_install_post %{nil}\n%define _build_id_links none")
+    set(CPACK_RPM_EXCLUDE_FROM_AUTO_FILELIST_ADDITION
+        /usr
+        /usr/bin
+        /usr/lib
+        /usr/lib64
+        /usr/share
+        /usr/share/doc
+    )
+
+    configure_file(
+        "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CPackOptions.cmake.in"
+        "${CMAKE_CURRENT_BINARY_DIR}/CPackOptions.cmake"
+        @ONLY
+    )
+    set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_CURRENT_BINARY_DIR}/CPackOptions.cmake")
+    include(CPack)
 endif()
 
 if(AMPEREGEN_BUILD_TESTS)

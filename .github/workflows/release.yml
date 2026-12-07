@@ -7,19 +7,22 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.2.0)"
+        description: "Release tag (e.g. v0.3.1)"
         required: true
         type: string
+      dry_run:
+        description: "Build and smoke-test packages without publishing a GitHub Release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
   build-release:
-    name: Build & Publish Linux x86_64 CUDA 12.8 (sm_80)
+    name: Build & Publish Linux x86_64 CUDA 12.8 (Slim + Full)
     runs-on: ubuntu-24.04
-    container:
-      image: nvidia/cuda:12.8.1-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v7
 
@@ -31,75 +34,132 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
-          echo "archive=amperegen-${TAG}-linux-x86_64-cu128-sm80.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "ver=${VER}" >> "$GITHUB_OUTPUT"
 
-      - name: Install build dependencies
+      - name: Reclaim runner disk space for CUDA container & multi-arch packages
         run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev libgtest-dev
+          df -h /
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost \
+            /usr/local/share/chromium \
+            /usr/share/swift
+          df -h /
 
-      - name: Configure & Build (portable x86-64-v3, sm_80)
+      - name: Build & Package in Ubuntu 22.04 + CUDA 12.8 container (Slim + Full)
         run: |
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DAMPEREGEN_PORTABLE=ON
-          ninja -C build
+          mkdir -p "${{ github.workspace }}/dist"
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e VER="${{ steps.meta.outputs.ver }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            nvidia/cuda:12.8.1-devel-ubuntu22.04 \
+            bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev \
+                libgtest-dev rpm patchelf binutils
+              /src/tools/build_packages.sh \
+                --version "${VER}" \
+                --cuda-archs "80;86;89;90;120" \
+                --build-dir /tmp/build \
+                --out-dir /src/dist
+              chmod -R a+rX /src/dist
+              chown -R "${HOST_UID}:${HOST_GID}" /src/dist
+            '
+          docker rmi nvidia/cuda:12.8.1-devel-ubuntu22.04
+          df -h /
 
-      - name: Run CPU GoogleTest suites
-        run: ctest --test-dir build --output-on-failure -LE gpu
-
-      - name: Package release archive
+      - name: Smoke-test .deb in clean zero-CUDA Ubuntu 24.04 container
         run: |
-          STAGE="dist/amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-sm80"
-          mkdir -p "${STAGE}/bin" "${STAGE}/docs"
-          cp build/amperegen build/amperegen_test "${STAGE}/bin/"
-          cp docs/amperegen-qwen4.service docs/amperegen.service docs/amperegen-int4.service docs/BENCHMARK.md docs/ARCHITECTURE.md "${STAGE}/docs/"
-          cp README.md LICENSE THIRD_PARTY.md "${STAGE}/"
-          chmod +x "${STAGE}/bin/amperegen" "${STAGE}/bin/amperegen_test"
-          tar -C dist -czf "dist/${{ steps.meta.outputs.archive }}" "$(basename "${STAGE}")"
-          (cd dist && sha256sum "${{ steps.meta.outputs.archive }}" > SHA256SUMS.txt)
-          cat dist/SHA256SUMS.txt
-          ldd build/amperegen
+          docker run --rm \
+            -e VER="${{ steps.meta.outputs.ver }}" \
+            -v "${{ github.workspace }}/dist:/dist:ro" \
+            ubuntu:24.04 \
+            bash -euo pipefail -c '
+              grep PRETTY_NAME /etc/os-release
+              ldd --version | sed -n 1p
+              apt-get install -y "/dist/amperegen_${VER}_amd64.deb"
+              LDD_OUT="$(ldd /usr/bin/amperegen)"
+              echo "${LDD_OUT}"
+              echo "${LDD_OUT}" | grep -q "lib/amperegen/libcublas.so.12"
+              echo "${LDD_OUT}" | grep -q "lib/amperegen/libcublasLt.so.12"
+              if echo "${LDD_OUT}" | grep -q "not found"; then exit 1; fi
+              /usr/bin/amperegen --help >/dev/null
+              /usr/bin/amperegen --list-weight-backends
+              apt-get install -y "/dist/amperegen-slim_${VER}_amd64.deb"
+              dpkg -l amperegen-slim | grep "^ii"
+            '
+          docker rmi ubuntu:24.04
+
+      - name: Smoke-test .rpm in clean zero-CUDA Rocky Linux 9 container
+        run: |
+          docker run --rm \
+            -e VER="${{ steps.meta.outputs.ver }}" \
+            -v "${{ github.workspace }}/dist:/dist:ro" \
+            rockylinux:9 \
+            bash -euo pipefail -c '
+              grep PRETTY_NAME /etc/os-release
+              ldd --version | sed -n 1p
+              dnf install -y --disablerepo="*" "/dist/amperegen-${VER}-1.x86_64.rpm"
+              LDD_OUT="$(ldd /usr/bin/amperegen)"
+              echo "${LDD_OUT}"
+              echo "${LDD_OUT}" | grep -q "lib/amperegen/libcublas.so.12"
+              echo "${LDD_OUT}" | grep -q "lib/amperegen/libcublasLt.so.12"
+              if echo "${LDD_OUT}" | grep -q "not found"; then exit 1; fi
+              /usr/bin/amperegen --help >/dev/null
+              /usr/bin/amperegen --list-weight-backends
+              dnf install -y --allowerasing --disablerepo="*" "/dist/amperegen-slim-${VER}-1.x86_64.rpm"
+              rpm -q amperegen-slim
+            '
+          docker rmi rockylinux:9
 
       - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: amperegen ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           body: |
-            Prebuilt portable Linux `x86_64` (`x86-64-v3` / AVX2) binary compiled with **CUDA 12.8** targeting **NVIDIA Ampere (`sm_80`)** GPUs (CMP 170HX 64GB, A100 80GB), supporting **Qwen4-35B-A3B-NVFP4** (+ **DFlash2 `b=8`** & built-in MTP `b=4`), **Inkling-2-Mini** (+ DSpark MTP), and **Qwen3.8-27B** (+ DFlash2).
+            Portable Linux `x86_64` (`x86-64-v3`, glibc >= 2.34) packages compiled with **CUDA 12.8** for **Ampere / Ada / Hopper / Blackwell** (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`).
 
-            ### Highlights
-            - **Native Qwen4 DFlash2 (`b=8`)**: Lossless 5-layer causal GQA draft (`RadixArk/Qwen4-35B-A3B-Dflash2`), `10.06 ms/step` graphed, **340 tok/s mean / up to 550 tok/s peak decode** (**1.35× mean / 1.58× at 32K** vs SGLang v1 DFlash2 `b=8` on CMP 170HX 64GB @ 210W).
-            - **2×+ Faster `sm_80` Qwen4 Prefill**: 100%-GPU grouped NVFP4 Tensor Core MoE prefill (-372 MB VRAM), `BQ=16` union-bitmask FP16-dequant QSA sparse prefill, 2D-tiled GDN conv1d, and HC fusions — **11,350 tok/s** live HTTP at 4K (`365 ms` TTFT) and **7,376 tok/s** at `pp512` (`64 ms`).
-            - **GPU Discovery**: `--list-gpus` CLI flag and `"gpus"` field in `GET /get_server_info`.
+            Static `cudart`, `pcre2`, `utf8proc`, `libstdc++`, and `libgcc` are linked into every binary so the same package runs across Ubuntu 22.04/24.04+, Debian 12/13+, Fedora 36+, and RHEL/Rocky/Alma 9+.
 
-            ### Runtime Requirements
-            - Linux `x86_64` with glibc >= 2.35 (Ubuntu 22.04+, Debian 12+, Fedora 36+, RHEL/Rocky 9+)
-            - NVIDIA Driver supporting CUDA 12.8+ and CUDA 12 runtime libraries (`libcudart.so.12`, `libcublas.so.12`, `libcublasLt.so.12`)
-            - `libpcre2-8` and `libutf8proc` runtime libraries
+            ### Package Flavors
+            - **Full (`amperegen`, ~643 MB)**: Bundles `libcublas.so.12` + `libcublasLt.so.12` in `lib/amperegen/`. Requires **only an NVIDIA GPU driver** (CUDA 12.8+) — no CUDA Toolkit install needed.
+            - **Slim (`amperegen-slim`, ~76 MB)**: Binaries only (`amperegen` + `amperegen_test`). Uses host `libcublas.so.12` / `libcublasLt.so.12` from an existing CUDA 12 Toolkit install.
 
-            ### Quick Start (Qwen4-35B-A3B-NVFP4 + DFlash2 `b=8`)
+            ### Install
+            **Debian / Ubuntu (`.deb`):**
             ```bash
-            tar -xzf ${{ steps.meta.outputs.archive }}
-            cd amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-sm80
-            ./bin/amperegen --list-gpus
+            sudo apt install ./amperegen_${{ steps.meta.outputs.ver }}_amd64.deb
+            # or slim (requires host CUDA 12 cuBLAS):
+            sudo apt install ./amperegen-slim_${{ steps.meta.outputs.ver }}_amd64.deb
+            ```
 
-            # Omit --draft-path (and set --block-size 4) to use the built-in 1-layer MTP drafter.
-            ./bin/amperegen \
-              --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
-              --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
-              --served-model-name Qwen4-35B-A3B-NVFP4 \
-              --ple-offload cpu \
-              --context-length 262144 \
-              --chunked-prefill-size 8192 \
-              --block-size 8 \
-              --kv-pool-gb 24 \
-              --prefix-cache-slots 48
+            **Fedora / RHEL / Rocky (`.rpm`):**
+            ```bash
+            sudo dnf install ./amperegen-${{ steps.meta.outputs.ver }}-1.x86_64.rpm
+            # or slim (requires host CUDA 12 cuBLAS):
+            sudo dnf install ./amperegen-slim-${{ steps.meta.outputs.ver }}-1.x86_64.rpm
+            ```
+
+            **Tarball (`.tar.gz`, any Linux x86_64):**
+            ```bash
+            tar -xzf amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-full.tar.gz
+            ./amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-full/bin/amperegen --list-gpus
             ```
           files: |
-            dist/${{ steps.meta.outputs.archive }}
+            dist/amperegen*.tar.gz
+            dist/amperegen*.deb
+            dist/amperegen*.rpm
             dist/SHA256SUMS.txt

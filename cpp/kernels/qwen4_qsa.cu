@@ -2789,16 +2789,21 @@ void qwen4_qsa_attn_prefill_fp8_launch(
     if (B <= 0 || max_q_len <= 0) return;
 
     static bool prefill_smem_configured = false;
+    static int max_optin_smem = 98304;
     if (!prefill_smem_configured) {
+        int dev = 0;
+        CUDA_CHECK(cudaGetDevice(&dev));
+        CUDA_CHECK(cudaDeviceGetAttribute(&max_optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         CUDA_CHECK(cudaFuncSetAttribute(
             qwen4_qsa_prefill_dense_fp8_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize, 98304));
         CUDA_CHECK(cudaFuncSetAttribute(
             qwen4_qsa_prefill_dense_fp8_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        int union_max_smem = std::min(135168, max_optin_smem);
         CUDA_CHECK(cudaFuncSetAttribute(
             qwen4_qsa_prefill_sparse_union_fp8_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, 135168));
+            cudaFuncAttributeMaxDynamicSharedMemorySize, union_max_smem));
         CUDA_CHECK(cudaFuncSetAttribute(
             qwen4_qsa_prefill_sparse_union_fp8_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
@@ -2818,13 +2823,13 @@ void qwen4_qsa_attn_prefill_fp8_launch(
         out, B, max_blocks_per_seq, need_sparse);
 
     // 2) Sparse Tensor Core kernel covers all tokens with q_pos >= 2051:
-    //    - BQ=16 Union-Bitmask FA-2 for kv_len <= 65536 (8x-12x less KV traffic, 2x TC!)
-    //    - Single-token fallback for ultra-long kv_len > 65536
+    //    - BQ=16 Union-Bitmask FA-2 when kv_len <= 65536 AND SMEM fits on current GPU (163KB on sm_80/90, 99KB on sm_86/89/120)
+    //    - Single-token fallback otherwise
     if (need_sparse) {
         int max_groups_hint = (max_kv_len_hint + 3) / 4;
-        if (max_groups_hint <= 16384) {
-            size_t mask_bytes = (((size_t)(max_groups_hint + 1) / 2) * 4 + 255) & ~255ULL;
-            size_t smem = 98304ULL + mask_bytes;
+        size_t mask_bytes = (((size_t)(max_groups_hint + 1) / 2) * 4 + 255) & ~255ULL;
+        size_t smem = 98304ULL + mask_bytes;
+        if (max_groups_hint <= 16384 && smem <= static_cast<size_t>(max_optin_smem)) {
             qwen4_qsa_prefill_sparse_union_fp8_kernel<<<gd, 512, smem, stream>>>(
                 q, gate, k_cache, v_cache, block_tables, cu_seqlens_q, kv_lens,
                 top_groups, out, B, max_blocks_per_seq);
