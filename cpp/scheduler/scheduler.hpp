@@ -108,6 +108,8 @@ struct EngineConfig {
     std::string served_model_name = "Qwen3.8-27B-FP8";
     std::string weight_backend = "auto"; // "auto" or explicit compiled plugin ID (e.g. "qwen_fp8", "redhat_int4")
     std::string ple_offload = "auto";    // Qwen4 PLE table placement: "auto", "gpu", "cpu"
+    std::string embed_offload = "auto";  // Qwen4 embed_tokens placement: "auto" (cpu on <28GB), "gpu", "cpu"
+    std::string dense_fp8 = "auto";      // Qwen4 load-time FP8 dense linears: "auto" (on on <28GB), "on", "off"
     int context_length = 200000;
     bool allow_auto_truncate = true;
     int max_running_requests = 16;

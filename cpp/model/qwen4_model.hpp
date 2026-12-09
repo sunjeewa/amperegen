@@ -128,6 +128,10 @@ struct Qwen4Workspace {
     __nv_bfloat16* logits = nullptr;       // [max_logits_rows, 248320]
     __nv_bfloat16* aux_hidden = nullptr;   // [max_tokens, 5 * 2048] optional DFlash2 aux hidden capture
 
+    // Optional FP8 dense linear scratch (allocated only when weights.dense_fp8 == true: 12 MiB + 48 MiB)
+    float* d_fp8_splitk_scratch = nullptr;
+    __nv_bfloat16* d_fp8_bf16_scratch = nullptr;
+
     // Non-destructive spec verify staging (committed selectively by commit_verify!)
     __nv_bfloat16* gdn_ver_conv_out[Qwen4Config::NUM_GDN_LAYERS] = {};
     __nv_bfloat16* gdn_ver_ba[Qwen4Config::NUM_GDN_LAYERS] = {};
@@ -198,7 +202,11 @@ public:
     }
 
     void init_context();
-    void load_weights(const std::string& model_dir, const std::string& ple_offload = "auto");
+    void load_weights(
+        const std::string& model_dir,
+        const std::string& ple_offload = "auto",
+        const std::string& embed_offload = "auto",
+        const std::string& dense_fp8_mode = "auto");
     void init_workspace_and_pools(
         int max_prefill_chunk,
         int max_state_slots,

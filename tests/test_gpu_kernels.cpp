@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -772,6 +773,284 @@ TEST(Qwen4KernelTest, MoeGroupedNvfp4VerifyBm8FusedSharedAndL2PrefetchGraphSafe)
     cudaFree(d_out_ref); cudaFree(d_out_pf); cudaFree(d_cur); cudaFree(d_tile_meta);
     cudaFree(d_num_tiles); cudaFree(d_tok_idx); cudaFree(d_src2dst); cudaFree(d_w_sorted);
     cudaFree(d_x_mma); cudaFree(d_out_sorted);
+    ctx.destroy();
+}
+
+TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+    const WeightBackend* fp8_qb = WeightRegistry::find("qwen_fp8");
+    if (!fp8_qb) {
+        GTEST_SKIP() << "qwen_fp8 weight backend not compiled";
+    }
+
+    CudaContext ctx;
+    ctx.init();
+
+    auto prng_f = [](uint32_t s) -> float {
+        s ^= s >> 16; s *= 0x7feb352du;
+        s ^= s >> 15; s *= 0x846ca68bu;
+        s ^= s >> 16;
+        return (static_cast<float>(s & 0xFFFFu) / 32768.0f) - 1.0f;
+    };
+
+    constexpr int N = 1024;
+    constexpr int K = 2048;
+    std::vector<__nv_bfloat16> h_w((size_t)N * K);
+    for (size_t i = 0; i < h_w.size(); ++i) {
+        h_w[i] = __float2bfloat16(0.4f * prng_f(static_cast<uint32_t>(i + 1)));
+    }
+
+    // 1) Quantize full weight on device vs 256-row chunked streaming quantization from host
+    __nv_bfloat16* d_w_full = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_w_full, h_w.size() * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMemcpy(d_w_full, h_w.data(), h_w.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+
+    GpuArena arena_full, arena_chunked;
+    arena_full.init(4ULL * 1024 * 1024);
+    arena_chunked.init(4ULL * 1024 * 1024);
+    QuantLinearWeight w_full, w_chunked;
+    ASSERT_TRUE(fp8_qb->quantize_from_bf16_device(d_w_full, N, K, arena_full, w_full, ctx.stream));
+
+    constexpr size_t CHUNK_STAGE_BYTES = 256ULL * K * sizeof(__nv_bfloat16); // forces 4 chunks!
+    uint8_t* h_stage = nullptr;
+    __nv_bfloat16* d_stage = nullptr;
+    CUDA_CHECK(cudaMallocHost(&h_stage, CHUNK_STAGE_BYTES));
+    CUDA_CHECK(cudaMalloc(&d_stage, CHUNK_STAGE_BYTES));
+    ASSERT_TRUE(fp8_qb->quantize_from_bf16_host_chunked(
+        h_w.data(), N, K, arena_chunked, h_stage, CHUNK_STAGE_BYTES, d_stage, CHUNK_STAGE_BYTES,
+        w_chunked, ctx.stream));
+
+    std::vector<uint8_t> pk_full((size_t)N * K), pk_chunk((size_t)N * K);
+    const size_t n_scales = (size_t)(N / 128) * (K / 128);
+    std::vector<float> sc_full(n_scales), sc_chunk(n_scales);
+    CUDA_CHECK(cudaMemcpy(pk_full.data(), w_full.w_packed, pk_full.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(pk_chunk.data(), w_chunked.w_packed, pk_chunk.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(sc_full.data(), w_full.scales, n_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(sc_chunk.data(), w_chunked.scales, n_scales * sizeof(float), cudaMemcpyDeviceToHost));
+    EXPECT_EQ(std::memcmp(pk_full.data(), pk_chunk.data(), pk_full.size()), 0);
+    EXPECT_EQ(std::memcmp(sc_full.data(), sc_chunk.data(), n_scales * sizeof(float)), 0);
+
+    // 2) Verify dequant_to_bf16 & launch_quant_linear accuracy across M = 1, 8, 96
+    //    AND verify wide-K skinny-N (Qwen4 HC w_down [256, 8192], sk=32) path!
+    __nv_bfloat16* d_deq = nullptr;
+    float* d_splitk = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_deq, (size_t)2048 * 8192 * sizeof(__nv_bfloat16)));
+    CUDA_CHECK(cudaMalloc(&d_splitk, (size_t)32 * 32 * N * sizeof(float)));
+    ASSERT_TRUE(fp8_qb->dequant_to_bf16(w_chunked, d_deq, ctx.stream));
+
+    for (int M : {1, 8, 96}) {
+        std::vector<__nv_bfloat16> h_x((size_t)M * K);
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            h_x[i] = __float2bfloat16(0.5f * prng_f(static_cast<uint32_t>(i + 1000003u + M * 97u)));
+        }
+        __nv_bfloat16 *d_x = nullptr, *d_y_ref = nullptr, *d_y_fp8 = nullptr, *d_y_deq = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_y_ref, (size_t)M * N * 2));
+        CUDA_CHECK(cudaMalloc(&d_y_fp8, (size_t)M * N * 2));
+        CUDA_CHECK(cudaMalloc(&d_y_deq, (size_t)M * N * 2));
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+
+        launch_bf16_linear(ctx.cublas, d_x, d_w_full, d_y_ref, M, N, K, ctx.stream, false);
+        launch_quant_linear(ctx.cublas, d_x, w_chunked, d_y_fp8, d_splitk, d_deq, M, ctx.stream);
+        ASSERT_TRUE(fp8_qb->dequant_to_bf16(w_chunked, d_deq, ctx.stream));
+        launch_bf16_linear(ctx.cublas, d_x, d_deq, d_y_deq, M, N, K, ctx.stream, false);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+        std::vector<__nv_bfloat16> y_ref((size_t)M * N), y_fp8((size_t)M * N), y_deq((size_t)M * N);
+        CUDA_CHECK(cudaMemcpy(y_ref.data(), d_y_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(y_fp8.data(), d_y_fp8, y_fp8.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(y_deq.data(), d_y_deq, y_deq.size() * 2, cudaMemcpyDeviceToHost));
+        double e_fp8 = 0.0, e_deq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            double r = __bfloat162float(y_ref[i]);
+            double f = __bfloat162float(y_fp8[i]);
+            double d = __bfloat162float(y_deq[i]);
+            ASSERT_FALSE(std::isnan(f));
+            ASSERT_FALSE(std::isnan(d));
+            e_fp8 += (r - f) * (r - f);
+            e_deq += (f - d) * (f - d);
+            ref_sq += r * r;
+        }
+        EXPECT_LT(std::sqrt(e_fp8 / (ref_sq + 1e-12)), 0.035);
+        EXPECT_LT(std::sqrt(e_deq / (ref_sq + 1e-12)), 0.005);
+
+        cudaFree(d_x); cudaFree(d_y_ref); cudaFree(d_y_fp8); cudaFree(d_y_deq);
+    }
+
+    // 2b) Exercise Qwen4 HC w_down [256, 8192] high split-K (sk=32) path
+    {
+        constexpr int HN = 256, HK = 8192, HM = 8;
+        std::vector<__nv_bfloat16> h_hw((size_t)HN * HK), h_hx((size_t)HM * HK);
+        for (size_t i = 0; i < h_hw.size(); ++i) h_hw[i] = __float2bfloat16(0.3f * prng_f(static_cast<uint32_t>(i + 7000001u)));
+        for (size_t i = 0; i < h_hx.size(); ++i) h_hx[i] = __float2bfloat16(0.4f * prng_f(static_cast<uint32_t>(i + 9000001u)));
+        __nv_bfloat16 *d_hw = nullptr, *d_hx = nullptr, *d_hy_ref = nullptr, *d_hy_fp8 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_hw, h_hw.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_hx, h_hx.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_hy_ref, (size_t)HM * HN * 2));
+        CUDA_CHECK(cudaMalloc(&d_hy_fp8, (size_t)HM * HN * 2));
+        CUDA_CHECK(cudaMemcpy(d_hw, h_hw.data(), h_hw.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_hx, h_hx.data(), h_hx.size() * 2, cudaMemcpyHostToDevice));
+        GpuArena hc_arena;
+        hc_arena.init(4ULL * 1024 * 1024);
+        QuantLinearWeight hw_fp8;
+        ASSERT_TRUE(fp8_qb->quantize_from_bf16_device(d_hw, HN, HK, hc_arena, hw_fp8, ctx.stream));
+        launch_bf16_linear(ctx.cublas, d_hx, d_hw, d_hy_ref, HM, HN, HK, ctx.stream, false);
+        launch_quant_linear(ctx.cublas, d_hx, hw_fp8, d_hy_fp8, d_splitk, d_deq, HM, ctx.stream);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+        std::vector<__nv_bfloat16> y_ref(HM * HN), y_fp8(HM * HN);
+        CUDA_CHECK(cudaMemcpy(y_ref.data(), d_hy_ref, y_ref.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(y_fp8.data(), d_hy_fp8, y_fp8.size() * 2, cudaMemcpyDeviceToHost));
+        double err = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            double r = __bfloat162float(y_ref[i]), f = __bfloat162float(y_fp8[i]);
+            ASSERT_FALSE(std::isnan(f));
+            err += (r - f) * (r - f);
+            ref_sq += r * r;
+        }
+        EXPECT_LT(std::sqrt(err / (ref_sq + 1e-12)), 0.035);
+        hc_arena.release();
+        cudaFree(d_hw); cudaFree(d_hx); cudaFree(d_hy_ref); cudaFree(d_hy_fp8);
+    }
+
+    // 3) Verify zero-copy cudaHostAllocMapped embed_tokens matches GPU VRAM bit-for-bit inside CUDA Graph!
+    constexpr int V_SMALL = 64;
+    constexpr int H = Qwen4Config::HIDDEN_SIZE;
+    constexpr int T_EMB = 8;
+    __nv_bfloat16* h_emb_pinned = nullptr;
+    CUDA_CHECK(cudaHostAlloc(&h_emb_pinned, (size_t)V_SMALL * H * sizeof(__nv_bfloat16), cudaHostAllocMapped));
+    for (size_t i = 0; i < (size_t)V_SMALL * H; ++i) {
+        h_emb_pinned[i] = __float2bfloat16(0.25f * sinf(static_cast<float>(i + 1) * 0.031f));
+    }
+    void* mapped_dev_ptr = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&mapped_dev_ptr, h_emb_pinned, 0));
+
+    __nv_bfloat16 *d_emb_gpu = nullptr, *d_hc_gpu = nullptr, *d_hc_host = nullptr;
+    int32_t* d_toks = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_emb_gpu, (size_t)V_SMALL * H * 2));
+    CUDA_CHECK(cudaMalloc(&d_hc_gpu, (size_t)T_EMB * Qwen4Config::HC_HIDDEN_SIZE * 2));
+    CUDA_CHECK(cudaMalloc(&d_hc_host, (size_t)T_EMB * Qwen4Config::HC_HIDDEN_SIZE * 2));
+    CUDA_CHECK(cudaMalloc(&d_toks, T_EMB * sizeof(int32_t)));
+    CUDA_CHECK(cudaMemcpy(d_emb_gpu, h_emb_pinned, (size_t)V_SMALL * H * 2, cudaMemcpyHostToDevice));
+    int32_t h_toks[T_EMB] = {0, 7, 15, 23, 31, 42, 55, 63};
+    CUDA_CHECK(cudaMemcpy(d_toks, h_toks, sizeof(h_toks), cudaMemcpyHostToDevice));
+
+    qwen4_embed_repeat_hc_launch(d_toks, d_emb_gpu, d_hc_gpu, T_EMB, ctx.stream);
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeGlobal));
+    qwen4_embed_repeat_hc_launch(d_toks, static_cast<const __nv_bfloat16*>(mapped_dev_ptr), d_hc_host, T_EMB, ctx.stream);
+    CUDA_CHECK(cudaStreamEndCapture(ctx.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(graph_exec, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+    std::vector<uint16_t> out_gpu((size_t)T_EMB * Qwen4Config::HC_HIDDEN_SIZE), out_host(out_gpu.size());
+    CUDA_CHECK(cudaMemcpy(out_gpu.data(), d_hc_gpu, out_gpu.size() * 2, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(out_host.data(), d_hc_host, out_host.size() * 2, cudaMemcpyDeviceToHost));
+    EXPECT_EQ(out_gpu, out_host);
+
+    cudaGraphExecDestroy(graph_exec);
+    cudaGraphDestroy(graph);
+    cudaFree(d_toks); cudaFree(d_hc_host); cudaFree(d_hc_gpu); cudaFree(d_emb_gpu);
+    cudaFreeHost(h_emb_pinned);
+    cudaFree(d_splitk); cudaFree(d_deq); cudaFree(d_stage); cudaFreeHost(h_stage);
+    cudaFree(d_w_full);
+    arena_chunked.release();
+    arena_full.release();
+    ctx.destroy();
+}
+
+TEST(Qwen4KernelTest, QsaSelectTopkChunked512K) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+
+    CudaContext ctx;
+    ctx.init();
+
+    // Virtual 512K context (524,288 tokens = 32,768 KV blocks = 131,072 compression groups)
+    // backed by just 2 physical KV blocks (blk 0 = zeros, blk 1 = planted high-score key).
+    constexpr int B = 2;
+    constexpr int Q_LEN = 4;
+    constexpr int SEQ_LEN = 524288;
+    constexpr int MAX_BLKS = SEQ_LEN / Qwen4Config::KV_BLOCK_SIZE; // 32,768
+    constexpr int STRIDE = SEQ_LEN / Qwen4Config::INDEX_COMPRESS_RATIO; // 131,072
+    constexpr int PLANTED_BLK_0 = 20000; // groups 80,000..80,003 (> 262K!)
+    constexpr int PLANTED_BLK_1 = 32700; // groups 130,800..130,803 (> 512K-1K!)
+
+    // Physical index_k_cache: [2 blocks, 4 groups, 128] BF16
+    std::vector<__nv_bfloat16> h_idx_k(2 * 4 * 128, __float2bfloat16(0.0f));
+    for (int g = 0; g < 4; ++g) {
+        for (int d = 0; d < 128; ++d) {
+            h_idx_k[(1 * 4 + g) * 128 + d] = __float2bfloat16(2.0f);
+        }
+    }
+    // Query iq: [B * Q_LEN, 4 heads, 128] BF16 = all 1.0f
+    std::vector<__nv_bfloat16> h_iq((size_t)B * Q_LEN * 4 * 128, __float2bfloat16(1.0f));
+    std::vector<int32_t> h_bt((size_t)B * MAX_BLKS, 0);
+    h_bt[0 * MAX_BLKS + PLANTED_BLK_0] = 1;
+    h_bt[1 * MAX_BLKS + PLANTED_BLK_1] = 1;
+    std::vector<int32_t> h_pos(B * Q_LEN);
+    for (int b = 0; b < B; ++b) {
+        for (int q = 0; q < Q_LEN; ++q) {
+            h_pos[b * Q_LEN + q] = SEQ_LEN - Q_LEN + q;
+        }
+    }
+
+    __nv_bfloat16 *d_idx_k = nullptr, *d_iq = nullptr;
+    int32_t *d_bt = nullptr, *d_pos = nullptr, *d_topg = nullptr;
+    float* d_scores = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_idx_k, h_idx_k.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_iq, h_iq.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_bt, h_bt.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, h_pos.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_topg, (size_t)B * Q_LEN * Qwen4Config::INDEX_GROUP_BUDGET * 4));
+    // Allocate score scratch for exactly 1 sequence (Q_LEN * STRIDE floats) to force multi-chunk b_chunk=1!
+    CUDA_CHECK(cudaMalloc(&d_scores, (size_t)Q_LEN * STRIDE * sizeof(float)));
+
+    CUDA_CHECK(cudaMemcpy(d_idx_k, h_idx_k.data(), h_idx_k.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_iq, h_iq.data(), h_iq.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), h_bt.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), h_pos.size() * 4, cudaMemcpyHostToDevice));
+
+    // Mirror Qwen4Model::forward_decode sequence-chunked launch with b_chunk = 1
+    for (int b_off = 0; b_off < B; ++b_off) {
+        int q_off = b_off * Q_LEN;
+        qwen4_qsa_select_topk_groups_launch(
+            d_iq + (size_t)q_off * Qwen4Config::INDEX_Q_HEADS * 128,
+            d_idx_k,
+            d_bt + (size_t)b_off * MAX_BLKS,
+            nullptr,
+            d_pos + q_off,
+            d_scores,
+            d_topg + (size_t)q_off * Qwen4Config::INDEX_GROUP_BUDGET,
+            Q_LEN, Q_LEN, MAX_BLKS, STRIDE, ctx.stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+    std::vector<int32_t> topg((size_t)B * Q_LEN * Qwen4Config::INDEX_GROUP_BUDGET);
+    CUDA_CHECK(cudaMemcpy(topg.data(), d_topg, topg.size() * 4, cudaMemcpyDeviceToHost));
+
+    auto has_group = [&](int row, int target_g) {
+        const int32_t* p = topg.data() + (size_t)row * Qwen4Config::INDEX_GROUP_BUDGET;
+        return std::binary_search(p, p + Qwen4Config::INDEX_GROUP_BUDGET, target_g);
+    };
+    for (int q = 0; q < Q_LEN; ++q) {
+        for (int g = 0; g < 4; ++g) {
+            EXPECT_TRUE(has_group(0 * Q_LEN + q, PLANTED_BLK_0 * 4 + g));
+            EXPECT_FALSE(has_group(0 * Q_LEN + q, PLANTED_BLK_1 * 4 + g));
+            EXPECT_TRUE(has_group(1 * Q_LEN + q, PLANTED_BLK_1 * 4 + g));
+            EXPECT_FALSE(has_group(1 * Q_LEN + q, PLANTED_BLK_0 * 4 + g));
+        }
+    }
+
+    cudaFree(d_scores); cudaFree(d_topg); cudaFree(d_pos);
+    cudaFree(d_bt); cudaFree(d_iq); cudaFree(d_idx_k);
     ctx.destroy();
 }
 

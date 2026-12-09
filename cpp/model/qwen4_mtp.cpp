@@ -112,7 +112,7 @@ void Qwen4MTPModel::init(
     int sub_chunk = std::min(std::max(max_ctx_chunk, max_bs * max_block_size), 1024);
     ws.max_ctx_chunk = sub_chunk;
     int max_host_chunk = std::max(max_ctx_chunk, sub_chunk);
-    ws.qsa_score_cap_floats = (size_t)max_bs * 65536ULL; // supports up to 256K ctx in 1 pass!
+    ws.qsa_score_cap_floats = std::max<size_t>((size_t)max_bs * 65536ULL, 262144ULL); // >= 1M ctx (262144 groups) per seq!
 
     size_t ws_bytes = 0;
     ws_bytes += (size_t)sub_chunk * (HC_H * 6 + H * 4 + Qwen4Config::HC_LOWRANK + Qwen4Config::ATTN_QKV_DIM + Qwen4Config::INDEX_QK_DIM) * 2;
@@ -207,12 +207,13 @@ void Qwen4MTPModel::init(
     ws.topk_ids = ws.arena.alloc_typed<int32_t>((size_t)max_bs * max_draft * 16);
     ws.q_rows   = ws.arena.alloc_typed<float>((size_t)max_bs * max_draft * 16);
 
-    // 4) Build lossless draft-only quantized lm_head from target's exact BF16 lm_head!
-    //    Target verification ALWAYS uses exact BF16 target.weights.lm_head -> 0% quality loss!
+    // 4) Build draft-only quantized lm_head from target's BF16 lm_head, or share target's FP8 lm_head!
     const char* lm_mode_env = std::getenv("AMPEREGEN_QWEN4_MTP_LM_HEAD");
     std::string lm_mode = (lm_mode_env && lm_mode_env[0]) ? std::string(lm_mode_env) : std::string("int4");
     const char* draft_lm_label = "bf16";
-    if (lm_mode != "bf16") {
+    if (target.weights.lm_head == nullptr && target.weights.lm_head_fp8.valid()) {
+        draft_lm_label = "shared-fp8";
+    } else if (lm_mode != "bf16" && target.weights.lm_head != nullptr) {
         const char* want_id = (lm_mode == "fp8") ? "qwen_fp8" : "redhat_int4";
         const WeightBackend* qb = WeightRegistry::find(want_id);
         if (!qb && lm_mode != "fp8") qb = WeightRegistry::find("qwen_fp8");
@@ -477,10 +478,19 @@ void Qwen4MTPModel::propose_candidates(
                   ws.pf_iqk, weights.qsa.index_q_norm, target.ws.rope_cos, target.ws.rope_sin,
                   ws.mtp_pos, ws.qsa_iq, B, Qwen4Config::RMS_EPS, stream);
               int stride = std::max(Qwen4Config::INDEX_GROUP_BUDGET + 1, (max_seq_len_hint + 3) / 4);
-              qwen4_qsa_select_topk_groups_launch(
-                  ws.qsa_iq, pools.index_k_cache, d_block_tables,
-                  nullptr, ws.mtp_pos, ws.qsa_score_scratch, ws.qsa_top_groups,
-                  B, 1, max_blocks_per_seq, stride, stream);
+              int b_chunk = std::min(B, std::max(1, (int)(ws.qsa_score_cap_floats / (size_t)stride)));
+              for (int b_off = 0; b_off < B; b_off += b_chunk) {
+                  int nb = std::min(b_chunk, B - b_off);
+                  qwen4_qsa_select_topk_groups_launch(
+                      ws.qsa_iq + (size_t)b_off * Qwen4Config::INDEX_Q_HEADS * 128,
+                      pools.index_k_cache,
+                      d_block_tables + (size_t)b_off * max_blocks_per_seq,
+                      nullptr,
+                      ws.mtp_pos + b_off,
+                      ws.qsa_score_scratch,
+                      ws.qsa_top_groups + (size_t)b_off * Qwen4Config::INDEX_GROUP_BUDGET,
+                      nb, 1, max_blocks_per_seq, stride, stream);
+              }
               top_groups_ptr = ws.qsa_top_groups;
           }
 
@@ -612,6 +622,9 @@ void Qwen4MTPModel::propose_candidates(
           if (!fused_lm_argmax_done) {
               if (draft_lm_head.valid()) {
                   launch_quant_linear(target.ctx.cublas, ws.final_mixed, draft_lm_head, ws.step_logits,
+                                      nullptr, nullptr, B, stream);
+              } else if (target.weights.lm_head_fp8.valid()) {
+                  launch_quant_linear(target.ctx.cublas, ws.final_mixed, target.weights.lm_head_fp8, ws.step_logits,
                                       nullptr, nullptr, B, stream);
               } else {
                   gemm_bf16_tn_mtp(target.ctx.cublas, ws.final_mixed, target.weights.lm_head, ws.step_logits,

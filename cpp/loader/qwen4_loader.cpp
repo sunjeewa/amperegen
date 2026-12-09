@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
@@ -122,6 +123,76 @@ float* load_f32_from_any(
     return dst;
 }
 
+void load_fp8_from_bf16_tensor(
+    const SafetensorsShards& sf,
+    const std::string& name,
+    int N, int K,
+    const WeightBackend* fp8_qb,
+    GpuArena& arena,
+    uint8_t* h_stage,
+    size_t stage_cap,
+    uint8_t* d_stage,
+    size_t d_stage_bytes,
+    QuantLinearWeight& out,
+    cudaStream_t stream
+) {
+    const auto& ti = sf.info(name);
+    if (ti.dtype != DType::BF16) {
+        throw std::runtime_error("Qwen4 expected BF16 tensor for FP8 quantize: " + name);
+    }
+    if ((size_t)ti.numel() != (size_t)N * (size_t)K) {
+        throw std::runtime_error("Qwen4 shape mismatch for " + name + ": got " + std::to_string(ti.numel()) +
+                                 ", expected " + std::to_string((size_t)N * (size_t)K));
+    }
+    if (!fp8_qb->quantize_from_bf16_host_chunked(
+            reinterpret_cast<const __nv_bfloat16*>(sf.data_ptr(name)),
+            N, K, arena, h_stage, stage_cap,
+            reinterpret_cast<__nv_bfloat16*>(d_stage), d_stage_bytes,
+            out, stream)) {
+        throw std::runtime_error("Qwen4 FP8 load-time quantization failed for " + name);
+    }
+}
+
+void load_fused_fp8_from_bf16_tensors(
+    const SafetensorsShards& sf,
+    const std::vector<std::string>& names,
+    int N, int K,
+    const WeightBackend* fp8_qb,
+    GpuArena& arena,
+    uint8_t* h_stage,
+    size_t stage_cap,
+    uint8_t* d_stage,
+    size_t d_stage_bytes,
+    QuantLinearWeight& out,
+    cudaStream_t stream
+) {
+    size_t total_bytes = 0;
+    for (const auto& n : names) {
+        const auto& ti = sf.info(n);
+        if (ti.dtype != DType::BF16) throw std::runtime_error("Qwen4 expected BF16 for " + n);
+        total_bytes += ti.nbytes();
+    }
+    if (total_bytes != (size_t)N * (size_t)K * sizeof(__nv_bfloat16)) {
+        throw std::runtime_error("Qwen4 fused FP8 shape mismatch (total_bytes=" + std::to_string(total_bytes) + ")");
+    }
+    if (total_bytes > stage_cap) {
+        throw std::runtime_error("Qwen4 fused FP8 tensor exceeds host staging buffer");
+    }
+    size_t off = 0;
+    for (const auto& n : names) {
+        size_t nb = sf.info(n).nbytes();
+        std::memcpy(h_stage + off, sf.data_ptr(n), nb);
+        off += nb;
+    }
+    if (!fp8_qb->quantize_from_bf16_host_chunked(
+            reinterpret_cast<const __nv_bfloat16*>(h_stage),
+            N, K, arena, h_stage, stage_cap,
+            reinterpret_cast<__nv_bfloat16*>(d_stage), d_stage_bytes,
+            out, stream)) {
+        throw std::runtime_error("Qwen4 fused FP8 load-time quantization failed");
+    }
+}
+
 void load_hc_weights(
     const SafetensorsShards& sf,
     const std::string& prefix,
@@ -130,24 +201,41 @@ void load_hc_weights(
     GpuArena& arena,
     uint8_t* h_stage,
     size_t stage_cap,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const WeightBackend* fp8_qb = nullptr,
+    uint8_t* d_stage = nullptr,
+    size_t d_stage_bytes = 0
 ) {
     constexpr size_t HCH = Qwen4Config::HC_HIDDEN_SIZE;
     constexpr size_t R = Qwen4Config::HC_LOWRANK;
     out.hc_norm = load_bf16_tensor(sf, prefix + ".hc_norm.weight", HCH, arena, h_stage, stage_cap, stream);
-    if (has_inject) {
+    if (fp8_qb != nullptr && d_stage != nullptr) {
+        load_fp8_from_bf16_tensor(sf, prefix + ".input_mix_weight_down.weight",
+                                  (int)R, (int)HCH, fp8_qb, arena, h_stage, stage_cap, d_stage, d_stage_bytes,
+                                  out.w_down_fp8, stream);
+        load_fp8_from_bf16_tensor(sf, prefix + ".input_mix_weight_up.weight",
+                                  (int)HCH, (int)R, fp8_qb, arena, h_stage, stage_cap, d_stage, d_stage_bytes,
+                                  out.w_up_fp8, stream);
+        out.w_down     = nullptr;
+        out.w_up       = nullptr;
+        out.w_down_inj = nullptr;
+        out.w_inject   = has_inject
+            ? load_bf16_tensor(sf, prefix + ".block_inject_weight.weight", (size_t)Qwen4Config::HC_COUNT * HCH, arena, h_stage, stage_cap, stream)
+            : nullptr;
+    } else if (has_inject) {
         out.w_down_inj = load_fused_bf16_tensors(
             sf,
             {prefix + ".input_mix_weight_down.weight", prefix + ".block_inject_weight.weight"},
             arena, h_stage, stage_cap, stream);
         out.w_down   = out.w_down_inj;
         out.w_inject = out.w_down_inj + R * HCH;
+        out.w_up     = load_bf16_tensor(sf, prefix + ".input_mix_weight_up.weight", HCH * R, arena, h_stage, stage_cap, stream);
     } else {
         out.w_down     = load_bf16_tensor(sf, prefix + ".input_mix_weight_down.weight", R * HCH, arena, h_stage, stage_cap, stream);
         out.w_down_inj = out.w_down;
         out.w_inject   = nullptr;
+        out.w_up       = load_bf16_tensor(sf, prefix + ".input_mix_weight_up.weight", HCH * R, arena, h_stage, stage_cap, stream);
     }
-    out.w_up = load_bf16_tensor(sf, prefix + ".input_mix_weight_up.weight", HCH * R, arena, h_stage, stage_cap, stream);
 }
 
 void load_qsa_weights(
@@ -157,18 +245,41 @@ void load_qsa_weights(
     GpuArena& arena,
     uint8_t* h_stage,
     size_t stage_cap,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const WeightBackend* fp8_qb = nullptr,
+    uint8_t* d_stage = nullptr,
+    size_t d_stage_bytes = 0
 ) {
-    out.w_qkv_iqk = load_fused_bf16_tensors(
-        sf,
-        {prefix + ".q_proj.weight", prefix + ".k_proj.weight", prefix + ".v_proj.weight",
-         prefix + ".indexer.index_qk_proj.weight"},
-        arena, h_stage, stage_cap, stream);
-    out.w_qkv      = out.w_qkv_iqk;
-    out.w_index_qk = out.w_qkv_iqk + (size_t)Qwen4Config::ATTN_QKV_DIM * Qwen4Config::HIDDEN_SIZE;
+    if (fp8_qb != nullptr && d_stage != nullptr) {
+        load_fused_fp8_from_bf16_tensors(
+            sf,
+            {prefix + ".q_proj.weight", prefix + ".k_proj.weight", prefix + ".v_proj.weight"},
+            Qwen4Config::ATTN_QKV_DIM, Qwen4Config::HIDDEN_SIZE,
+            fp8_qb, arena, h_stage, stage_cap, d_stage, d_stage_bytes,
+            out.w_qkv_fp8, stream);
+        out.w_qkv_iqk  = nullptr;
+        out.w_qkv      = nullptr;
+        out.w_index_qk = load_bf16_tensor(
+            sf, prefix + ".indexer.index_qk_proj.weight",
+            (size_t)Qwen4Config::INDEX_QK_DIM * Qwen4Config::HIDDEN_SIZE, arena, h_stage, stage_cap, stream);
+        load_fp8_from_bf16_tensor(
+            sf, prefix + ".o_proj.weight",
+            Qwen4Config::HIDDEN_SIZE, Qwen4Config::ATTN_Q_DIM,
+            fp8_qb, arena, h_stage, stage_cap, d_stage, d_stage_bytes,
+            out.w_o_fp8, stream);
+        out.w_o = nullptr;
+    } else {
+        out.w_qkv_iqk = load_fused_bf16_tensors(
+            sf,
+            {prefix + ".q_proj.weight", prefix + ".k_proj.weight", prefix + ".v_proj.weight",
+             prefix + ".indexer.index_qk_proj.weight"},
+            arena, h_stage, stage_cap, stream);
+        out.w_qkv      = out.w_qkv_iqk;
+        out.w_index_qk = out.w_qkv_iqk + (size_t)Qwen4Config::ATTN_QKV_DIM * Qwen4Config::HIDDEN_SIZE;
+        out.w_o        = load_bf16_tensor(sf, prefix + ".o_proj.weight", (size_t)Qwen4Config::HIDDEN_SIZE * Qwen4Config::ATTN_Q_DIM, arena, h_stage, stage_cap, stream);
+    }
     out.q_norm = load_bf16_tensor(sf, prefix + ".q_norm.weight", Qwen4Config::ATTN_HEAD_DIM, arena, h_stage, stage_cap, stream);
     out.k_norm = load_bf16_tensor(sf, prefix + ".k_norm.weight", Qwen4Config::ATTN_HEAD_DIM, arena, h_stage, stage_cap, stream);
-    out.w_o    = load_bf16_tensor(sf, prefix + ".o_proj.weight", (size_t)Qwen4Config::HIDDEN_SIZE * Qwen4Config::ATTN_Q_DIM, arena, h_stage, stage_cap, stream);
     out.index_q_norm = load_bf16_tensor(sf, prefix + ".indexer.q_layernorm.weight", Qwen4Config::INDEX_HEAD_DIM, arena, h_stage, stage_cap, stream);
     out.index_k_norm = load_bf16_tensor(sf, prefix + ".indexer.k_layernorm.weight", Qwen4Config::INDEX_HEAD_DIM, arena, h_stage, stage_cap, stream);
 }
@@ -176,6 +287,11 @@ void load_qsa_weights(
 } // namespace
 
 void Qwen4Weights::destroy() {
+    if (h_embed_tokens_pinned) {
+        cudaFreeHost(h_embed_tokens_pinned);
+        h_embed_tokens_pinned = nullptr;
+    }
+    embed_tokens = nullptr;
     if (ple.h_ngram_table_pinned) {
         cudaFreeHost(ple.h_ngram_table_pinned);
         ple.h_ngram_table_pinned = nullptr;
@@ -283,7 +399,9 @@ void load_qwen4_weights(
     const std::string& model_dir,
     Qwen4Weights& out,
     const std::string& ple_offload,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const std::string& embed_offload_arg,
+    const std::string& dense_fp8_arg
 ) {
     auto t0 = std::chrono::steady_clock::now();
     SafetensorsShards sf;
@@ -306,7 +424,7 @@ void load_qwen4_weights(
     }
     const size_t ple_table_bytes = (size_t)ple_total_rows * Qwen4Config::PLE_HEAD_DIM;
 
-    // Decide PLE placement (VRAM vs zero-copy pinned mapped host RAM)
+    // Decide PLE, embed_tokens, and dense linear FP8 placement
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
     bool ple_on_gpu = true;
@@ -316,26 +434,111 @@ void load_qwen4_weights(
         ple_on_gpu = true;
     } else {
         // auto: keep 20.5 GB FP8 PLE in VRAM on >=56 GiB GPUs (170HX 64GB, A100 80GB, H100, PRO 6000);
-        // offload to zero-copy pinned mapped host memory on <56 GiB GPUs (RTX 5090 32GB, 48GB GPUs).
+        // offload to zero-copy pinned mapped host memory on <56 GiB GPUs (RTX 5090 32GB, 48GB, 24GB GPUs).
         ple_on_gpu = (total_b >= (56ULL * 1024 * 1024 * 1024));
     }
 
-    // Allocate main GPU weight arena (~23.77 GB actual: embed+lm_head + dense attn/GDN/HC/PLE + 18.12 GB NVFP4 experts)
-    constexpr size_t MAIN_ARENA_BYTES = 23100ULL * 1024 * 1024; // 24.22 GB (22.56 GiB) — keeps >=450 MB margin while fitting 32 GB GPUs cleanly
-    out.main_arena.init(MAIN_ARENA_BYTES);
+    std::string embed_mode = embed_offload_arg;
+    if (embed_mode.empty() || embed_mode == "auto") {
+        const char* env_emb = std::getenv("AMPEREGEN_QWEN4_EMBED_OFFLOAD");
+        if (env_emb && env_emb[0]) embed_mode = env_emb;
+    }
+    bool embed_on_gpu = true;
+    if (embed_mode == "cpu" || embed_mode == "host") {
+        embed_on_gpu = false;
+    } else if (embed_mode == "gpu" || embed_mode == "vram") {
+        embed_on_gpu = true;
+    } else {
+        // auto: offload 1.02 GB BF16 embed_tokens to pinned mapped host RAM on <28 GiB GPUs (24 GB 3090/4090)
+        embed_on_gpu = (total_b >= (28ULL * 1024 * 1024 * 1024));
+    }
+
+    std::string dense_mode = dense_fp8_arg;
+    if (dense_mode.empty() || dense_mode == "auto") {
+        const char* env_dfp8 = std::getenv("AMPEREGEN_QWEN4_DENSE_FP8");
+        if (env_dfp8 && env_dfp8[0]) dense_mode = env_dfp8;
+    }
+    int fp8_mask = 0; // bit0=lm_head, bit1=gdn, bit2=qsa, bit3=shared, bit4=hc
+    if (dense_mode == "full" || dense_mode == "all") {
+        fp8_mask = 31; // All dense non-MoE linears (maximum VRAM savings: ~20.50 GB main)
+    } else if (dense_mode == "on" || dense_mode == "1" || dense_mode == "true" || dense_mode == "fp8") {
+        // Quantize big dense projections (lm_head + GDN + QSA -> ~20.97 GB main), keeping
+        // Hyper-Connections & MoE shared expert in BF16 for fused kernels + peak decode speed!
+        fp8_mask = 7;
+    } else if (dense_mode == "off" || dense_mode == "0" || dense_mode == "false" || dense_mode == "bf16") {
+        fp8_mask = 0;
+    } else {
+        // auto: enable fast FP8 dense (lm_head + GDN + QSA) on <28 GiB GPUs (24 GB 3090/4090)
+        fp8_mask = (total_b < (28ULL * 1024 * 1024 * 1024)) ? 7 : 0;
+    }
+
+    const WeightBackend* fp8_qb = nullptr;
+    if (fp8_mask != 0) {
+        fp8_qb = WeightRegistry::find("qwen_fp8");
+        if (!fp8_qb) {
+            throw std::runtime_error("Qwen4 dense_fp8 mode requires the compiled 'qwen_fp8' weight plugin");
+        }
+        const char* env_mask = std::getenv("AMPEREGEN_QWEN4_DENSE_FP8_MASK");
+        if (env_mask && env_mask[0]) fp8_mask = std::atoi(env_mask);
+    }
+    const bool fp8_lm     = (fp8_mask & 1) != 0;
+    const bool fp8_gdn    = (fp8_mask & 2) != 0;
+    const bool fp8_qsa    = (fp8_mask & 4) != 0;
+    const bool fp8_shared = (fp8_mask & 8) != 0;
+    const bool fp8_hc     = (fp8_mask & 16) != 0;
+    const bool dense_fp8  = (fp8_mask != 0);
+
+    out.embed_on_gpu = embed_on_gpu;
+    out.dense_fp8 = dense_fp8;
+
+    // Size main GPU weight arena tightly for the selected placement/precision:
+    //   Fixed: 17,280 MiB NVFP4 experts + 121 MiB always-BF16/FP32 tensors + 127 MiB alignment/margin
+    //   embed_tokens: +972 MiB if on GPU else 0 MiB (pinned zero-copy host)
+    //   dense linears: lm=972/496, gdn=1920/972, qsa=520/268, shared=480/248, hc=648/336 MiB (BF16/FP8)
+    size_t main_arena_mib = 17380ULL
+        + (embed_on_gpu ? 972ULL : 0ULL)
+        + (fp8_lm     ? 496ULL : 972ULL)
+        + (fp8_gdn    ? 972ULL : 1920ULL)
+        + (fp8_qsa    ? 268ULL : 520ULL)
+        + (fp8_shared ? 248ULL : 480ULL)
+        + (fp8_hc     ? 336ULL : 648ULL);
+    out.main_arena.init(main_arena_mib * 1024ULL * 1024ULL);
 
     // Pinned staging buffer for dense tensors & per-layer NVFP4 expert packing (300 MB)
     constexpr size_t STAGE_CAP = 300ULL * 1024 * 1024;
+    constexpr size_t D_STAGE_BYTES = 256ULL * 1024 * 1024;
     uint8_t* h_stage = nullptr;
-    uint8_t* d_stage = nullptr; // Temporary 256 MiB GPU staging buffer for Warp-MMA packing (freed before PLE!)
+    uint8_t* d_stage = nullptr; // Temporary 256 MiB GPU staging buffer for Warp-MMA / FP8 packing (freed before PLE!)
     CUDA_CHECK(cudaMallocHost(&h_stage, STAGE_CAP));
-    CUDA_CHECK(cudaMalloc(&d_stage, 256ULL * 1024 * 1024));
+    CUDA_CHECK(cudaMalloc(&d_stage, D_STAGE_BYTES));
 
     try {
-        // 1) Embed, LM head, final HC mixer
-        out.embed_tokens = load_bf16_tensor(sf, "model.language_model.embed_tokens.weight", (size_t)Qwen4Config::VOCAB_SIZE * H, out.main_arena, h_stage, STAGE_CAP, stream);
-        out.lm_head      = load_bf16_tensor(sf, "lm_head.weight", (size_t)Qwen4Config::VOCAB_SIZE * H, out.main_arena, h_stage, STAGE_CAP, stream);
-        load_hc_weights(sf, "model.language_model.hyper_connection_mixer", false, out.final_mixer, out.main_arena, h_stage, STAGE_CAP, stream);
+        // 1) Embed (VRAM or zero-copy pinned mapped host RAM), LM head (BF16 or FP8), final HC mixer
+        if (embed_on_gpu) {
+            out.embed_tokens = load_bf16_tensor(sf, "model.language_model.embed_tokens.weight", (size_t)Qwen4Config::VOCAB_SIZE * H, out.main_arena, h_stage, STAGE_CAP, stream);
+        } else {
+            const auto& eti = sf.info("model.language_model.embed_tokens.weight");
+            if (eti.dtype != DType::BF16 || (size_t)eti.numel() != (size_t)Qwen4Config::VOCAB_SIZE * H) {
+                throw std::runtime_error("Qwen4 embed_tokens dtype/shape mismatch");
+            }
+            const size_t eb = eti.nbytes();
+            CUDA_CHECK(cudaHostAlloc(&out.h_embed_tokens_pinned, eb, cudaHostAllocMapped));
+            std::memcpy(out.h_embed_tokens_pinned, sf.data_ptr("model.language_model.embed_tokens.weight"), eb);
+            void* dev_ptr = nullptr;
+            CUDA_CHECK(cudaHostGetDevicePointer(&dev_ptr, out.h_embed_tokens_pinned, 0));
+            out.embed_tokens = static_cast<__nv_bfloat16*>(dev_ptr);
+        }
+        if (fp8_lm) {
+            load_fp8_from_bf16_tensor(
+                sf, "lm_head.weight", Qwen4Config::VOCAB_SIZE, (int)H,
+                fp8_qb, out.main_arena, h_stage, STAGE_CAP, d_stage, D_STAGE_BYTES,
+                out.lm_head_fp8, stream);
+            out.lm_head = nullptr;
+        } else {
+            out.lm_head = load_bf16_tensor(sf, "lm_head.weight", (size_t)Qwen4Config::VOCAB_SIZE * H, out.main_arena, h_stage, STAGE_CAP, stream);
+        }
+        load_hc_weights(sf, "model.language_model.hyper_connection_mixer", false, out.final_mixer,
+                        out.main_arena, h_stage, STAGE_CAP, stream, fp8_hc ? fp8_qb : nullptr, d_stage, D_STAGE_BYTES);
 
         // 2) PLE dense weights + metadata
         out.ple.w_kv       = load_fused_bf16_tensors(sf, {ple_p + ".key_proj.weight", ple_p + ".value_proj.weight"}, out.main_arena, h_stage, STAGE_CAP, stream);
@@ -374,40 +577,82 @@ void load_qwen4_weights(
             lw.is_qsa = Qwen4Config::is_qsa_layer(l);
             const std::string lp = "model.language_model.layers." + std::to_string(l);
 
-            load_hc_weights(sf, lp + ".attn_hyper_connection", true, lw.attn_hc, out.main_arena, h_stage, STAGE_CAP, stream);
-            load_hc_weights(sf, lp + ".mlp_hyper_connection",  true, lw.mlp_hc,  out.main_arena, h_stage, STAGE_CAP, stream);
+            load_hc_weights(sf, lp + ".attn_hyper_connection", true, lw.attn_hc,
+                            out.main_arena, h_stage, STAGE_CAP, stream, fp8_hc ? fp8_qb : nullptr, d_stage, D_STAGE_BYTES);
+            load_hc_weights(sf, lp + ".mlp_hyper_connection",  true, lw.mlp_hc,
+                            out.main_arena, h_stage, STAGE_CAP, stream, fp8_hc ? fp8_qb : nullptr, d_stage, D_STAGE_BYTES);
 
             if (lw.is_qsa) {
-                load_qsa_weights(sf, lp + ".self_attn", lw.qsa, out.main_arena, h_stage, STAGE_CAP, stream);
+                load_qsa_weights(sf, lp + ".self_attn", lw.qsa,
+                                 out.main_arena, h_stage, STAGE_CAP, stream, fp8_qsa ? fp8_qb : nullptr, d_stage, D_STAGE_BYTES);
             } else {
                 const std::string gp = lp + ".linear_attn";
-                lw.gdn.w_qkvz_ba = load_fused_bf16_tensors(
-                    sf,
-                    {gp + ".in_proj_qkv.weight", gp + ".in_proj_z.weight",
-                     gp + ".in_proj_b.weight", gp + ".in_proj_a.weight"},
-                    out.main_arena, h_stage, STAGE_CAP, stream);
-                lw.gdn.w_qkvz   = lw.gdn.w_qkvz_ba;
-                lw.gdn.w_ba     = lw.gdn.w_qkvz_ba + (size_t)Qwen4Config::GDN_QKVZ_DIM * H;
+                if (fp8_gdn) {
+                    load_fused_fp8_from_bf16_tensors(
+                        sf,
+                        {gp + ".in_proj_qkv.weight", gp + ".in_proj_z.weight"},
+                        Qwen4Config::GDN_QKVZ_DIM, (int)H,
+                        fp8_qb, out.main_arena, h_stage, STAGE_CAP, d_stage, D_STAGE_BYTES,
+                        lw.gdn.w_qkvz_fp8, stream);
+                    lw.gdn.w_qkvz_ba = nullptr;
+                    lw.gdn.w_qkvz    = nullptr;
+                    lw.gdn.w_ba      = load_fused_bf16_tensors(
+                        sf, {gp + ".in_proj_b.weight", gp + ".in_proj_a.weight"},
+                        out.main_arena, h_stage, STAGE_CAP, stream);
+                    load_fp8_from_bf16_tensor(
+                        sf, gp + ".out_proj.weight",
+                        (int)H, Qwen4Config::GDN_V_DIM,
+                        fp8_qb, out.main_arena, h_stage, STAGE_CAP, d_stage, D_STAGE_BYTES,
+                        lw.gdn.w_out_fp8, stream);
+                    lw.gdn.w_out = nullptr;
+                } else {
+                    lw.gdn.w_qkvz_ba = load_fused_bf16_tensors(
+                        sf,
+                        {gp + ".in_proj_qkv.weight", gp + ".in_proj_z.weight",
+                         gp + ".in_proj_b.weight", gp + ".in_proj_a.weight"},
+                        out.main_arena, h_stage, STAGE_CAP, stream);
+                    lw.gdn.w_qkvz   = lw.gdn.w_qkvz_ba;
+                    lw.gdn.w_ba     = lw.gdn.w_qkvz_ba + (size_t)Qwen4Config::GDN_QKVZ_DIM * H;
+                    lw.gdn.w_out    = load_bf16_tensor(sf, gp + ".out_proj.weight", (size_t)H * Qwen4Config::GDN_V_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
+                }
                 lw.gdn.conv1d_w = load_bf16_tensor(sf, gp + ".conv1d.weight", (size_t)Qwen4Config::GDN_CONV_DIM * Qwen4Config::GDN_CONV_K, out.main_arena, h_stage, STAGE_CAP, stream);
                 lw.gdn.A_log    = load_f32_from_any(sf, gp + ".A_log", Qwen4Config::GDN_V_HEADS, out.main_arena, stream);
                 lw.gdn.dt_bias  = load_f32_from_any(sf, gp + ".dt_bias", Qwen4Config::GDN_V_HEADS, out.main_arena, stream);
                 lw.gdn.norm_w   = load_bf16_tensor(sf, gp + ".norm.weight", Qwen4Config::GDN_HEAD_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
-                lw.gdn.w_out    = load_bf16_tensor(sf, gp + ".out_proj.weight", (size_t)H * Qwen4Config::GDN_V_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
             }
 
-            // MoE dense (router + shared expert fused into contiguous [1281, 2048])
+            // MoE dense (router + shared gate always BF16; shared expert gate/up/down BF16 or FP8)
             const std::string mp = lp + ".mlp";
-            lw.moe.w_route_sh = load_fused_bf16_tensors(
-                sf,
-                {mp + ".gate.weight",
-                 mp + ".shared_expert.gate_proj.weight",
-                 mp + ".shared_expert.up_proj.weight",
-                 mp + ".shared_expert_gate.weight"},
-                out.main_arena, h_stage, STAGE_CAP, stream);
-            lw.moe.w_router     = lw.moe.w_route_sh;
-            lw.moe.w_sh_gate_up = lw.moe.w_route_sh + (size_t)E * H;
-            lw.moe.w_sh_gate    = lw.moe.w_route_sh + (size_t)(E + 2 * Qwen4Config::SHARED_INTER) * H;
-            lw.moe.w_sh_down    = load_bf16_tensor(sf, mp + ".shared_expert.down_proj.weight", (size_t)H * Qwen4Config::SHARED_INTER, out.main_arena, h_stage, STAGE_CAP, stream);
+            if (fp8_shared) {
+                lw.moe.w_route_sh = nullptr;
+                lw.moe.w_router   = load_bf16_tensor(sf, mp + ".gate.weight", E * H, out.main_arena, h_stage, STAGE_CAP, stream);
+                lw.moe.w_sh_gate  = load_bf16_tensor(sf, mp + ".shared_expert_gate.weight", H, out.main_arena, h_stage, STAGE_CAP, stream);
+                load_fused_fp8_from_bf16_tensors(
+                    sf,
+                    {mp + ".shared_expert.gate_proj.weight", mp + ".shared_expert.up_proj.weight"},
+                    2 * Qwen4Config::SHARED_INTER, (int)H,
+                    fp8_qb, out.main_arena, h_stage, STAGE_CAP, d_stage, D_STAGE_BYTES,
+                    lw.moe.w_sh_gate_up_fp8, stream);
+                load_fp8_from_bf16_tensor(
+                    sf, mp + ".shared_expert.down_proj.weight",
+                    (int)H, Qwen4Config::SHARED_INTER,
+                    fp8_qb, out.main_arena, h_stage, STAGE_CAP, d_stage, D_STAGE_BYTES,
+                    lw.moe.w_sh_down_fp8, stream);
+                lw.moe.w_sh_gate_up = nullptr;
+                lw.moe.w_sh_down    = nullptr;
+            } else {
+                lw.moe.w_route_sh = load_fused_bf16_tensors(
+                    sf,
+                    {mp + ".gate.weight",
+                     mp + ".shared_expert.gate_proj.weight",
+                     mp + ".shared_expert.up_proj.weight",
+                     mp + ".shared_expert_gate.weight"},
+                    out.main_arena, h_stage, STAGE_CAP, stream);
+                lw.moe.w_router     = lw.moe.w_route_sh;
+                lw.moe.w_sh_gate_up = lw.moe.w_route_sh + (size_t)E * H;
+                lw.moe.w_sh_gate    = lw.moe.w_route_sh + (size_t)(E + 2 * Qwen4Config::SHARED_INTER) * H;
+                lw.moe.w_sh_down    = load_bf16_tensor(sf, mp + ".shared_expert.down_proj.weight", (size_t)H * Qwen4Config::SHARED_INTER, out.main_arena, h_stage, STAGE_CAP, stream);
+            }
 
             // MoE NVFP4 experts: allocate contiguous GPU arrays
             lw.moe.w13_u8     = out.main_arena.alloc_typed<uint8_t>(W13_U8_LAYER_BYTES);
@@ -538,8 +783,10 @@ void load_qwen4_weights(
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     fprintf(stderr,
-            "[qwen4_loader] Loaded Qwen4-35B-A3B-NVFP4 (40L: 30 GDN + 10 QSA + 256E NVFP4, fast-scales=%d/40): "
+            "[qwen4_loader] Loaded Qwen4-35B-A3B-NVFP4 (40L: 30 GDN + 10 QSA + 256E NVFP4, dense=%s, embed=%s, fast-scales=%d/40): "
             "VRAM=%.2f GB (main=%.2f GB, PLE=%s %.2f GB) in %.2fs\n",
+            dense_fp8 ? "FP8" : "BF16",
+            embed_on_gpu ? "GPU" : "pinned-host",
             normal_layers,
             out.vram_bytes() / 1e9,
             out.main_arena.used() / 1e9,

@@ -73,7 +73,7 @@ void Scheduler::init(const EngineConfig& config) {
             cfg.block_size = 1;
         }
         qwen4.init_context();
-        qwen4.load_weights(cfg.model_dir, cfg.ple_offload);
+        qwen4.load_weights(cfg.model_dir, cfg.ple_offload, cfg.embed_offload, cfg.dense_fp8);
 
         if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
@@ -85,7 +85,7 @@ void Scheduler::init(const EngineConfig& config) {
             if (ultra_compact) {
                 if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 1024) cfg.chunked_prefill_size = 1024;
                 if (!cfg.explicit_max_running && cfg.max_running_requests > 2) cfg.max_running_requests = 2;
-                if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 2) cfg.prefix_cache_slots = 2;
+                if (!cfg.explicit_prefix_cache) cfg.prefix_cache_slots = 0;
             } else if (compact_vram) {
                 if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) cfg.chunked_prefill_size = 2048;
                 if (!cfg.explicit_max_running && cfg.max_running_requests > 4) cfg.max_running_requests = 4;
@@ -115,14 +115,22 @@ void Scheduler::init(const EngineConfig& config) {
 
             size_t ws_est = (size_t)cfg.chunked_prefill_size * 360000ULL +
                             (size_t)cfg.max_running_requests * std::max(1, cfg.block_size) * 3200000ULL +
-                            (256ULL * 1024 * 1024);
+                            (ultra_compact ? (192ULL * 1024 * 1024) : (256ULL * 1024 * 1024)) +
+                            (qwen4.weights.dense_fp8 ? (64ULL * 1024 * 1024) : 0ULL);
             size_t spec_fixed = 0;
             if (enable_qwen4_dflash_) {
-                spec_fixed = (cfg.draft_fp8 ? 1400ULL : 1700ULL) * 1024 * 1024;
+                if (qwen4.weights.lm_head == nullptr && qwen4.weights.lm_head_fp8.valid()) {
+                    // Shares target's FP8 lm_head -> 0 extra VRAM for draft_lm_head!
+                    spec_fixed = (cfg.draft_fp8 ? (ultra_compact ? 768ULL : 920ULL) : 1220ULL) * 1024 * 1024;
+                } else {
+                    spec_fixed = (cfg.draft_fp8 ? 1400ULL : 1700ULL) * 1024 * 1024;
+                }
             } else if (enable_qwen4_mtp_) {
-                spec_fixed = 2048ULL * 1024 * 1024;
+                spec_fixed = (qwen4.weights.lm_head == nullptr && qwen4.weights.lm_head_fp8.valid())
+                    ? (1050ULL * 1024 * 1024)
+                    : (1400ULL * 1024 * 1024);
             }
-            size_t headroom_b = ultra_compact ? (768ULL * 1024 * 1024)
+            size_t headroom_b = ultra_compact ? (384ULL * 1024 * 1024)
                               : (compact_vram ? (1024ULL * 1024 * 1024) : (1280ULL * 1024 * 1024));
             size_t base_fixed = ws_est + spec_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
@@ -158,7 +166,7 @@ void Scheduler::init(const EngineConfig& config) {
 
         int active_slots = cfg.max_running_requests + 2;
         int max_slots = active_slots + cfg.prefix_cache_slots;
-        int rope_max_pos = std::max(262144, cfg.context_length + 1024);
+        int rope_max_pos = std::max(65536, cfg.context_length + 1024);
 
         // Share --kv-pool-gb across 10 target QSA layers + 1 MTP QSA layer (11 total) when using MTP;
         // DFlash2 uses its own sliding-window ring buffer so target gets 100% of kv_pool_bytes!
@@ -1264,7 +1272,8 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
     CUDA_CHECK(cudaMemcpyAsync(d_kvlen_, h_kv.data(), B * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, h_ss.data(), B * 4, cudaMemcpyHostToDevice, st));
 
-    // Bucketed QSA hint & graph key for Qwen4 (dense <= 2051 skips indexer completely!)
+    // Bucketed QSA hint & graph key for Qwen4 (dense <= 2051 skips indexer completely;
+    // dedicated buckets through 256K / 512K / 1M prevent stale-stride graph truncation!).
     int q4_bucket = 0;
     int q4_seq_hint = 2051;
     if (is_qwen4()) {
@@ -1274,11 +1283,15 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             q4_bucket = 1; q4_seq_hint = 16384;
         } else if (max_seq_hint <= 65536) {
             q4_bucket = 2; q4_seq_hint = 65536;
+        } else if (max_seq_hint <= 262144) {
+            q4_bucket = 3; q4_seq_hint = 262144;
+        } else if (max_seq_hint <= 524288) {
+            q4_bucket = 4; q4_seq_hint = 524288;
         } else {
-            q4_bucket = 3; q4_seq_hint = std::max(262144, max_seq_hint);
+            q4_bucket = 5; q4_seq_hint = std::max(Qwen4Config::MAX_POSITION_EMBEDDINGS, max_seq_hint);
         }
     }
-    const int graph_key = is_qwen4() ? (B * 4 + q4_bucket) : B;
+    const int graph_key = is_qwen4() ? (B * 6 + q4_bucket) : B;
 
     if (run_spec) {
         CUDA_CHECK(cudaMemcpyAsync(d_anchor_, h_anchor.data(), B * 4, cudaMemcpyHostToDevice, st));

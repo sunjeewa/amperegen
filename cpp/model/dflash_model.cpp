@@ -179,14 +179,16 @@ void DFlash2Model::init_for_qwen4(
             ", captures=" + std::to_string(spec.num_capture_layers) + ")");
     }
 
-    // Build lossless draft-only quantized lm_head from target's exact BF16 lm_head!
-    // Target verification ALWAYS uses exact BF16 target.weights.lm_head -> 0% quality loss!
+    // Build lossless draft-only quantized lm_head from target's BF16 lm_head, or share target's FP8 lm_head
+    // (0 extra VRAM in Qwen4 dense_fp8 mode!).
     const char* lm_mode_env = std::getenv("AMPEREGEN_QWEN4_DFLASH_LM_HEAD");
     std::string lm_mode = build_quant_lm_head
         ? ((lm_mode_env && lm_mode_env[0]) ? std::string(lm_mode_env) : std::string("int4"))
         : std::string("bf16");
     const char* draft_lm_label = "bf16";
-    if (lm_mode != "bf16") {
+    if (target.weights.lm_head == nullptr && target.weights.lm_head_fp8.valid()) {
+        draft_lm_label = "shared-fp8";
+    } else if (lm_mode != "bf16" && target.weights.lm_head != nullptr) {
         const char* want_id = (lm_mode == "fp8") ? "qwen_fp8" : "redhat_int4";
         const WeightBackend* qb = WeightRegistry::find(want_id);
         if (!qb && lm_mode != "fp8") qb = WeightRegistry::find("qwen_fp8");
@@ -303,7 +305,9 @@ void DFlash2Model::materialize_context_kv(
     tv.cublas = target.ctx.cublas;
     tv.embed_tokens = target.weights.embed_tokens;
     tv.lm_head_bf16 = target.weights.lm_head;
-    tv.lm_head_quant = draft_lm_head.valid() ? &draft_lm_head : nullptr;
+    tv.lm_head_quant = draft_lm_head.valid()
+        ? &draft_lm_head
+        : (target.weights.lm_head_fp8.valid() ? &target.weights.lm_head_fp8 : nullptr);
     tv.d_splitk_scratch = ws.d_splitk_scratch;
     tv.d_bf16_w_scratch = ws.d_bf16_w_scratch;
     materialize_context_kv_impl(tv, d_aux_hidden, d_positions, d_draft_slots, num_tokens, stream, d_commit_lens, block_size);
@@ -490,7 +494,9 @@ void DFlash2Model::propose_candidates(
     tv.cublas = target.ctx.cublas;
     tv.embed_tokens = target.weights.embed_tokens;
     tv.lm_head_bf16 = target.weights.lm_head;
-    tv.lm_head_quant = draft_lm_head.valid() ? &draft_lm_head : nullptr;
+    tv.lm_head_quant = draft_lm_head.valid()
+        ? &draft_lm_head
+        : (target.weights.lm_head_fp8.valid() ? &target.weights.lm_head_fp8 : nullptr);
     tv.d_splitk_scratch = ws.d_splitk_scratch;
     tv.d_bf16_w_scratch = ws.d_bf16_w_scratch;
     propose_candidates_impl(

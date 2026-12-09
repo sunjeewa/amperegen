@@ -45,6 +45,14 @@ int main(int argc, char** argv) {
         else if (a == "--chunked-prefill-size" && i + 1 < argc) { cfg.chunked_prefill_size = atoi(argv[++i]); cfg.explicit_chunk_size = true; }
         else if (a == "--block-size" && i + 1 < argc) { cfg.block_size = atoi(argv[++i]); cfg.explicit_block_size = true; }
         else if (a == "--ple-offload" && i + 1 < argc) cfg.ple_offload = argv[++i];
+        else if (a == "--embed-offload" && i + 1 < argc) cfg.embed_offload = argv[++i];
+        else if (a == "--dense-fp8") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.dense_fp8 = argv[++i];
+            } else {
+                cfg.dense_fp8 = "on";
+            }
+        }
         else if (a == "--kv-pool-gb" && i + 1 < argc) {
             std::string v = argv[++i];
             if (v == "auto" || atof(v.c_str()) <= 0.0) {
@@ -71,6 +79,8 @@ int main(int argc, char** argv) {
                    "  --served-model-name NAME    Model name in API (default: basename of --model-path)\n"
                    "  --weight-backend ID         Curated Qwen3.8 weight plugin: auto | %s (default: auto)\n"
                    "  --ple-offload MODE          Qwen4 PLE n-gram table placement: auto | gpu | cpu (default: auto; GPU on >=56GB, pinned host on <56GB)\n"
+                   "  --embed-offload MODE        Qwen4 embed_tokens placement: auto | gpu | cpu (default: auto; GPU on >=28GB, pinned host on <28GB)\n"
+                   "  --dense-fp8 [MODE]          Qwen4 load-time FP8 E4M3 dense linears: auto | on | full | off (default: auto = on for <28GB GPUs)\n"
                    "  --list-weight-backends      List compiled curated weight plugins and exit\n"
                    "  --list-gpus                 List identified CUDA GPUs and exit\n"
                    "  --host HOST --port PORT     Bind address (default: 0.0.0.0:8000)\n"

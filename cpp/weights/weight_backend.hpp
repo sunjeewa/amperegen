@@ -84,6 +84,31 @@ public:
         return false;
     }
 
+    // Optional: stream-quantize a host BF16 weight [N, K] in row chunks using caller-provided
+    // pinned host & device staging buffers (avoids peak VRAM spikes on large weights like lm_head).
+    virtual bool quantize_from_bf16_host_chunked(
+        const __nv_bfloat16* h_w_bf16,
+        int N, int K,
+        GpuArena& arena,
+        uint8_t* h_stage, size_t h_stage_cap,
+        __nv_bfloat16* d_stage, size_t d_stage_bytes,
+        QuantLinearWeight& out,
+        cudaStream_t stream) const {
+        (void)h_w_bf16; (void)N; (void)K; (void)arena;
+        (void)h_stage; (void)h_stage_cap; (void)d_stage; (void)d_stage_bytes;
+        (void)out; (void)stream;
+        return false;
+    }
+
+    // Optional: unpack & dequantize a quantized weight [N, K] into row-major BF16 [N, K].
+    virtual bool dequant_to_bf16(
+        const QuantLinearWeight& W,
+        __nv_bfloat16* d_bf16_out,
+        cudaStream_t stream) const {
+        (void)W; (void)d_bf16_out; (void)stream;
+        return false;
+    }
+
     // Optional single-launch fused B=1 greedy LM-head + argmax + MTP step commit (never materializes logits!).
     virtual bool launch_linear_argmax_step(
         const __nv_bfloat16* X,

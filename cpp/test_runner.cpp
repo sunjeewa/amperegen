@@ -2446,6 +2446,11 @@ int run_test_qwen4_mtp(
             double ms_full = time_graphed([&]() {
                 model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_sslots, d_kvlen, 1, q, MAX_BLKS, 2051, false, st);
             });
+            if (model.weights.dense_fp8) {
+                printf("  [GRAPH q=%d] FULL=%.2f ms (dense=FP8, embed=%s)\n",
+                       q, ms_full, model.weights.embed_on_gpu ? "GPU" : "pinned-host");
+                continue;
+            }
             // Individual full-model-equivalent buckets (multiplied by exact layer counts!)
             const auto& lw0 = model.weights.layers[0]; // GDN layer
             const auto& lw3 = model.weights.layers[3]; // QSA layer
@@ -2967,6 +2972,9 @@ int run_test_qwen4_dflash(
         double g_lm = timed_graph_ms([&]() {
             if (draft.draft_lm_head.valid()) {
                 launch_quant_linear(model.ctx.cublas, draft.ws.pred_hidden, draft.draft_lm_head, draft.ws.cand_logits,
+                                    draft.ws.d_splitk_scratch, draft.ws.d_bf16_w_scratch, block_size - 1, st);
+            } else if (model.weights.lm_head_fp8.valid()) {
+                launch_quant_linear(model.ctx.cublas, draft.ws.pred_hidden, model.weights.lm_head_fp8, draft.ws.cand_logits,
                                     draft.ws.d_splitk_scratch, draft.ws.d_bf16_w_scratch, block_size - 1, st);
             } else {
                 launch_bf16_linear(model.ctx.cublas, draft.ws.pred_hidden, model.weights.lm_head, draft.ws.cand_logits,

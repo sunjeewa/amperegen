@@ -557,6 +557,19 @@ void launch_prepare_fp8_scales(
         d_scales_bf16, d_scales_raw, d_scales_fused, num_scales);
 }
 
+void launch_dequant_fp8_to_bf16(
+    const QuantLinearWeight& W,
+    __nv_bfloat16* d_bf16_out,
+    cudaStream_t stream
+) {
+    if (!W.valid() || d_bf16_out == nullptr) return;
+    dim3 grid(W.K / 128, W.N / 16);
+    unpack_dequant_fp8_mma_to_bf16_kernel<<<grid, 128, 0, stream>>>(
+        static_cast<const uint4*>(W.w_packed),
+        static_cast<const float*>(W.scales),
+        d_bf16_out, W.N, W.K);
+}
+
 void launch_fp8_linear(
     cublasHandle_t cublas,
     const __nv_bfloat16* X,
@@ -585,6 +598,14 @@ void launch_fp8_linear(
         } else if (N >= 14000) {
             wn = 4;
             sk = (M <= 1 && N >= 16384) ? 8 : ((M <= 16) ? 4 : 2);
+        } else if (N <= 512 && K >= 4096) {
+            // Wide-K skinny-N (e.g. Qwen4 HC w_down [256, 8192]): saturate all SMs via higher split-K!
+            wn = 2;
+            sk = (M <= 16) ? 32 : 16;
+        } else if (N >= 8192 && K <= 2048) {
+            // Tall-N moderate-K (e.g. Qwen4 GDN w_qkvz [12288, 2048], QSA w_qkv [9216, 2048], HC w_up [8192, 256])
+            wn = 4;
+            sk = (M <= 16) ? 2 : 1;
         } else {
             wn = (M <= 8 && K >= 16384) ? 2 : 4;
             sk = (M <= 16) ? 8 : 4;

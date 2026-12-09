@@ -6,9 +6,11 @@
 #include "model/model_config.hpp"
 #include "runtime/cuda_utils.cuh"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -38,6 +40,11 @@ void launch_prepare_fp8_scales(
     float* d_scales_raw,
     float* d_scales_fused,
     int num_scales,
+    cudaStream_t stream);
+
+void launch_dequant_fp8_to_bf16(
+    const QuantLinearWeight& W,
+    __nv_bfloat16* d_bf16_out,
     cudaStream_t stream);
 
 void launch_fp8_linear(
@@ -288,6 +295,68 @@ public:
         out.aux_scales = scales_raw;
         out.N = N;
         out.K = K;
+        return true;
+    }
+
+    bool quantize_from_bf16_host_chunked(
+        const __nv_bfloat16* h_w_bf16,
+        int N, int K,
+        GpuArena& arena,
+        uint8_t* h_stage, size_t h_stage_cap,
+        __nv_bfloat16* d_stage, size_t d_stage_bytes,
+        QuantLinearWeight& out,
+        cudaStream_t stream
+    ) const override {
+        if (!h_w_bf16 || !d_stage || (N % 128) != 0 || (K % 128) != 0) return false;
+        const size_t row_bytes = (size_t)K * sizeof(__nv_bfloat16);
+        const bool src_is_h_stage = (h_stage != nullptr && reinterpret_cast<const uint8_t*>(h_w_bf16) == h_stage);
+        const size_t max_bytes = (!src_is_h_stage && h_stage != nullptr && h_stage_cap > 0)
+            ? std::min(h_stage_cap, d_stage_bytes)
+            : d_stage_bytes;
+        int chunk_rows = (int)(max_bytes / row_bytes);
+        chunk_rows = (chunk_rows / 128) * 128;
+        if (chunk_rows < 128) return false;
+
+        const size_t w_bytes = (size_t)N * (size_t)K;
+        const size_t num_scales = (size_t)(N / 128) * (size_t)(K / 128);
+        uint4* w_packed = arena.alloc_typed<uint4>(w_bytes / 16);
+        float* scales_raw = arena.alloc_typed<float>(num_scales);
+        float* scales_fused = arena.alloc_typed<float>(num_scales);
+
+        for (int r0 = 0; r0 < N; r0 += chunk_rows) {
+            int nr = std::min(chunk_rows, N - r0);
+            size_t nb = (size_t)nr * row_bytes;
+            const void* copy_src = h_w_bf16 + (size_t)r0 * (size_t)K;
+            if (!src_is_h_stage && h_stage != nullptr) {
+                std::memcpy(h_stage, copy_src, nb);
+                copy_src = h_stage;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_stage, copy_src, nb, cudaMemcpyHostToDevice, stream));
+            qwen_fp8::launch_quantize_bf16_to_fp8_mma(
+                d_stage,
+                w_packed + ((size_t)r0 * (size_t)K) / 16ULL,
+                scales_raw + (size_t)(r0 / 128) * (size_t)(K / 128),
+                scales_fused + (size_t)(r0 / 128) * (size_t)(K / 128),
+                nr, K, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+
+        out.backend = this;
+        out.w_packed = w_packed;
+        out.scales = scales_fused;
+        out.aux_scales = scales_raw;
+        out.N = N;
+        out.K = K;
+        return true;
+    }
+
+    bool dequant_to_bf16(
+        const QuantLinearWeight& W,
+        __nv_bfloat16* d_bf16_out,
+        cudaStream_t stream
+    ) const override {
+        if (!W.valid() || W.backend != this || !d_bf16_out) return false;
+        qwen_fp8::launch_dequant_fp8_to_bf16(W, d_bf16_out, stream);
         return true;
     }
 
