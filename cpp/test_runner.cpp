@@ -2607,14 +2607,22 @@ int run_test_qwen4_dflash(
     Qwen4Model model;
     model.init_context();
     model.load_weights(model_dir, ple_offload);
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    const bool compact_24g = (total_b < (28ULL * 1024 * 1024 * 1024));
+    const int test_chunk = compact_24g ? 1024 : 4096;
+    const int test_slots = compact_24g ? 2 : 4;
+    const int test_batch = compact_24g ? 2 : 4;
+    const size_t test_kv = compact_24g ? (256ULL * 1024 * 1024) : (2ULL * 1024 * 1024 * 1024);
+    const int test_rope  = compact_24g ? 65536 : 262144;
     model.init_workspace_and_pools(
-        4096, 4, 4, DFlash2Config::MAX_BLOCK_SIZE, 2ULL * 1024 * 1024 * 1024,
-        262144, /*alloc_aux_hidden=*/true);
+        test_chunk, test_slots, test_batch, DFlash2Config::MAX_BLOCK_SIZE, test_kv,
+        test_rope, /*alloc_aux_hidden=*/true);
 
     DFlash2Model draft;
     draft.init_for_qwen4(
         draft_dir, model, draft_fp8, quant_lm_draft,
-        4, 4, DFlash2Config::MAX_BLOCK_SIZE, 262144, model.ctx.stream);
+        test_slots, test_batch, DFlash2Config::MAX_BLOCK_SIZE, test_rope, model.ctx.stream);
     model.set_dflash_capture_layers(
         draft.weights.spec.target_layer_ids,
         draft.weights.spec.num_capture_layers);

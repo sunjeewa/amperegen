@@ -495,7 +495,7 @@ void load_qwen4_weights(
     //   Fixed: 17,280 MiB NVFP4 experts + 121 MiB always-BF16/FP32 tensors + 127 MiB alignment/margin
     //   embed_tokens: +972 MiB if on GPU else 0 MiB (pinned zero-copy host)
     //   dense linears: lm=972/496, gdn=1920/972, qsa=520/268, shared=480/248, hc=648/336 MiB (BF16/FP8)
-    size_t main_arena_mib = 17380ULL
+    size_t main_arena_mib = 17288ULL
         + (embed_on_gpu ? 972ULL : 0ULL)
         + (fp8_lm     ? 496ULL : 972ULL)
         + (fp8_gdn    ? 972ULL : 1920ULL)

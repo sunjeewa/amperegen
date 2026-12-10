@@ -2789,9 +2789,10 @@ void qwen4_qsa_attn_prefill_fp8_launch(
     if (B <= 0 || max_q_len <= 0) return;
 
     static bool prefill_smem_configured = false;
-    static int max_optin_smem = 98304;
+    static int union_max_dyn_smem = 98304;
     if (!prefill_smem_configured) {
         int dev = 0;
+        int max_optin_smem = 98304;
         CUDA_CHECK(cudaGetDevice(&dev));
         CUDA_CHECK(cudaDeviceGetAttribute(&max_optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
         CUDA_CHECK(cudaFuncSetAttribute(
@@ -2800,13 +2801,18 @@ void qwen4_qsa_attn_prefill_fp8_launch(
         CUDA_CHECK(cudaFuncSetAttribute(
             qwen4_qsa_prefill_dense_fp8_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
-        int union_max_smem = std::min(135168, max_optin_smem);
-        CUDA_CHECK(cudaFuncSetAttribute(
-            qwen4_qsa_prefill_sparse_union_fp8_kernel,
-            cudaFuncAttributeMaxDynamicSharedMemorySize, union_max_smem));
-        CUDA_CHECK(cudaFuncSetAttribute(
-            qwen4_qsa_prefill_sparse_union_fp8_kernel,
-            cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        cudaFuncAttributes union_attr{};
+        CUDA_CHECK(cudaFuncGetAttributes(&union_attr, qwen4_qsa_prefill_sparse_union_fp8_kernel));
+        int avail_union_dyn = std::max(0, (max_optin_smem - static_cast<int>(union_attr.sharedSizeBytes)) & ~15);
+        union_max_dyn_smem = std::min(135168, avail_union_dyn);
+        if (union_max_dyn_smem >= 98304) {
+            CUDA_CHECK(cudaFuncSetAttribute(
+                qwen4_qsa_prefill_sparse_union_fp8_kernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, union_max_dyn_smem));
+            CUDA_CHECK(cudaFuncSetAttribute(
+                qwen4_qsa_prefill_sparse_union_fp8_kernel,
+                cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+        }
         CUDA_CHECK(cudaFuncSetAttribute(
             qwen4_qsa_prefill_sparse_fp8_kernel,
             cudaFuncAttributePreferredSharedMemoryCarveout, 100));
@@ -2829,7 +2835,7 @@ void qwen4_qsa_attn_prefill_fp8_launch(
         int max_groups_hint = (max_kv_len_hint + 3) / 4;
         size_t mask_bytes = (((size_t)(max_groups_hint + 1) / 2) * 4 + 255) & ~255ULL;
         size_t smem = 98304ULL + mask_bytes;
-        if (max_groups_hint <= 16384 && smem <= static_cast<size_t>(max_optin_smem)) {
+        if (max_groups_hint <= 16384 && smem <= static_cast<size_t>(union_max_dyn_smem)) {
             qwen4_qsa_prefill_sparse_union_fp8_kernel<<<gd, 512, smem, stream>>>(
                 q, gate, k_cache, v_cache, block_tables, cu_seqlens_q, kv_lens,
                 top_groups, out, B, max_blocks_per_seq);

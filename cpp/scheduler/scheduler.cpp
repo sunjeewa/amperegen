@@ -130,7 +130,7 @@ void Scheduler::init(const EngineConfig& config) {
                     ? (1050ULL * 1024 * 1024)
                     : (1400ULL * 1024 * 1024);
             }
-            size_t headroom_b = ultra_compact ? (384ULL * 1024 * 1024)
+            size_t headroom_b = ultra_compact ? (320ULL * 1024 * 1024)
                               : (compact_vram ? (1024ULL * 1024 * 1024) : (1280ULL * 1024 * 1024));
             size_t base_fixed = ws_est + spec_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
