@@ -19,7 +19,7 @@ The model family and weight format are auto-detected from `--model-path`.
 
 | Model | Format | Weights VRAM | Speculative Draft |
 |---|---|---:|---|
-| [`Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE | 23.8 GB (`--ple-offload cpu`) / 44.3 GB | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) or built-in MTP |
+| [`Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE | 21.0 GB (`--dense-fp8`) / 23.8 GB (`--ple-offload cpu`) / 44.3 GB | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) or built-in MTP |
 | [`Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 | [`Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 + MXFP8 | 17.6 GB | Built-in DSpark MTP |
@@ -28,9 +28,10 @@ The model family and weight format are auto-detected from `--model-path`.
 
 | Hardware | Status |
 |---|---|
-| NVIDIA CMP 170HX 64GB (`sm_80`, 210W) | Fully benchmarked — see [docs/BENCHMARK.md](docs/BENCHMARK.md) (vs SGLang; 200K-context verified, 0 OOM at 16 concurrent requests) |
-| Any `sm_80` datacenter GPU (A100-class) | Supported; portable x86_64-v3 `sm_80` binaries built & linkage-checked in CI |
-| Blackwell / RTX 50-series (`sm_120`) | Supported, requires CUDA 12.8+ (`-DCMAKE_CUDA_ARCHITECTURES="120"`) |
+| NVIDIA CMP 170HX 64GB (`sm_80`, 210W) | Fully benchmarked — see [docs/BENCHMARK.md](docs/BENCHMARK.md) (`512K` context, `12.3K` prefill, `360` avg / `689 tok/s` peak with `--dense-fp8 on`) |
+| NVIDIA RTX 4090 24GB (`sm_89`) | Verified on `Qwen4-35B-A3B-NVFP4` + `DFlash2` (`135K`–`185K` KV auto-sized, **470 tok/s** 6-domain mean, **757 tok/s** peak, **14.2K tok/s** prefill, 125K live context) |
+| NVIDIA RTX 3090 24GB (`sm_86`) / A100 (`sm_80`) | Supported (`sm_86` uses the same 24 GB auto-profile; portable `sm_80` binaries built & checked in CI) |
+| Blackwell / RTX 5090 / PRO 6000 (`sm_120`) | Supported, requires CUDA 12.8+ (`-DCMAKE_CUDA_ARCHITECTURES="120"`) |
 
 ## Build
 
@@ -63,24 +64,67 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release && ninja -C build
 
 </details>
 
-## Run
+## GPU Config Recipes (`Qwen4-35B-A3B-NVFP4` + `DFlash2`)
+
+Omit `--draft-path` (and use `--block-size 4`) to run with the built-in MTP drafter. Run `./build/amperegen --list-gpus` to inspect detected devices. Modes with `--ple-offload cpu` keep the 20.5 GB PLE table in pinned host RAM (requires `>= 32 GB` system RAM).
+
+### RTX 3090 / RTX 4090 (24 GB)
+Auto-enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (`21.0 GB` main weights, shared FP8 draft LM head), `chunk=1024`, and auto-sizes KV to **~135K tokens** with zero extra flags:
 
 ```bash
-# Qwen4-35B-A3B-NVFP4 + DFlash2 (64GB GPU, pinned CPU PLE, 2.37M KV pool)
-# Omit --draft-path (and use --block-size 4) to run with the built-in MTP drafter.
 ./build/amperegen \
   --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
   --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
-  --ple-offload cpu \
-  --host 0.0.0.0 --port 8000 \
-  --context-length 262144 \
-  --chunked-prefill-size 8192 \
-  --block-size 8 \
-  --kv-pool-gb 24 \
-  --prefix-cache-slots 48
+  --context-length 131072 \
+  --host 0.0.0.0 --port 8000
 ```
 
-On 24–32 GB GPUs (e.g. RTX 5090), omit the sizing flags to use automatic `< 48 GB` defaults (`--ple-offload cpu`, `--kv-pool-gb auto`, `--chunked-prefill-size 2048`, 4 slots). Run `./build/amperegen --list-gpus` to inspect detected devices.
+*Tip: add `--dense-fp8 full` to trim another `0.47 GB` VRAM (**~185K** auto-sized KV tokens or extra desktop headroom).*
+
+### RTX 5090 (32 GB)
+Auto-enables `--ple-offload cpu` and `< 48 GB` sizing; adding `--dense-fp8 on` boosts decode speed and expands KV to **~550K+ tokens**:
+
+```bash
+./build/amperegen \
+  --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
+  --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ple-offload cpu --dense-fp8 on \
+  --context-length 262144 \
+  --chunked-prefill-size 4096 \
+  --kv-pool-gb 6 --prefix-cache-slots 8 \
+  --host 0.0.0.0 --port 8000
+```
+
+### CMP 170HX (64 GB)
+`512K` context with native 512K CUDA graphs, `8K` prefill chunks, `1.18M` KV token pool (`~41 GB` total VRAM; raise to `--kv-pool-gb 24 --prefix-cache-slots 48` for `2.37M` KV tokens):
+
+```bash
+./build/amperegen \
+  --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
+  --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ple-offload cpu --dense-fp8 on \
+  --context-length 524288 \
+  --max-running-requests 16 \
+  --chunked-prefill-size 8192 \
+  --block-size 8 \
+  --kv-pool-gb 12 --prefix-cache-slots 16 \
+  --host 0.0.0.0 --port 8000
+```
+
+### A100 80 GB / RTX PRO 6000 (96 GB)
+Keeps the entire 44.3 GB model (including PLE) resident in VRAM with `512K` context and `2.37M` KV tokens (`--ple-offload gpu` is automatic on `>= 56 GB` GPUs):
+
+```bash
+./build/amperegen \
+  --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
+  --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ple-offload gpu \
+  --context-length 524288 \
+  --chunked-prefill-size 8192 \
+  --block-size 8 \
+  --kv-pool-gb 24 --prefix-cache-slots 48 \
+  --host 0.0.0.0 --port 8000
+```
 
 <details>
 <summary>More launch commands & systemd templates</summary>
