@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(AMPEREGEN_VERSION "0.3.1" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
+set(AMPEREGEN_VERSION "0.3.2" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
 option(AMPEREGEN_CPU_ONLY "Build only CPU libraries and unit tests (no CUDA required)" OFF)
 option(AMPEREGEN_BUILD_TESTS "Build GoogleTest unit test suites" ON)
 option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=native" OFF)
