@@ -1,65 +1,67 @@
 # `amperegen` Benchmark Report (CMP 170HX 64GB `sm_80` & RTX 4090 24GB `sm_89`)
 
-Measured end-to-end over live OpenAI HTTP/SSE using `tools/bench_standard.py --preset standard` (`temperature=0.0`), apples-to-apples against **SGLang 1.0.0** on an **NVIDIA CMP 170HX 64GB** (GA100 `sm_80`, 70 SMs, 32 MB L2, 1,493–1,651 GB/s HBM2e, **210 W power cap**), plus a live **24 GB consumer GPU** run on an **NVIDIA GeForce RTX 4090 24GB** (`sm_89`).
+Measured end-to-end over live OpenAI HTTP/SSE using `tools/bench_standard.py --preset standard` (`temperature=0.0`), apples-to-apples against **SGLang 1.0.0** and **vLLM 0.35 nightly** on an **NVIDIA CMP 170HX 64GB** (GA100 `sm_80`, 70 SMs, 32 MB L2, 1,493–1,651 GB/s HBM2e, **210 W power cap**), plus a live **24 GB consumer GPU** run on an **NVIDIA GeForce RTX 4090 24GB** (`sm_89`).
 
 ---
 
-## 1. Qwen4-35B-A3B-NVFP4 + DFlash2 (`b=8`): `amperegen v0.3.2` vs SGLang 1.0.0 (`sm_80`)
+## 1. Qwen4-35B-A3B-NVFP4: `amperegen v0.3.2` vs SGLang 1.0.0 vs vLLM 0.35 Nightly (`sm_80`)
 
-Measured apples-to-apples (`2026-12-11`) with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** target, exact same **`RadixArk/Qwen4-35B-A3B-Dflash2`** (`b=8`) draft, same **CMP 170HX 64GB (210W)**, and pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
+Measured apples-to-apples (`2026-12-11`) with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** target, **`RadixArk/Qwen4-35B-A3B-Dflash2`** (`b=8`) draft (where supported), same **CMP 170HX 64GB (210W)**, and pinned CPU PLE N-gram offload:
 
-- **Note on SGLang 1.0.0 & `sm_80`:** Tagged PyPI `sglang 1.0.0` (Dec 4) still only registers `qwen4_exp` and fails with `KeyError: 'qwen4_moe'`. We therefore ran SGLang's latest official **`qwen4` branch** (`a790f5c`, Dec 10) on top of the `sglang 1.0.0` runtime stack (`torch 2.14.1+cu130`, `flashinfer 0.7.4`, `sglang-kernel 0.4.11`, `transformers 5.19.0`) with `--trust-remote-code --speculative-algorithm DFLASH --speculative-dflash-block-size 8 --ple-offload-embedding --ple-offload-backend pinned --moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled --mem-fraction-static 0.85` (radix cache **enabled**) plus the two minimal `sm_80` compatibility patches (uint8 FP8 pinned-PLE decode in `qwen4_exp.py` and the 1-line `sparse_gqa_packed_decode_triton` fallback in `qwen_sparse_attn_backend.py`). SGLang was explicitly pre-warmed across 512–16K prompt lengths prior to timing so zero Triton/FlashInfer JIT compilation leaked into the benchmark.
-- **`amperegen v0.3.2` config:** `--ple-offload cpu --dense-fp8 on --context-length 524288 --max-running-requests 16 --chunked-prefill-size 8192 --block-size 8 --kv-pool-gb 12 --prefix-cache-slots 16` (`40.9 GiB` VRAM, `1.18M` FP8 KV tokens; raising `--kv-pool-gb 24 --prefix-cache-slots 48` yields `2.37M` KV tokens).
-- **Built-in MTP (`b=4`) reference:** Without an external draft checkpoint, `amperegen`'s built-in 1-layer QSA+MoE MTP (`b=4`) achieves **266.0 mean / 264.2 geomean / 331.6 peak tok/s** (**1.49× faster** than SGLang Day-0's **177.9 mean / 177.1 geomean / 198.0 peak tok/s** on the same MTP `b=4`).
+- **Note on vLLM 0.35 nightly & `sm_80`:** Tagged PyPI `vllm 0.35.0` (Dec 8) + `transformers 5.25.1` fails on `qwen4_moe` / `Qwen4MoeForConditionalGeneration`. Running official **vLLM nightly `0.35.0rc1.dev803+g68c4247a7`** (Dec 11) + `transformers 5.27.0` (`torch 2.14.0+cu132`, `flashinfer 0.7.6.post1`) works **out-of-the-box on `sm_80` with zero patches**, automatically enabling Marlin NVFP4 MoE, the Dec 10 SM80 CuTe-DSL skinny GEMMs (`PR #73057`), FP8 QSA KV cache (`1.87M` tokens), CPU-offloaded PLE (`EngramConfig`), and prefix caching (`--max-model-len 524288 --gpu-memory-utilization 0.85 --kv-cache-dtype fp8 --enable-prefix-caching`). However, vLLM does **not** yet support DFlash2 on Qwen4 (`NotImplementedError: Qwen4Exp speculative decoding supports only its native MTP checkpoint and linear n-gram proposers`), so vLLM was benchmarked with its fastest supported Qwen4 speculative mode: native **MTP `b=4` + `"index_share_for_mtp_iteration": true`**.
+- **Note on SGLang 1.0.0 & `sm_80`:** Tagged PyPI `sglang 1.0.0` (Dec 4) only registers `qwen4_exp` and fails with `KeyError: 'qwen4_moe'`. We therefore ran SGLang's latest official **`qwen4` branch** (`a790f5c`, Dec 10) on top of the `sglang 1.0.0` runtime stack (`torch 2.14.1+cu130`, `flashinfer 0.7.4`, `sglang-kernel 0.4.11`, `transformers 5.19.0`) with `--trust-remote-code --speculative-algorithm DFLASH --speculative-dflash-block-size 8 --ple-offload-embedding --ple-offload-backend pinned --moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled --mem-fraction-static 0.85` (radix cache **enabled**) plus the two minimal `sm_80` compatibility patches (uint8 FP8 pinned-PLE decode in `qwen4_exp.py` and the 1-line `sparse_gqa_packed_decode_triton` fallback in `qwen_sparse_attn_backend.py`). Both SGLang and vLLM were explicitly pre-warmed across 512–8K+ prompt lengths prior to timing so zero JIT compilation leaked into the benchmark.
+- **`amperegen v0.3.2` config:** `--ple-offload cpu --dense-fp8 on --context-length 524288 --max-running-requests 16 --chunked-prefill-size 8192 --kv-pool-gb 12 --prefix-cache-slots 16` (`40.9 GiB` VRAM with DFlash2 `--block-size 8`, `39.0 GiB` with built-in MTP `b=4`, `1.18M` FP8 KV tokens; raising `--kv-pool-gb 24 --prefix-cache-slots 48` yields `2.37M` KV tokens).
 
-### 1a. Apples-to-Apples Summary (`DFlash2 b=8` vs `DFlash2 b=8`)
+### 1a. 3-Way Summary (`amperegen v0.3.2` vs SGLang 1.0.0 vs vLLM 0.35 Nightly)
 
-| Metric | SGLang 1.0.0 (`qwen4 a790f5c`, radix ON) | **`amperegen v0.3.2` (`--dense-fp8 on`, 512K ctx)** | `amperegen` vs SGLang |
-|---|---:|---:|---:|
-| **Out-of-the-box `sm_80` support** | Needs `qwen4` branch + 2 `sm_80` patches + ~10 min cold JIT | **Works out-of-the-box** (single binary, zero JIT) | — |
-| **Warm startup to `/health`** | `~55 s` weights + CUDA graph capture | **`~16 s`** | **~3.5×+ faster** |
-| **Total VRAM / Usable KV Pool** | `59.1 GiB` / `633,024` tokens (BF16 KV) | **`40.9 GiB` / `1,184,272` tokens** (FP8 KV; `2.37M` @ 24 GB KV) | **-18.2 GiB / 1.87× KV** |
-| **Speculative Step Latency (`b=8`)** | `~14–16 ms/step` | **`9.80 ms/step`** graphed (`8.61 ms` target verify) | **~1.5× faster/step** |
-| **Cold Prefill (`pp512` / `pp4K` / `pp8K`)** | `2,020` / `10,378` / `10,838 tok/s` | **`7,328` / `12,034` / `11,948 tok/s`** | **3.63× / 1.16× / 1.10×** |
-| **6-Domain Mean / Geomean Decode (`tg=256`)** | `235.6` / `228.8 tok/s` | **`348.9` / `334.0 tok/s`** (`τ=3.64`) | **1.48× mean / 1.46× geo** |
-| **Peak Decode (`math` / `rag_qa_4k` / `C=1`)** | `313.3` / `317.1` / `334.7 tok/s` | **`518.6` / `470.5` / `527.1 tok/s`** | **1.66× / 1.48× / 1.57×** |
-| **32K-Context Decode (`pp32K_tg128`)** | `203.8 tok/s` | **`318.4 tok/s`** (`τ=3.62`) | **1.56× faster** |
-| **8K Multi-Turn Warm Prefix TTFT** | `931.4 ms` (`0.96×`, radix miss) | **`98.8 ms`** (`90.8K` eff PP, **7.85×**) | **9.43× lower TTFT** |
-| **Serving Concurrency (`C=1` / `C=2` agg)** | `279.6` / `240.2 tok/s` | **`413.7` / `429.6 tok/s`** | **1.48× / 1.79× faster** |
-| **Serving Concurrency (`C=4` / `C=8` agg)** | **`596.3` / `714.1 tok/s`** | `534.2` / `541.3 tok/s` | SGLang **1.12× / 1.32×** |
+| Metric | vLLM 0.35 nightly (`MTP b=4 + idx_share`) | SGLang 1.0.0 (`qwen4 a790f5c`, `DFlash2 b=8`) | **`amperegen v0.3.2`** (`MTP b=4`) | **`amperegen v0.3.2`** (`DFlash2 b=8`) | `amperegen` (`DFlash2`) vs SGLang / vLLM |
+|---|---:|---:|---:|---:|---:|
+| **Out-of-the-box `sm_80` support** | Yes (nightly, 0 patches) | Needs branch + 2 patches | **Yes (single binary)** | **Yes (single binary)** | — |
+| **Warm / Cold startup to `/health`** | `124 s` / `364 s` | `~55 s+` / `~10 min` | **`18 s`** (zero JIT) | **`16 s`** (zero JIT) | **3.5× / 7.8× faster** |
+| **Total VRAM / Usable KV Pool** | `53.0 GiB` / **`1.87M` FP8** | `59.1 GiB` / `633K` BF16 | **`39.0 GiB`** / `1.18M` FP8 | **`40.9 GiB`** / `1.18M` FP8 | **-18.2 / -12.1 GiB** |
+| **Speculative Step Latency** | `~12.6 ms` (`b=4`) | `~14–16 ms` (`b=8`) | **`~9.2 ms`** (`b=4`) | **`9.80 ms`** (`b=8` graphed) | **~1.5× / 1.3× faster** |
+| **Cold Prefill (`pp512` / `pp4K` / `pp8K`)** | `7,081` / `9,333` / `8,885` | `2,020` / `10,378` / `10,838` | **`6,860` / `11,879` / `11,683`** | **`7,328` / `12,034` / `11,948`** | **1.10–3.63× / 1.03–1.34×** |
+| **6-Domain Mean / Geo Decode (`tg=256`)** | `201.6` / `200.6` (`τ=2.53`) | `235.6` / `228.8 tok/s` | **`264.9` / `263.2`** (`τ=2.45`) | **`348.9` / `334.0`** (`τ=3.64`) | **1.48× / 1.73× mean** |
+| **Peak Decode (`math` / `rag_qa_4k` / `C=1`)** | `232.9` / `214.7` / `208.5` | `313.3` / `317.1` / `334.7` | **`328.5` / `269.2` / `297.0`** | **`518.6` / `470.5` / `527.1`** | **1.48–1.66× / 2.19–2.53×** |
+| **32K-Context Decode (`pp32K_tg128`)** | `243.7 tok/s` (`τ=3.15`) | `203.8 tok/s` | **`271.6 tok/s`** (`τ=2.74`) | **`318.4 tok/s`** (`τ=3.62`) | **1.56× / 1.31× faster** |
+| **8K Multi-Turn Warm Prefix TTFT** | `318.5 ms` (`2.98×`, 6,528 hit) | `931.4 ms` (`0.96×`, miss) | **`101.2 ms`** (`7.91×`, 8,372 hit) | **`98.8 ms`** (`7.85×`, 8,372 hit) | **9.43× / 3.22× lower** |
+| **Serving Concurrency (`C=1` / `C=2` agg)** | `189.4` / `309.5 tok/s` | `279.6` / `240.2 tok/s` | **`264.2` / `400.2 tok/s`** | **`413.7` / `429.6 tok/s`** | **1.48–1.79× / 1.39–2.18×** |
+| **Serving Concurrency (`C=4` / `C=8` agg)** | `495.0` / `677.0 tok/s` | **`596.3` / `714.1 tok/s`** | `435.4` / `517.8 tok/s` | **`534.2`** / `541.3 tok/s` | SGLang/vLLM lead at `C=8` |
+
+> **Strict MTP `b=4` vs MTP `b=4`:** With the exact same built-in MTP algorithm (`τ = 2.45` vs `2.53`), `amperegen v0.3.2` beats vLLM nightly's SM80 CuTe-DSL skinny GEMMs + Marlin NVFP4 by **1.31×** on 6-domain decode (`264.9` vs `201.6 tok/s`), **1.41×** on peak `math` (`328.5` vs `232.9 tok/s`), **1.14×–1.31×** on 4K–32K prefill, **3.15×** on 8K warm prefix TTFT (`101.2` vs `318.5 ms`), and **6.9×** on warm boot (`18s` vs `124s`).
 
 ### 1b. Context-Depth Sweep (Cold Prefill + Decode, `tg=128`, 2 runs/depth)
 
-| Case | SGLang 1.0.0 PP (TTFT) | **`amperegen v0.3.2` PP (TTFT)** | PP Speedup | SGLang 1.0.0 TG | **`amperegen v0.3.2` TG (`τ`)** | TG Speedup |
-|---|---:|---:|---:|---:|---:|---:|
-| `pp512_tg128` | `2,020` (`315 ms`) | **`7,328`** (`65.0 ms`) | **3.63×** | `271.4 tok/s` | **`494.2 tok/s`** (`5.25`) | **1.82×** |
-| `pp4K_tg128` | `10,378` (`400 ms`) | **`12,034`** (`344.7 ms`) | **1.16×** | `220.4 tok/s` | **`327.1 tok/s`** (`3.70`) | **1.48×** |
-| `pp8K_tg128` | `10,838` (`753 ms`) | **`11,948`** (`683.3 ms`) | **1.10×** | `165.5 tok/s` | **`278.2 tok/s`** (`3.10`) | **1.68×** |
-| `pp16K_tg128` | `9,403` (`1,751 ms`) | **`10,787`** (`1,520.7 ms`) | **1.15×** | `182.9 tok/s` | **`246.9 tok/s`** (`2.72`) | **1.35×** |
-| `pp32K_tg128` | `9,758` (`3,381 ms`) | **`9,992`** (`3,294.3 ms`) | **1.02×** | `203.8 tok/s` | **`318.4 tok/s`** (`3.62`) | **1.56×** |
+| Case | vLLM 0.35 PP (TG) | SGLang 1.0.0 PP (TG) | **`amperegen v0.3.2` MTP PP (TG)** | **`amperegen v0.3.2` DFlash2 PP (TG)** | `amperegen` (`DFlash2`) PP / TG vs Best Other |
+|---|---:|---:|---:|---:|---:|
+| `pp512_tg128` | `7,081` (`206.6`) | `2,020` (`271.4`) | `6,860` (`289.7`) | **`7,328`** (**`494.2`**) | **1.03× PP / 1.82× TG** |
+| `pp4K_tg128` | `9,333` (`205.9`) | `10,378` (`220.4`) | `11,879` (`253.5`) | **`12,034`** (**`327.1`**) | **1.16× PP / 1.48× TG** |
+| `pp8K_tg128` | `8,885` (`218.8`) | `10,838` (`165.5`) | `11,683` (`279.6`) | **`11,948`** (**`278.2`**) | **1.10× PP / 1.27× TG** |
+| `pp16K_tg128` | `8,686` (`221.4`) | `9,403` (`182.9`) | `10,538` (`262.6`) | **`10,787`** (**`246.9`**) | **1.15× PP / 1.12× TG** |
+| `pp32K_tg128` | `8,565` (`243.7`) | `9,758` (`203.8`) | `9,761` (`271.6`) | **`9,992`** (**`318.4`**) | **1.02× PP / 1.31× TG** |
 
 ### 1c. 6-Domain Speculative Decode Mix (`tg=256`, `temperature=0.0`)
 
-| Domain | SGLang 1.0.0 DFlash2 `b=8` | **`amperegen v0.3.2` DFlash2 `b=8` (`τ`)** | Speedup (DFlash2) | `amperegen` MTP `b=4` (`τ`) | `amperegen` TTFT |
+| Domain | vLLM 0.35 MTP `b=4` (`τ`) | SGLang 1.0.0 DFlash2 `b=8` | **`amperegen v0.3.2` MTP `b=4` (`τ`)** | **`amperegen v0.3.2` DFlash2 `b=8` (`τ`)** | `amperegen` (`DFlash2`) vs SGLang / vLLM |
 |---|---:|---:|---:|---:|---:|
-| `code` | `202.7 tok/s` | **`298.3 tok/s`** (`3.01`) | **1.47×** | `253.2` (`2.27`) | `148.3 ms` |
-| `math` | `313.3 tok/s` | **`518.6 tok/s`** (`5.29`) | **1.66×** | `331.6` (`2.93`) | `36.8 ms` |
-| `json` | `176.7 tok/s` | **`291.3 tok/s`** (`2.95`) | **1.65×** | `249.7` (`2.25`) | `35.5 ms` |
-| `reasoning` | `225.2 tok/s` | **`284.1 tok/s`** (`2.93`) | **1.26×** | `237.0` (`2.13`) | `33.9 ms` |
-| `prose` | `178.8 tok/s` | **`230.5 tok/s`** (`2.32`) | **1.29×** | `245.8` (`2.20`) | `33.2 ms` |
-| `rag_qa_4k` | `317.1 tok/s` | **`470.5 tok/s`** (`5.35`) | **1.48×** | `278.4` (`2.71`) | `344.4 ms` |
-| **Mean / Geomean** | `235.6` / `228.8 tok/s` | **`348.9` / `334.0 tok/s`** (`3.64`) | **1.48× / 1.46×** | `266.0` / `264.2` | **`105.3 ms`** |
+| `code` | `193.7` (`2.42`) | `202.7 tok/s` | `259.6` (`2.37`) | **`298.3 tok/s`** (`3.01`) | **1.47× / 1.54×** |
+| `math` | `232.9` (`2.89`) | `313.3 tok/s` | `328.5` (`2.96`) | **`518.6 tok/s`** (`5.29`) | **1.66× / 2.23×** |
+| `json` | `192.0` (`2.39`) | `176.7 tok/s` | `249.3` (`2.29`) | **`291.3 tok/s`** (`2.95`) | **1.65× / 1.52×** |
+| `reasoning` | `207.7` (`2.59`) | `225.2 tok/s` | `256.4` (`2.34`) | **`284.1 tok/s`** (`2.93`) | **1.26× / 1.37×** |
+| `prose` | `168.7` (`2.10`) | `178.8 tok/s` | `226.6` (`2.06`) | **`230.5 tok/s`** (`2.32`) | **1.29× / 1.37×** |
+| `rag_qa_4k` | `214.7` (`2.79`) | `317.1 tok/s` | `269.2` (`2.67`) | **`470.5 tok/s`** (`5.35`) | **1.48× / 2.19×** |
+| **Mean / Geomean** | `201.6` / `200.6` (`2.53`) | `235.6` / `228.8 tok/s` | **`264.9` / `263.2`** (`2.45`) | **`348.9` / `334.0 tok/s`** (`3.64`) | **1.48× / 1.73× mean** |
 
 ### 1d. Serving Concurrency (`ISL ~1K`, `OSL=256`, unique prompts) & 8K Prefix Cache
 
-| Workload | SGLang 1.0.0 DFlash2 (`user` / `agg`) | **`amperegen v0.3.2` DFlash2 (`user` / `agg`)** | Winner |
-|---|---:|---:|---|
-| `C=1` | `334.7` / `279.6 tok/s` (`152 ms` TTFT) | **`527.1` / `413.7 tok/s`** (`104 ms` TTFT) | `amperegen` **1.57× user / 1.48× agg** |
-| `C=2` | `268.8` / `240.2 tok/s` (`1,119 ms` TTFT p50) | `257.8` / **`429.6 tok/s`** (`157 ms` TTFT p50) | `amperegen` **1.79× agg / 7.1× lower TTFT** |
-| `C=4` | **`206.2` / `596.3 tok/s`** (`438 ms` TTFT p50) | `168.1` / `534.2 tok/s` (`306 ms` TTFT p50) | SGLang **1.12× agg** / `amperegen` **1.43× lower TTFT** |
-| `C=8` | **`140.8` / `714.1 tok/s`** (`729 ms` TTFT p50) | `125.8` / `541.3 tok/s` (`789 ms` TTFT p50) | SGLang **1.32× agg** |
-| **8K Cold Turn 1** | `890.3 ms` (`9,409` PP, `263.2` TG) | **`775.7 ms` (`10,794` PP, `413.9` TG)** | `amperegen` **1.15× PP / 1.57× TG** |
-| **8K Warm Turn 2** | `931.4 ms` (`0.96×`, `185.2` TG) | **`98.8 ms` (`7.85×`, `90.8K` eff PP, `253.0` TG)** | `amperegen` **9.43× warm TTFT / 1.37× TG** |
+| Workload | vLLM 0.35 MTP (`user` / `agg`) | SGLang 1.0.0 DFlash2 (`user` / `agg`) | **`amperegen v0.3.2` DFlash2 (`user` / `agg`)** | Leader |
+|---|---:|---:|---:|---|
+| `C=1` | `208.5` / `189.4` (`126 ms` TTFT) | `334.7` / `279.6` (`152 ms` TTFT) | **`527.1` / `413.7`** (`104 ms` TTFT) | `amperegen` (**1.48×** SGLang / **2.18×** vLLM) |
+| `C=2` | `182.6` / `309.5` (`198 ms` TTFT) | `268.8` / `240.2` (`1,119 ms` TTFT) | `257.8` / **`429.6`** (`157 ms` TTFT) | `amperegen` (**1.79×** SGLang / **1.39×** vLLM) |
+| `C=4` | `155.8` / `495.0` (`360 ms` TTFT) | **`206.2` / `596.3`** (`438 ms` TTFT) | `168.1` / `534.2` (**`306 ms` TTFT**) | SGLang agg (**1.12×**) / `amperegen` TTFT & **1.08×** vLLM |
+| `C=8` | `114.2` / `677.0` (`654 ms` TTFT) | **`140.8` / `714.1`** (`729 ms` TTFT) | `125.8` / `541.3` (`789 ms` TTFT) | SGLang (**1.32×**) / vLLM (**1.25×**) |
+| **8K Cold Turn 1** | `950.5 ms` (`8,812` PP, `227.2` TG) | `890.3 ms` (`9,409` PP, `263.2` TG) | **`775.7 ms` (`10,794` PP, `413.9` TG)** | `amperegen` (**1.15×–1.22× PP / 1.57×–1.82× TG**) |
+| **8K Warm Turn 2** | `318.5 ms` (`2.98×`, 6,528 cached) | `931.4 ms` (`0.96×`, miss) | **`98.8 ms` (`7.85×`, 8,372 cached)** | `amperegen` (**3.22×** vLLM / **9.43×** SGLang TTFT) |
 
 - **Lossless target parity:** Both `--test-qwen4-mtp` (`8.82 ms/step` graphed `b=4`) and `--test-qwen4-dflash` (`9.80 ms/step` graphed `b=8` with `--dense-fp8 on`; `10.13 ms/step` BF16 dense) match greedy `q=1` (`170.6 tok/s` / `5.86 ms` FP8 dense; `159.6 tok/s` / `6.27 ms` BF16 dense) **bit-for-bit**: **256/256** short dense tokens and **48/48** long sparse tokens (`ctx > 2051`).
 - **Prefill architecture (`--profile-qwen4-prefill` = `12,844 tok/s` BF16 / `12,107 tok/s` FP8 @ 4K standalone):** Achieved via (1) 2D-tiled vectorized GDN conv1d (`12–13×` faster), (2) 100%-GPU grouped NVFP4 Tensor Core MoE prefill (`W13+SwiGLU` dual-N16/warp + `W2` `cp.async` 2-stage pipeline, eliminating 40 host syncs + ~51K expert launches), (3) 6-op native FP16 `fp8x4_to_f16x2_raw` dequant + `BQ=16` union-bitmask sparse QSA attention, and (4) fused HC norm/inject + vectorized GDN chunk-state staging.
@@ -167,10 +169,10 @@ Measured via `cudaEvent` on CMP 170HX (unthrottled, 0x0):
 
 ---
 
-## 5. Key Architectural Wins Over SGLang on `sm_80`
+## 5. Key Architectural Wins Over SGLang & vLLM on `sm_80`
 
 1. **Warp-MMA Packed Tensor Core NVFP4 MoE & Fused Qwen4 Decode Pipeline** (`cpp/kernels/qwen4_moe.cu`, `cpp/kernels/qwen4_hc_ple.cu`): Pre-packs NVFP4 weights and FP8 group-16 scales into MMA-lane layouts at load time (`W_packed`/`S_packed`), exploits a load-time-proven `ALL_NORMAL_SCALES` SIMD `PRMT+SHL+IADD3` decode fastpath (with exact LUT fallback for layers containing subnormals), fuses `w_route_sh + topk8 + grouper`, `sh_down + sum8`, 1-row/CTA `260×256` HC, and single-launch `B=1` INT4/FP8 `draft_lm_head + argmax + commit` — cutting Qwen4 MTP `b=4` step time to `8.82 ms` (`264–332 tok/s`) and DFlash2 `b=8` (`--dense-fp8 on`) to `9.80 ms` (`349–527 tok/s` on CMP 170HX, `470–757 tok/s` on RTX 4090) with 100% lossless target verification.
 2. **Curated `sm_80` Weight-Only Tensor Core GEMMs** (`cpp/weights/qwen_fp8/gemm.cu`, `cpp/weights/redhat_int4/gemm.cu`): Exploits bitwise FP8→BF16 unpacking (`fp8 * 2^-120` fused with pre-scaled `scale_inv * 2^120` in a single `__hmul2`) and `lop3` INT4→BF16 unpacking with hoisted group-128 FP32 scaling, 3-stage `cp.async` with hardware zero-fill, 2× N-tile/warp, and `M_TILES ∈ {1, 2, 4}` covering up to `M=64`. For `M > 64`, 256-byte coalesced shared-memory dequant feeds cuBLAS BF16 Tensor Cores (~188 TFLOPS).
 3. **GQA-6× / QSA Packed Tensor Core FP8 Paged FlashDecoding & FlashAttention-2** (`cpp/kernels/flash_attn.cu`, `cpp/kernels/qwen4_qsa.cu`): Packs Q-heads × verify tokens per KV-head in one pass using `ldmatrix.x4` / `ldmatrix.x4.trans`, XOR-swizzled bank-conflict-free shared memory, register-resident online softmax with single-cycle `exp2f`, and fast bitwise FP8 KV unpack (zero `sm_80` software FP8 casts).
 4. **Tensor Core Chunk-64 WY Gated DeltaNet Prefill & Replay-Commit Verify** (`cpp/kernels/gdn_kernels.cu`, `cpp/kernels/qwen4_gdn.cu`): All three WY prefill stages run on `mma.m16n8k16`; speculative verify avoids allocating multi-GB intermediate SSM states by replaying only `commit_lens[b]` accepted steps across all GDN layers in a minimal launch sequence (~0.3–0.6 ms).
-5. **Full Single-CUDA-Graph Speculative Loop & Zero-Python Direct `mmap` Loader** (`cpp/scheduler/scheduler.cpp`, `cpp/loader/`, `cpp/server/`): Captures draft proposals, target verification, and state commits inside one CUDA Graph per batch size; boots Qwen4-35B-A3B-NVFP4 + DFlash2/MTP in **~16s** (vs **~55s+** warm / ~10 min cold JIT for SGLang 1.0.0) with native `pcre2`+`utf8proc` tokenization and `minja` Jinja chat templates in-process.
+5. **Full Single-CUDA-Graph Speculative Loop & Zero-Python Direct `mmap` Loader** (`cpp/scheduler/scheduler.cpp`, `cpp/loader/`, `cpp/server/`): Captures draft proposals, target verification, and state commits inside one CUDA Graph per batch size; boots Qwen4-35B-A3B-NVFP4 + DFlash2/MTP in **~16s** (vs **~55s+** warm / ~10 min cold JIT for SGLang 1.0.0 and **124s** warm / 364s cold for vLLM 0.35 nightly) with native `pcre2`+`utf8proc` tokenization and `minja` Jinja chat templates in-process.
