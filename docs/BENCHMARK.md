@@ -1,69 +1,86 @@
-# `amperegen` Benchmark Report (CMP 170HX 64GB, `sm_80`)
+# `amperegen` Benchmark Report (CMP 170HX 64GB `sm_80` & RTX 4090 24GB `sm_89`)
 
-Measured end-to-end over live OpenAI HTTP/SSE on an **NVIDIA CMP 170HX 64GB** (GA100 `sm_80`, 70 SMs, 32 MB L2, 1,493–1,651 GB/s HBM2e, **210 W power cap**), apples-to-apples against **SGLang** on the exact same machine and GPU.
+Measured end-to-end over live OpenAI HTTP/SSE using `tools/bench_standard.py --preset standard` (`temperature=0.0`), apples-to-apples against **SGLang 1.0.0** on an **NVIDIA CMP 170HX 64GB** (GA100 `sm_80`, 70 SMs, 32 MB L2, 1,493–1,651 GB/s HBM2e, **210 W power cap**), plus a live **24 GB consumer GPU** run on an **NVIDIA GeForce RTX 4090 24GB** (`sm_89`).
 
 ---
 
-## 1. Qwen4-35B-A3B-NVFP4 + DFlash2 (`b=8`) vs SGLang v1 (`sm_80`)
+## 1. Qwen4-35B-A3B-NVFP4 + DFlash2 (`b=8`): `amperegen v0.3.2` vs SGLang 1.0.0 (`sm_80`)
 
-Measured apples-to-apples with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** target, exact same **`RadixArk/Qwen4-35B-A3B-Dflash2`** (`b=8`) draft, same **CMP 170HX 64GB (210W)**, and same pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
+Measured apples-to-apples (`2026-12-11`) with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE) on the exact same **`RadixArk/Qwen4-35B-A3B-NVFP4`** target, exact same **`RadixArk/Qwen4-35B-A3B-Dflash2`** (`b=8`) draft, same **CMP 170HX 64GB (210W)**, and pinned CPU PLE N-gram offload (`--ple-offload cpu` / `--ple-offload-embedding`):
 
-- **Note on SGLang v1.0 & `sm_80`:** Tagged `sglang v1.0.0` (and `main`) only register `qwen4_exp` and fail with `KeyError: 'qwen4_moe'`. SGLang's **`qwen4` branch** (`b69214f3`, built on the exact `v1.0.0` stack: `torch 2.14.1`, `flashinfer 0.7.4`, `sglang-kernel 0.4.11`) supports `qwen4_moe` + `dflash_worker_v2`. On `sm_80`, it runs with `--moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled --mem-fraction-static 0.85 --disable-radix-cache` plus two minimal `sm_80` compatibility patches (uint8 FP8 pinned-PLE decode in `qwen4_exp.py` and the 1-line `sparse_gqa_packed_decode_triton` fallback in `qwen_sparse_attn_backend.py`). SGLang was pre-warmed prior to timing; for fairness, `pp4K` and `pp16K` below report SGLang's warm non-JIT trials (`400.6 ms` and `1,646.8 ms`).
+- **Note on SGLang 1.0.0 & `sm_80`:** Tagged PyPI `sglang 1.0.0` (Dec 4) still only registers `qwen4_exp` and fails with `KeyError: 'qwen4_moe'`. We therefore ran SGLang's latest official **`qwen4` branch** (`a790f5c`, Dec 10) on top of the `sglang 1.0.0` runtime stack (`torch 2.14.1+cu130`, `flashinfer 0.7.4`, `sglang-kernel 0.4.11`, `transformers 5.19.0`) with `--trust-remote-code --speculative-algorithm DFLASH --speculative-dflash-block-size 8 --ple-offload-embedding --ple-offload-backend pinned --moe-runner-backend marlin --fp4-gemm-backend marlin --cuda-graph-backend-prefill disabled --mem-fraction-static 0.85` (radix cache **enabled**) plus the two minimal `sm_80` compatibility patches (uint8 FP8 pinned-PLE decode in `qwen4_exp.py` and the 1-line `sparse_gqa_packed_decode_triton` fallback in `qwen_sparse_attn_backend.py`). SGLang was explicitly pre-warmed across 512–16K prompt lengths prior to timing so zero Triton/FlashInfer JIT compilation leaked into the benchmark.
+- **`amperegen v0.3.2` config:** `--ple-offload cpu --dense-fp8 on --context-length 524288 --max-running-requests 16 --chunked-prefill-size 8192 --block-size 8 --kv-pool-gb 12 --prefix-cache-slots 16` (`40.9 GiB` VRAM, `1.18M` FP8 KV tokens; raising `--kv-pool-gb 24 --prefix-cache-slots 48` yields `2.37M` KV tokens).
 - **Built-in MTP (`b=4`) reference:** Without an external draft checkpoint, `amperegen`'s built-in 1-layer QSA+MoE MTP (`b=4`) achieves **266.0 mean / 264.2 geomean / 331.6 peak tok/s** (**1.49× faster** than SGLang Day-0's **177.9 mean / 177.1 geomean / 198.0 peak tok/s** on the same MTP `b=4`).
 
 ### 1a. Apples-to-Apples Summary (`DFlash2 b=8` vs `DFlash2 b=8`)
 
-| Metric | SGLang v1 (`qwen4`, DFlash2 `b=8`) | **`amperegen` (`DFlash2 b=8`, `c8192`)** | `amperegen` vs SGLang |
+| Metric | SGLang 1.0.0 (`qwen4 a790f5c`, radix ON) | **`amperegen v0.3.2` (`--dense-fp8 on`, 512K ctx)** | `amperegen` vs SGLang |
 |---|---:|---:|---:|
-| **Out-of-the-box `sm_80` support** | Needs `qwen4` branch + 2 `sm_80` patches + ~12 min cold JIT | **Works out-of-the-box** (zero Python, zero JIT) | — |
-| **Warm startup to `/health`** | `120 s` | **`~18 s`** | **6.7× faster** |
-| **Usable KV Cache Pool** | `803,456` tokens (BF16 @ 85% VRAM) | **`2,368,544` tokens** (FP8 + compressed idx K) | **2.95× larger** |
-| **Speculative Step Latency (`b=8`)** | `15.7–17.1 ms/step` | **`10.1–11.1 ms/step`** | **1.55× faster/step** |
-| **Cold Prefill (`pp512` / `pp4K` / `pp8K`)** | `3,417` / `10,369`* / `10,817 tok/s` | **`7,376`† / `11,350` / `11,186 tok/s`** | **2.16× / 1.09× / 1.03×** |
-| **6-Domain Mean / Geomean Decode (`tg=256`)** | `251.0` / `238.6 tok/s` | **`340.0` / `316.1 tok/s`** (`τ=3.65`) | **1.35× mean / 1.32× geo** |
-| **Peak Decode (`math` / `rag_qa_4k`)** | `381.3` / `343.6 tok/s` | **`550.3`† / `494.6 tok/s`** | **1.44× / 1.44× faster** |
-| **32K-Context Decode (`pp32K_tg128`)** | `191.7 tok/s` | **`302.0–332.4 tok/s`** | **1.58–1.73× faster** |
-| **8K Multi-Turn Warm Prefix TTFT** | `940.7 ms` (`--disable-radix-cache`) | **`101.7–102.0 ms`** (`88.2K` eff PP, **8.3×**) | **9.22× lower TTFT** |
-| **Serving Concurrency (`C=4` / `C=8` agg)** | `525.7` / **`697.6 tok/s`** | **`559.0`** / `554.2`† `tok/s` | **`C=4` 1.06×** / SGLang `C=8` 1.26× |
-
-*\*SGLang warm non-JIT trial on `pp4K` (`400.6 ms`) and `pp16K` (`1,646.8 ms`); raw 2-run averages including mid-run Triton specialization were `6,224 tok/s` (`1,196 ms`) and `9,047 tok/s` (`1,832 ms`).*
-*†`c4096` run recorded `7,376 tok/s` (`64.1 ms`) on `pp512`, `550.3 tok/s` on `math`, `332.4 tok/s` on `pp32K`, `101.7 ms` warm TTFT, and `554.2 tok/s` at `C=8`; `c8192` recorded `7,165` (`66.5 ms`), `545.1`, `302.0`, `102.0 ms`, and `542.1 tok/s` respectively.*
+| **Out-of-the-box `sm_80` support** | Needs `qwen4` branch + 2 `sm_80` patches + ~10 min cold JIT | **Works out-of-the-box** (single binary, zero JIT) | — |
+| **Warm startup to `/health`** | `~55 s` weights + CUDA graph capture | **`~16 s`** | **~3.5×+ faster** |
+| **Total VRAM / Usable KV Pool** | `59.1 GiB` / `633,024` tokens (BF16 KV) | **`40.9 GiB` / `1,184,272` tokens** (FP8 KV; `2.37M` @ 24 GB KV) | **-18.2 GiB / 1.87× KV** |
+| **Speculative Step Latency (`b=8`)** | `~14–16 ms/step` | **`9.80 ms/step`** graphed (`8.61 ms` target verify) | **~1.5× faster/step** |
+| **Cold Prefill (`pp512` / `pp4K` / `pp8K`)** | `2,020` / `10,378` / `10,838 tok/s` | **`7,328` / `12,034` / `11,948 tok/s`** | **3.63× / 1.16× / 1.10×** |
+| **6-Domain Mean / Geomean Decode (`tg=256`)** | `235.6` / `228.8 tok/s` | **`348.9` / `334.0 tok/s`** (`τ=3.64`) | **1.48× mean / 1.46× geo** |
+| **Peak Decode (`math` / `rag_qa_4k` / `C=1`)** | `313.3` / `317.1` / `334.7 tok/s` | **`518.6` / `470.5` / `527.1 tok/s`** | **1.66× / 1.48× / 1.57×** |
+| **32K-Context Decode (`pp32K_tg128`)** | `203.8 tok/s` | **`318.4 tok/s`** (`τ=3.62`) | **1.56× faster** |
+| **8K Multi-Turn Warm Prefix TTFT** | `931.4 ms` (`0.96×`, radix miss) | **`98.8 ms`** (`90.8K` eff PP, **7.85×**) | **9.43× lower TTFT** |
+| **Serving Concurrency (`C=1` / `C=2` agg)** | `279.6` / `240.2 tok/s` | **`413.7` / `429.6 tok/s`** | **1.48× / 1.79× faster** |
+| **Serving Concurrency (`C=4` / `C=8` agg)** | **`596.3` / `714.1 tok/s`** | `534.2` / `541.3 tok/s` | SGLang **1.12× / 1.32×** |
 
 ### 1b. Context-Depth Sweep (Cold Prefill + Decode, `tg=128`, 2 runs/depth)
 
-| Case | SGLang v1 PP (TTFT) | **`amperegen` `c8192` PP (TTFT)** | PP Speedup | SGLang v1 DFlash2 TG | **`amperegen` DFlash2 TG** | TG Speedup |
+| Case | SGLang 1.0.0 PP (TTFT) | **`amperegen v0.3.2` PP (TTFT)** | PP Speedup | SGLang 1.0.0 TG | **`amperegen v0.3.2` TG (`τ`)** | TG Speedup |
 |---|---:|---:|---:|---:|---:|---:|
-| `pp512_tg128` | `3,417` (`138.5 ms`) | **`7,165`** (`66.5 ms`; `7,376` @ `c4096`) | **2.10–2.16×** | `308.8 tok/s` | **`367.6–376.0 tok/s`** | **1.19–1.22×** |
-| `pp4K_tg128` | `10,369`* (`400.6 ms`) | **`11,350`** (`365.5 ms`) | **1.09×** | `245.5 tok/s` | **`319.0–349.9 tok/s`** | **1.30–1.43×** |
-| `pp8K_tg128` | `10,817` (`754.9 ms`) | **`11,186`** (`729.9 ms`) | **1.03×** | `192.3 tok/s` | **`268.3–270.7 tok/s`** | **1.39–1.41×** |
-| `pp16K_tg128` | `9,964`* (`1,647 ms`) | **`10,189`** (`1,610 ms`) | **1.02×** | `173.6 tok/s` | **`259.0–286.4 tok/s`** | **1.49–1.65×** |
-| `pp32K_tg128` | **`9,969`** (`3,303 ms`) | `9,463` (`3,479 ms`) | `0.95×` | `191.7 tok/s` | **`302.0–332.4 tok/s`** | **1.58–1.73×** |
+| `pp512_tg128` | `2,020` (`315 ms`) | **`7,328`** (`65.0 ms`) | **3.63×** | `271.4 tok/s` | **`494.2 tok/s`** (`5.25`) | **1.82×** |
+| `pp4K_tg128` | `10,378` (`400 ms`) | **`12,034`** (`344.7 ms`) | **1.16×** | `220.4 tok/s` | **`327.1 tok/s`** (`3.70`) | **1.48×** |
+| `pp8K_tg128` | `10,838` (`753 ms`) | **`11,948`** (`683.3 ms`) | **1.10×** | `165.5 tok/s` | **`278.2 tok/s`** (`3.10`) | **1.68×** |
+| `pp16K_tg128` | `9,403` (`1,751 ms`) | **`10,787`** (`1,520.7 ms`) | **1.15×** | `182.9 tok/s` | **`246.9 tok/s`** (`2.72`) | **1.35×** |
+| `pp32K_tg128` | `9,758` (`3,381 ms`) | **`9,992`** (`3,294.3 ms`) | **1.02×** | `203.8 tok/s` | **`318.4 tok/s`** (`3.62`) | **1.56×** |
 
 ### 1c. 6-Domain Speculative Decode Mix (`tg=256`, `temperature=0.0`)
 
-| Domain | SGLang v1 DFlash2 `b=8` | **`amperegen` DFlash2 `b=8` (`τ`)** | Speedup (DFlash2) | `amperegen` MTP `b=4` (`τ`) | `amperegen` TTFT |
+| Domain | SGLang 1.0.0 DFlash2 `b=8` | **`amperegen v0.3.2` DFlash2 `b=8` (`τ`)** | Speedup (DFlash2) | `amperegen` MTP `b=4` (`τ`) | `amperegen` TTFT |
 |---|---:|---:|---:|---:|---:|
-| `code` | `192.2 tok/s` | **`275.6 tok/s`** (`2.88`) | **1.43×** | `253.2` (`2.27`) | `29.5 ms` |
-| `math` | `381.3 tok/s` | **`545.1 tok/s`** (`5.69`) | **1.43×** | `331.6` (`2.93`) | `35.9 ms` |
-| `json` | `208.0 tok/s` | **`264.7 tok/s`** (`2.77`) | **1.27×** | `249.7` (`2.25`) | `31.7 ms` |
-| `reasoning` | `222.3 tok/s` | **`276.8 tok/s`** (`2.91`) | **1.24×** | `237.0` (`2.13`) | `30.4 ms` |
-| `prose` | `158.3 tok/s` | **`183.3 tok/s`** (`1.92`) | **1.16×** | `245.8` (`2.20`) | `30.2 ms` |
-| `rag_qa_4k` | `343.6 tok/s` | **`494.6 tok/s`** (`5.71`, 280/280 ch parity) | **1.44×** | `278.4` (`2.71`) | `369.3 ms` |
-| **Mean / Geomean** | `251.0` / `238.6 tok/s` | **`340.0` / `316.1 tok/s`** (`3.65`) | **1.35× / 1.32×** | `266.0` / `264.2` | **`87.8 ms`** |
+| `code` | `202.7 tok/s` | **`298.3 tok/s`** (`3.01`) | **1.47×** | `253.2` (`2.27`) | `148.3 ms` |
+| `math` | `313.3 tok/s` | **`518.6 tok/s`** (`5.29`) | **1.66×** | `331.6` (`2.93`) | `36.8 ms` |
+| `json` | `176.7 tok/s` | **`291.3 tok/s`** (`2.95`) | **1.65×** | `249.7` (`2.25`) | `35.5 ms` |
+| `reasoning` | `225.2 tok/s` | **`284.1 tok/s`** (`2.93`) | **1.26×** | `237.0` (`2.13`) | `33.9 ms` |
+| `prose` | `178.8 tok/s` | **`230.5 tok/s`** (`2.32`) | **1.29×** | `245.8` (`2.20`) | `33.2 ms` |
+| `rag_qa_4k` | `317.1 tok/s` | **`470.5 tok/s`** (`5.35`) | **1.48×** | `278.4` (`2.71`) | `344.4 ms` |
+| **Mean / Geomean** | `235.6` / `228.8 tok/s` | **`348.9` / `334.0 tok/s`** (`3.64`) | **1.48× / 1.46×** | `266.0` / `264.2` | **`105.3 ms`** |
 
 ### 1d. Serving Concurrency (`ISL ~1K`, `OSL=256`, unique prompts) & 8K Prefix Cache
 
-| Workload | SGLang v1 DFlash2 (`user` / `agg`) | **`amperegen` DFlash2 `c8192` (`user` / `agg`)** | Winner |
+| Workload | SGLang 1.0.0 DFlash2 (`user` / `agg`) | **`amperegen v0.3.2` DFlash2 (`user` / `agg`)** | Winner |
 |---|---:|---:|---|
-| `C=1` | `340.4` / `284.5 tok/s` (`149 ms` TTFT) | **`460.5` / `384.4 tok/s`** (`110 ms` TTFT) | `amperegen` **1.35× user / 1.35× agg** |
-| `C=2` | `228.9` / `322.0 tok/s` (`406 ms` TTFT p50) | **`271.7` / `438.0 tok/s`** (`166 ms` TTFT p50) | `amperegen` **1.19× user / 1.36× agg** |
-| `C=4` | `201.3` / `525.7 tok/s` (`360 ms` TTFT p50) | `193.5` / **`559.0 tok/s`** (`324 ms` TTFT p50) | `amperegen` **1.06× agg / lower TTFT** |
-| `C=8` | **`151.1` / `697.6 tok/s`** (`735 ms` TTFT p50) | `128.9` / `542.1 tok/s` (`554.2` @ `c4096`) | SGLang **1.26× agg** |
-| **8K Cold Turn 1** | `900.2 ms` (`9,304` PP, `220.6` TG) | **`825.1 ms` (`10,148` PP, `399.6` TG)** | `amperegen` **1.09× PP / 1.81× TG** |
-| **8K Warm Turn 2** | `940.7 ms` (`0.96×`, `178.4` TG) | **`102.0 ms` (`8.09×`, `88.0K` eff PP, `267.9` TG)** | `amperegen` **9.22× warm TTFT / 1.50× TG** |
+| `C=1` | `334.7` / `279.6 tok/s` (`152 ms` TTFT) | **`527.1` / `413.7 tok/s`** (`104 ms` TTFT) | `amperegen` **1.57× user / 1.48× agg** |
+| `C=2` | `268.8` / `240.2 tok/s` (`1,119 ms` TTFT p50) | `257.8` / **`429.6 tok/s`** (`157 ms` TTFT p50) | `amperegen` **1.79× agg / 7.1× lower TTFT** |
+| `C=4` | **`206.2` / `596.3 tok/s`** (`438 ms` TTFT p50) | `168.1` / `534.2 tok/s` (`306 ms` TTFT p50) | SGLang **1.12× agg** / `amperegen` **1.43× lower TTFT** |
+| `C=8` | **`140.8` / `714.1 tok/s`** (`729 ms` TTFT p50) | `125.8` / `541.3 tok/s` (`789 ms` TTFT p50) | SGLang **1.32× agg** |
+| **8K Cold Turn 1** | `890.3 ms` (`9,409` PP, `263.2` TG) | **`775.7 ms` (`10,794` PP, `413.9` TG)** | `amperegen` **1.15× PP / 1.57× TG** |
+| **8K Warm Turn 2** | `931.4 ms` (`0.96×`, `185.2` TG) | **`98.8 ms` (`7.85×`, `90.8K` eff PP, `253.0` TG)** | `amperegen` **9.43× warm TTFT / 1.37× TG** |
 
-- **Lossless target parity:** Both `--test-qwen4-mtp` (`8.82 ms/step` graphed `b=4`) and `--test-qwen4-dflash` (`10.06 ms/step` graphed `b=8`) match greedy `q=1` (`154–163 tok/s`, `5.96 ms/step` graphed) **bit-for-bit**: **128/128** short dense tokens and **48/48** long sparse tokens (`ctx > 2051`).
-- **Prefill architecture (`--profile-qwen4-prefill` = `11,720 tok/s` @ 4K, `11,298 tok/s` @ 8K standalone):** Achieved via (1) 2D-tiled vectorized GDN conv1d (`12–13×` faster), (2) 100%-GPU grouped NVFP4 Tensor Core MoE prefill (`W13+SwiGLU` dual-N16/warp + `W2` `cp.async` 2-stage pipeline, eliminating 40 host syncs + ~51K expert launches and freeing ~372 MB workspace VRAM), (3) 6-op native FP16 `fp8x4_to_f16x2_raw` dequant + `BQ=16` union-bitmask sparse QSA attention, and (4) fused HC norm/inject + vectorized GDN chunk-state staging.
+- **Lossless target parity:** Both `--test-qwen4-mtp` (`8.82 ms/step` graphed `b=4`) and `--test-qwen4-dflash` (`9.80 ms/step` graphed `b=8` with `--dense-fp8 on`; `10.13 ms/step` BF16 dense) match greedy `q=1` (`170.6 tok/s` / `5.86 ms` FP8 dense; `159.6 tok/s` / `6.27 ms` BF16 dense) **bit-for-bit**: **256/256** short dense tokens and **48/48** long sparse tokens (`ctx > 2051`).
+- **Prefill architecture (`--profile-qwen4-prefill` = `12,844 tok/s` BF16 / `12,107 tok/s` FP8 @ 4K standalone):** Achieved via (1) 2D-tiled vectorized GDN conv1d (`12–13×` faster), (2) 100%-GPU grouped NVFP4 Tensor Core MoE prefill (`W13+SwiGLU` dual-N16/warp + `W2` `cp.async` 2-stage pipeline, eliminating 40 host syncs + ~51K expert launches), (3) 6-op native FP16 `fp8x4_to_f16x2_raw` dequant + `BQ=16` union-bitmask sparse QSA attention, and (4) fused HC norm/inject + vectorized GDN chunk-state staging.
+
+### 1e. Single 24 GB Consumer GPU: RTX 4090 (`sm_89`, `23.52 GiB` usable)
+
+Official `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (`b=8`) launched with **zero manual memory flags** (`--context-length 131072`, `temperature=0.0`, thinking off). `amperegen v0.3.2` automatically enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (`20.97 GB` / `19.53 GiB` main weights), shared FP8 draft `lm_head` (`0.00 GB`), and auto-sizes the FP8 KV pool to **`135,696` tokens** (`1.38 GiB`; `--dense-fp8 full` expands auto-sized KV to **`185,040` tokens** / `1.88 GiB`):
+
+| Benchmark (`RTX 4090 24 GB`, `DFlash2 b=8`) | Prompt Toks | Prefill (tok/s) | Decode (tok/s) | TPOT (ms) | Mean `τ` |
+|---|---:|---:|---:|---:|---:|
+| `math` (domain, `tg=256`) | 143 | — | **756.6** | `1.32` | `6.89` |
+| `rag_qa_4k` (domain, `tg=256`) | 4,155 | `13,439` (`309 ms`) | **528.1** | `1.89` | `5.29` |
+| `code` (domain, `tg=256`) | 93 | — | **488.5** | `2.05` | `4.54` |
+| `json` (domain, `tg=256`) | 125 | — | **449.5** | `2.23` | `4.16` |
+| `reasoning` (domain, `tg=256`) | 108 | — | **371.7** | `2.69` | `3.40` |
+| `prose` (domain, `tg=256`) | 101 | — | **227.4** | `4.40` | `2.06` |
+| **6-Domain Mean / Geomean** | — | — | **470.3 / 441.6** | — | **`4.39`** |
+| `pp8K_tg128` (cold depth) | 8,156 | **14,202** (`574 ms`) | **282.2** | `3.54` | `2.70` |
+| `pp32K_tg128` (cold depth) | 32,914 | **13,723** (`2.40 s`) | **274.6** | `3.64` | `2.65` |
+| **`pp125K` live needle (`91.9%` KV)** | **124,602** | **14,202** (`8.77 s`) | **345.6** | `2.89` | **`4.00`** |
+| Concurrency `C=1` / `C=2` (`1K→128`) | 999 | `14,822` (`67 / 101 ms` TTFT) | **232.4 / 327.0 agg** (`265 / 195` user) | — | — |
 
 ---
 
@@ -152,8 +169,8 @@ Measured via `cudaEvent` on CMP 170HX (unthrottled, 0x0):
 
 ## 5. Key Architectural Wins Over SGLang on `sm_80`
 
-1. **Warp-MMA Packed Tensor Core NVFP4 MoE & Fused Qwen4 Decode Pipeline** (`cpp/kernels/qwen4_moe.cu`, `cpp/kernels/qwen4_hc_ple.cu`): Pre-packs NVFP4 weights and FP8 group-16 scales into MMA-lane layouts at load time (`W_packed`/`S_packed`), exploits a load-time-proven `ALL_NORMAL_SCALES` SIMD `PRMT+SHL+IADD3` decode fastpath (with exact LUT fallback for layers containing subnormals), fuses `w_route_sh + topk8 + grouper`, `sh_down + sum8`, 1-row/CTA `260×256` HC, and single-launch `B=1` INT4 `draft_lm_head + argmax + commit` — cutting Qwen4 MTP `b=4` step time to `8.82 ms` (`264–332 tok/s`) with 100% lossless target verification.
+1. **Warp-MMA Packed Tensor Core NVFP4 MoE & Fused Qwen4 Decode Pipeline** (`cpp/kernels/qwen4_moe.cu`, `cpp/kernels/qwen4_hc_ple.cu`): Pre-packs NVFP4 weights and FP8 group-16 scales into MMA-lane layouts at load time (`W_packed`/`S_packed`), exploits a load-time-proven `ALL_NORMAL_SCALES` SIMD `PRMT+SHL+IADD3` decode fastpath (with exact LUT fallback for layers containing subnormals), fuses `w_route_sh + topk8 + grouper`, `sh_down + sum8`, 1-row/CTA `260×256` HC, and single-launch `B=1` INT4/FP8 `draft_lm_head + argmax + commit` — cutting Qwen4 MTP `b=4` step time to `8.82 ms` (`264–332 tok/s`) and DFlash2 `b=8` (`--dense-fp8 on`) to `9.80 ms` (`349–527 tok/s` on CMP 170HX, `470–757 tok/s` on RTX 4090) with 100% lossless target verification.
 2. **Curated `sm_80` Weight-Only Tensor Core GEMMs** (`cpp/weights/qwen_fp8/gemm.cu`, `cpp/weights/redhat_int4/gemm.cu`): Exploits bitwise FP8→BF16 unpacking (`fp8 * 2^-120` fused with pre-scaled `scale_inv * 2^120` in a single `__hmul2`) and `lop3` INT4→BF16 unpacking with hoisted group-128 FP32 scaling, 3-stage `cp.async` with hardware zero-fill, 2× N-tile/warp, and `M_TILES ∈ {1, 2, 4}` covering up to `M=64`. For `M > 64`, 256-byte coalesced shared-memory dequant feeds cuBLAS BF16 Tensor Cores (~188 TFLOPS).
 3. **GQA-6× / QSA Packed Tensor Core FP8 Paged FlashDecoding & FlashAttention-2** (`cpp/kernels/flash_attn.cu`, `cpp/kernels/qwen4_qsa.cu`): Packs Q-heads × verify tokens per KV-head in one pass using `ldmatrix.x4` / `ldmatrix.x4.trans`, XOR-swizzled bank-conflict-free shared memory, register-resident online softmax with single-cycle `exp2f`, and fast bitwise FP8 KV unpack (zero `sm_80` software FP8 casts).
 4. **Tensor Core Chunk-64 WY Gated DeltaNet Prefill & Replay-Commit Verify** (`cpp/kernels/gdn_kernels.cu`, `cpp/kernels/qwen4_gdn.cu`): All three WY prefill stages run on `mma.m16n8k16`; speculative verify avoids allocating multi-GB intermediate SSM states by replaying only `commit_lens[b]` accepted steps across all GDN layers in a minimal launch sequence (~0.3–0.6 ms).
-5. **Full Single-CUDA-Graph Speculative Loop & Zero-Python Direct `mmap` Loader** (`cpp/scheduler/scheduler.cpp`, `cpp/loader/`, `cpp/server/`): Captures draft proposals, target verification, and state commits inside one CUDA Graph per batch size; boots Qwen4-35B-A3B-NVFP4 + MTP in **~16s** (vs **96–102s** warm for SGLang) with native `pcre2`+`utf8proc` tokenization and `minja` Jinja chat templates in-process.
+5. **Full Single-CUDA-Graph Speculative Loop & Zero-Python Direct `mmap` Loader** (`cpp/scheduler/scheduler.cpp`, `cpp/loader/`, `cpp/server/`): Captures draft proposals, target verification, and state commits inside one CUDA Graph per batch size; boots Qwen4-35B-A3B-NVFP4 + DFlash2/MTP in **~16s** (vs **~55s+** warm / ~10 min cold JIT for SGLang 1.0.0) with native `pcre2`+`utf8proc` tokenization and `minja` Jinja chat templates in-process.
