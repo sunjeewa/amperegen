@@ -222,7 +222,7 @@ public:
     };
 
     bool load_from_model_dir(const std::string& model_dir, std::string* err_out = nullptr) {
-        std::string sep = (!model_dir.empty() && model_dir.back() == '/') ? "" : "/";
+        std::string sep = (!model_dir.empty() && (model_dir.back() == '/' || model_dir.back() == '\\')) ? "" : "/";
         std::string tok_path = model_dir + sep + "tokenizer.json";
         std::string cfg_path = model_dir + sep + "tokenizer_config.json";
         return load_from_files(tok_path, cfg_path, err_out);

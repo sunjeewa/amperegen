@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.3.1)"
+        description: "Release tag (e.g. v0.3.3)"
         required: true
         type: string
       dry_run:
@@ -20,14 +20,15 @@ permissions:
   contents: write
 
 jobs:
-  build-release:
-    name: Build & Publish Linux x86_64 CUDA 12.8 (Slim + Full)
+  meta:
+    name: Resolve Release Metadata
     runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      ver: ${{ steps.resolve.outputs.ver }}
     steps:
-      - uses: actions/checkout@v7
-
       - name: Resolve release tag
-        id: meta
+        id: resolve
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
@@ -37,6 +38,13 @@ jobs:
           VER="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "ver=${VER}" >> "$GITHUB_OUTPUT"
+
+  build-linux-x86_64:
+    name: Build Linux x86_64 CUDA 12.8 (Slim + Full)
+    needs: meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Reclaim runner disk space for CUDA container & multi-arch packages
         run: |
@@ -56,7 +64,7 @@ jobs:
           mkdir -p "${{ github.workspace }}/dist"
           docker run --rm \
             -e DEBIAN_FRONTEND=noninteractive \
-            -e VER="${{ steps.meta.outputs.ver }}" \
+            -e VER="${{ needs.meta.outputs.ver }}" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "${{ github.workspace }}:/src" \
@@ -81,7 +89,7 @@ jobs:
       - name: Smoke-test .deb in clean zero-CUDA Ubuntu 24.04 container
         run: |
           docker run --rm \
-            -e VER="${{ steps.meta.outputs.ver }}" \
+            -e VER="${{ needs.meta.outputs.ver }}" \
             -v "${{ github.workspace }}/dist:/dist:ro" \
             ubuntu:24.04 \
             bash -euo pipefail -c '
@@ -103,7 +111,7 @@ jobs:
       - name: Smoke-test .rpm in clean zero-CUDA Rocky Linux 9 container
         run: |
           docker run --rm \
-            -e VER="${{ steps.meta.outputs.ver }}" \
+            -e VER="${{ needs.meta.outputs.ver }}" \
             -v "${{ github.workspace }}/dist:/dist:ro" \
             rockylinux:9 \
             bash -euo pipefail -c '
@@ -122,44 +130,217 @@ jobs:
             '
           docker rmi rockylinux:9
 
+      - name: Upload Linux x86_64 packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x86_64
+          path: |
+            dist/amperegen*.tar.gz
+            dist/amperegen*.deb
+            dist/amperegen*.rpm
+
+  build-linux-arm64:
+    name: Build Linux ARM64 CUDA 13.4 (DGX Spark — Experimental)
+    needs: meta
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build & Package in Ubuntu 22.04 + CUDA 13.4 ARM64 container (Slim + Full)
+        run: |
+          mkdir -p "${{ github.workspace }}/dist"
+          docker run --rm \
+            -e DEBIAN_FRONTEND=noninteractive \
+            -e VER="${{ needs.meta.outputs.ver }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "${{ github.workspace }}:/src" \
+            -w /src \
+            nvidia/cuda:13.4.3-devel-ubuntu22.04 \
+            bash -euo pipefail -c '
+              apt-get update
+              apt-get install -y --no-install-recommends \
+                cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev \
+                libgtest-dev rpm patchelf binutils
+              /src/tools/build_packages.sh \
+                --version "${VER}" \
+                --cuda-archs "90;100;120;121" \
+                --build-dir /tmp/build \
+                --out-dir /src/dist
+              chmod -R a+rX /src/dist
+              chown -R "${HOST_UID}:${HOST_GID}" /src/dist
+            '
+          docker rmi nvidia/cuda:13.4.3-devel-ubuntu22.04
+
+      - name: Smoke-test ARM64 .deb in clean zero-CUDA Ubuntu 24.04 container
+        run: |
+          docker run --rm \
+            -e VER="${{ needs.meta.outputs.ver }}" \
+            -v "${{ github.workspace }}/dist:/dist:ro" \
+            ubuntu:24.04 \
+            bash -euo pipefail -c '
+              apt-get install -y "/dist/amperegen_${VER}_arm64.deb"
+              LDD_OUT="$(ldd /usr/bin/amperegen)"
+              echo "${LDD_OUT}"
+              echo "${LDD_OUT}" | grep -q "lib/amperegen/libcublas.so.13"
+              echo "${LDD_OUT}" | grep -q "lib/amperegen/libcublasLt.so.13"
+              if echo "${LDD_OUT}" | grep -q "not found"; then exit 1; fi
+              /usr/bin/amperegen --help >/dev/null
+              /usr/bin/amperegen --list-weight-backends
+            '
+          docker rmi ubuntu:24.04
+
+      - name: Upload Linux ARM64 packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-arm64
+          path: |
+            dist/amperegen*.tar.gz
+            dist/amperegen*.deb
+            dist/amperegen*.rpm
+
+  build-windows:
+    name: Build ${{ matrix.label }} CUDA 13.4 (Experimental)
+    needs: meta
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            artifact: dist-win-x64
+            runner: windows-latest
+            msvc_arch: x64
+            redist_platform: windows-x86_64
+            bin_sub: x64
+            cuda_archs: "80;86;89;90;120"
+          - label: Windows ARM64 (RTX Spark)
+            artifact: dist-win-arm64
+            runner: windows-11-arm
+            msvc_arch: arm64
+            redist_platform: windows-arm64
+            bin_sub: arm64
+            cuda_archs: "120;121"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSVC (${{ matrix.msvc_arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Fetch minimal CUDA 13.4.3 redistributable SDK
+        shell: pwsh
+        run: |
+          python tools/fetch_cuda_redist.py --version 13.4.3 --platform ${{ matrix.redist_platform }} --dest C:\cuda
+          "CUDA_PATH=C:\cuda" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=C:\cuda" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NVCC_PREPEND_FLAGS=-allow-unsupported-compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\cuda\bin\${{ matrix.bin_sub }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\cuda\nvvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Ensure Ninja & Build + Test
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            python -m pip install -q ninja
+          }
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DAMPEREGEN_VERSION="${{ needs.meta.outputs.ver }}" `
+            -DAMPEREGEN_STATIC_DEPS=ON `
+            -DAMPEREGEN_FETCH_TEXT_DEPS=ON `
+            -DAMPEREGEN_BUNDLE_CUDA=OFF `
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda_archs }}"
+          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests amperegen_core_cpu_tests
+          ctest --test-dir build --output-on-failure -L cpu
+
+      - name: Package Slim & Full ZIPs and smoke-test
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          cpack --config build\CPackConfig.cmake -G ZIP -B dist
+          cmake -S . -B build -DAMPEREGEN_BUNDLE_CUDA=ON | Out-Null
+          cpack --config build\CPackConfig.cmake -G ZIP -B dist
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue dist\_CPack_Packages
+
+          # Smoke-test Full ZIP cleanly with CUDA removed from PATH
+          $fullZip = Get-ChildItem dist\amperegen-*-full.zip | Select-Object -First 1
+          Expand-Archive -Path $fullZip.FullName -DestinationPath smoke_test -Force
+          $exe = Get-ChildItem smoke_test -Recurse -Filter amperegen.exe | Select-Object -First 1
+          $oldPath = $env:PATH
+          $env:PATH = "C:\Windows\System32;C:\Windows"
+          & $exe.FullName --list-weight-backends
+          & $exe.FullName --help | Select-Object -First 10
+          $env:PATH = $oldPath
+          Get-ChildItem dist\*.zip
+
+      - name: Upload ${{ matrix.label }} packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/amperegen*.zip
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [meta, build-linux-x86_64, build-linux-arm64, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd all-dist
+          rm -f SHA256SUMS.txt
+          sha256sum amperegen* | sort -k2 > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
       - name: Publish GitHub Release
         if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: amperegen ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ needs.meta.outputs.tag }}
+          name: amperegen ${{ needs.meta.outputs.tag }}
           generate_release_notes: true
           body: |
-            Portable Linux `x86_64` (`x86-64-v3`, glibc >= 2.34) packages compiled with **CUDA 12.8** for **Ampere / Ada / Hopper / Blackwell** (`sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_120`).
+            ### Supported & Experimental Builds
 
-            Static `cudart`, `pcre2`, `utf8proc`, `libstdc++`, and `libgcc` are linked into every binary so the same package runs across Ubuntu 22.04/24.04+, Debian 12/13+, Fedora 36+, and RHEL/Rocky/Alma 9+.
+            - **Linux `x86_64` (CUDA 12.8 — Production):** `sm_80;86;89;90;120`, `x86-64-v3`, glibc >= 2.34 (`.deb`, `.rpm`, `.tar.gz`, Slim & Full).
+            - **Linux `aarch64` (CUDA 13.4 — Experimental, DGX Spark / Grace-Blackwell):** `sm_90;100;120;121` (`.deb`, `.rpm`, `.tar.gz`, Slim & Full).
+            - **Windows `x64` (CUDA 13.4 — Experimental, RTX 30/40/50):** `sm_80;86;89;90;120` (`.zip`, Slim & Full).
+            - **Windows `arm64` (CUDA 13.4 — Experimental, RTX Spark N1X):** `sm_120;121` (`.zip`, Slim & Full).
 
             ### Package Flavors
-            - **Full (`amperegen`, ~643 MB)**: Bundles `libcublas.so.12` + `libcublasLt.so.12` in `lib/amperegen/`. Requires **only an NVIDIA GPU driver** (CUDA 12.8+) — no CUDA Toolkit install needed.
-            - **Slim (`amperegen-slim`, ~76 MB)**: Binaries only (`amperegen` + `amperegen_test`). Uses host `libcublas.so.12` / `libcublasLt.so.12` from an existing CUDA 12 Toolkit install.
+            - **Full (`amperegen`):** Bundles cuBLAS + cuBLASLt alongside the binary. Requires **only an NVIDIA GPU driver** — no CUDA Toolkit install needed.
+            - **Slim (`amperegen-slim`):** Binaries only (`amperegen` + `amperegen_test`). Uses host cuBLAS from an existing CUDA Toolkit install.
 
-            ### Install
-            **Debian / Ubuntu (`.deb`):**
+            ### Quick Install (Linux `x86_64`)
             ```bash
-            sudo apt install ./amperegen_${{ steps.meta.outputs.ver }}_amd64.deb
-            # or slim (requires host CUDA 12 cuBLAS):
-            sudo apt install ./amperegen-slim_${{ steps.meta.outputs.ver }}_amd64.deb
+            # Debian / Ubuntu
+            sudo apt install ./amperegen_${{ needs.meta.outputs.ver }}_amd64.deb
+
+            # Fedora / RHEL / Rocky
+            sudo dnf install ./amperegen-${{ needs.meta.outputs.ver }}-1.x86_64.rpm
+
+            # Tarball (any Linux x86_64)
+            tar -xzf amperegen-${{ needs.meta.outputs.tag }}-linux-x86_64-cu128-full.tar.gz
+            ./amperegen-${{ needs.meta.outputs.tag }}-linux-x86_64-cu128-full/bin/amperegen --list-gpus
             ```
 
-            **Fedora / RHEL / Rocky (`.rpm`):**
-            ```bash
-            sudo dnf install ./amperegen-${{ steps.meta.outputs.ver }}-1.x86_64.rpm
-            # or slim (requires host CUDA 12 cuBLAS):
-            sudo dnf install ./amperegen-slim-${{ steps.meta.outputs.ver }}-1.x86_64.rpm
-            ```
-
-            **Tarball (`.tar.gz`, any Linux x86_64):**
-            ```bash
-            tar -xzf amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-full.tar.gz
-            ./amperegen-${{ steps.meta.outputs.tag }}-linux-x86_64-cu128-full/bin/amperegen --list-gpus
+            ### Quick Run (Windows x64 / Windows ARM64 RTX Spark — Experimental)
+            Extract `amperegen-${{ needs.meta.outputs.tag }}-win-x64-cu134-full.zip` (or `win-arm64-cu134-full.zip`) and run:
+            ```powershell
+            .\bin\amperegen.exe --list-gpus
             ```
           files: |
-            dist/amperegen*.tar.gz
-            dist/amperegen*.deb
-            dist/amperegen*.rpm
-            dist/SHA256SUMS.txt
+            all-dist/amperegen*.tar.gz
+            all-dist/amperegen*.deb
+            all-dist/amperegen*.rpm
+            all-dist/amperegen*.zip
+            all-dist/SHA256SUMS.txt

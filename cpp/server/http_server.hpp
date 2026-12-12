@@ -2,9 +2,13 @@
 #include "scheduler/scheduler.hpp"
 #include "server/tokenizer.hpp"
 #include <atomic>
+#include <cstdint>
 #include <string>
 
 namespace amperegen {
+
+using SocketFd = intptr_t;
+inline constexpr SocketFd kInvalidSocket = -1;
 
 class HttpServer {
 public:
@@ -19,15 +23,15 @@ private:
     const NativeTokenizer& tok_;
     std::string host_;
     int port_;
-    int listen_fd_ = -1;
+    SocketFd listen_fd_ = kInvalidSocket;
     std::atomic<bool> stop_flag_{false};
 
-    void handle_client(int client_fd);
-    void handle_health(int fd);
-    void handle_models(int fd);
-    void handle_metrics(int fd);
-    void handle_server_info(int fd);
-    void handle_completions(int fd, const std::string& body, bool is_chat);
+    void handle_client(SocketFd client_fd);
+    void handle_health(SocketFd fd);
+    void handle_models(SocketFd fd);
+    void handle_metrics(SocketFd fd);
+    void handle_server_info(SocketFd fd);
+    void handle_completions(SocketFd fd, const std::string& body, bool is_chat);
 };
 
 } // namespace amperegen

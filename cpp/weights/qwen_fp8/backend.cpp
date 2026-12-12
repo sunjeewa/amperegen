@@ -12,9 +12,9 @@
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <filesystem>
 #include <string>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace amperegen {
@@ -99,11 +99,12 @@ public:
 
         std::string l0_path = model_dir + "/layers-0.safetensors";
         std::string out_path = model_dir + "/outside.safetensors";
-        if (access(l0_path.c_str(), R_OK) != 0) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(l0_path, ec)) {
             reason = "missing layers-0.safetensors";
             return false;
         }
-        if (access(out_path.c_str(), R_OK) != 0) {
+        if (!std::filesystem::is_regular_file(out_path, ec)) {
             reason = "missing outside.safetensors";
             return false;
         }

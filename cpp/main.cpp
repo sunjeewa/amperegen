@@ -102,8 +102,8 @@ int main(int argc, char** argv) {
 
     if (!explicit_served_name) {
         std::string p = cfg.model_dir;
-        while (p.size() > 1 && p.back() == '/') p.pop_back();
-        size_t sl = p.find_last_of('/');
+        while (p.size() > 1 && (p.back() == '/' || p.back() == '\\')) p.pop_back();
+        size_t sl = p.find_last_of("/\\");
         std::string base = (sl == std::string::npos) ? p : p.substr(sl + 1);
         if (!base.empty() && base != "." && base != "..") {
             cfg.served_model_name = base;

@@ -8,7 +8,7 @@ on:
 
 jobs:
   cpu-tests:
-    name: CPU Unit Tests (GoogleTest)
+    name: CPU Unit Tests (Linux x86_64)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -31,7 +31,7 @@ jobs:
         run: python3 -m py_compile ref/torch_ref.py tools/*.py
 
   cuda-build:
-    name: CUDA 12.8 (sm_80) Build
+    name: CUDA 12.8 Build (Linux x86_64, sm_80)
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:12.8.1-devel-ubuntu22.04
@@ -56,3 +56,96 @@ jobs:
           ctest --test-dir build --output-on-failure -LE gpu
           ./build/amperegen --list-weight-backends
           ldd ./build/amperegen
+
+  cuda-linux-arm64:
+    name: CUDA 13.4 Build (Linux ARM64 / DGX Spark, sm_121 — Experimental)
+    runs-on: ubuntu-24.04-arm
+    container:
+      image: nvidia/cuda:13.4.3-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev libgtest-dev
+
+      - name: Configure & Build (aarch64, sm_120;121)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DAMPEREGEN_PORTABLE=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="120;121"
+          ninja -C build
+
+      - name: Run CPU GoogleTest suites & verify binary linkage
+        run: |
+          ctest --test-dir build --output-on-failure -LE gpu
+          ./build/amperegen --list-weight-backends
+          ldd ./build/amperegen
+
+  cuda-windows:
+    name: CUDA 13.4 Build (${{ matrix.label }} — Experimental)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64 (RTX 30/40/50)
+            runner: windows-latest
+            msvc_arch: x64
+            redist_platform: windows-x86_64
+            bin_sub: x64
+            cuda_archs: "89;120"
+          - label: Windows ARM64 (RTX Spark sm_121)
+            runner: windows-11-arm
+            msvc_arch: arm64
+            redist_platform: windows-arm64
+            bin_sub: arm64
+            cuda_archs: "121"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSVC (${{ matrix.msvc_arch }})
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Fetch minimal CUDA 13.4.3 redistributable SDK
+        shell: pwsh
+        run: |
+          python tools/fetch_cuda_redist.py --version 13.4.3 --platform ${{ matrix.redist_platform }} --dest C:\cuda
+          "CUDA_PATH=C:\cuda" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDAToolkit_ROOT=C:\cuda" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NVCC_PREPEND_FLAGS=-allow-unsupported-compiler" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "C:\cuda\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\cuda\bin\${{ matrix.bin_sub }}" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "C:\cuda\nvvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Ensure Ninja is available & verify nvcc
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            python -m pip install -q ninja
+          }
+          nvcc --version
+          cmake --version
+          ninja --version
+
+      - name: Configure & Build (${{ matrix.cuda_archs }})
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DAMPEREGEN_STATIC_DEPS=ON `
+            -DAMPEREGEN_FETCH_TEXT_DEPS=ON `
+            -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda_archs }}"
+          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests amperegen_core_cpu_tests
+
+      - name: Run CPU GoogleTest suites & smoke-test amperegen.exe
+        shell: pwsh
+        run: |
+          ctest --test-dir build --output-on-failure -L cpu
+          .\build\amperegen.exe --list-weight-backends
+          .\build\amperegen.exe --help | Select-Object -First 15

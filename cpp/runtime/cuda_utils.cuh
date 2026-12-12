@@ -112,6 +112,7 @@ struct GpuDeviceInfo {
     size_t total_vram_bytes = 0;
     size_t free_vram_bytes = 0;
     bool has_free_vram = false;
+    bool integrated = false; // unified-memory SoC (e.g. RTX Spark N1X / DGX Spark GB10)
     bool supported = false; // sm_80+ required by amperegen kernels
 };
 
@@ -161,6 +162,7 @@ inline std::vector<GpuDeviceInfo> enumerate_gpus(bool query_free_vram = true, st
         info.sm_count = prop.multiProcessorCount;
         info.mem_bus_width_bits = prop.memoryBusWidth;
         info.total_vram_bytes = prop.totalGlobalMem;
+        info.integrated = (prop.integrated != 0);
         info.supported = (prop.major >= 8);
         info.uuid = format_cuda_uuid(prop.uuid);
 
@@ -233,9 +235,9 @@ inline int print_identified_gpus(FILE* out = stdout) {
                 g.sm_count);
         if (g.has_free_vram) {
             double free_gib = (double)g.free_vram_bytes / (1024.0 * 1024.0 * 1024.0);
-            fprintf(out, "%.2f / %.2f GiB free", free_gib, tot_gib);
+            fprintf(out, "%.2f / %.2f GiB %sfree", free_gib, tot_gib, g.integrated ? "unified " : "");
         } else {
-            fprintf(out, "%.2f GiB VRAM", tot_gib);
+            fprintf(out, "%.2f GiB %s", tot_gib, g.integrated ? "unified RAM" : "VRAM");
         }
         if (g.mem_bandwidth_gbs > 0.0) {
             fprintf(out, " | %.0f GB/s (%d-bit)", g.mem_bandwidth_gbs, g.mem_bus_width_bits);
@@ -268,9 +270,10 @@ struct CudaContext {
         cc_major = prop.major;
         cc_minor = prop.minor;
         total_vram_bytes = prop.totalGlobalMem;
-        fprintf(stderr, "[cuda] GPU: %s (sm_%d%d, %d SMs, %.2f GiB VRAM)\n",
+        fprintf(stderr, "[cuda] GPU: %s (sm_%d%d, %d SMs, %.2f GiB %s)\n",
                 prop.name, cc_major, cc_minor, sm_count,
-                (double)total_vram_bytes / (1024.0 * 1024.0 * 1024.0));
+                (double)total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
+                prop.integrated ? "unified RAM" : "VRAM");
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&aux_stream, cudaStreamNonBlocking));
         CUBLAS_CHECK(cublasCreate(&cublas));

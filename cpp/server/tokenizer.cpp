@@ -1025,7 +1025,7 @@ NativeTokenizer::NativeTokenizer(NativeTokenizer&&) noexcept = default;
 NativeTokenizer& NativeTokenizer::operator=(NativeTokenizer&&) noexcept = default;
 
 bool NativeTokenizer::load_from_model_dir(const std::string& model_dir, std::string* err_out) {
-    std::string sep = (!model_dir.empty() && model_dir.back() == '/') ? "" : "/";
+    std::string sep = (!model_dir.empty() && (model_dir.back() == '/' || model_dir.back() == '\\')) ? "" : "/";
     std::string base = model_dir + sep;
     std::string tok_data;
     if (!read_file_all(base + "tokenizer.json", tok_data)) {

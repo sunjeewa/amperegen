@@ -3,14 +3,26 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <fcntl.h>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <stdexcept>
+#include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <thread>
 #include <unistd.h>
+#endif
 
 namespace amperegen {
 
@@ -126,12 +138,22 @@ SafetensorsFile::~SafetensorsFile() { close(); }
 
 SafetensorsFile::SafetensorsFile(SafetensorsFile&& o) noexcept
     : path_(std::move(o.path_)),
+#ifdef _WIN32
+      file_handle_(o.file_handle_),
+      map_handle_(o.map_handle_),
+#else
       fd_(o.fd_),
+#endif
       mapped_(o.mapped_),
       file_size_(o.file_size_),
       data_base_offset_(o.data_base_offset_),
       tensors_(std::move(o.tensors_)) {
+#ifdef _WIN32
+    o.file_handle_ = nullptr;
+    o.map_handle_ = nullptr;
+#else
     o.fd_ = -1;
+#endif
     o.mapped_ = nullptr;
     o.file_size_ = 0;
 }
@@ -140,12 +162,19 @@ SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& o) noexcept {
     if (this != &o) {
         close();
         path_ = std::move(o.path_);
+#ifdef _WIN32
+        file_handle_ = o.file_handle_;
+        map_handle_ = o.map_handle_;
+        o.file_handle_ = nullptr;
+        o.map_handle_ = nullptr;
+#else
         fd_ = o.fd_;
+        o.fd_ = -1;
+#endif
         mapped_ = o.mapped_;
         file_size_ = o.file_size_;
         data_base_offset_ = o.data_base_offset_;
         tensors_ = std::move(o.tensors_);
-        o.fd_ = -1;
         o.mapped_ = nullptr;
         o.file_size_ = 0;
     }
@@ -155,6 +184,36 @@ SafetensorsFile& SafetensorsFile::operator=(SafetensorsFile&& o) noexcept {
 void SafetensorsFile::open(const std::string& path) {
     close();
     path_ = path;
+#ifdef _WIN32
+    HANDLE fh = CreateFileA(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (fh == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("Failed to open safetensors file: " + path);
+    }
+    file_handle_ = fh;
+    LARGE_INTEGER li {};
+    if (!GetFileSizeEx(fh, &li) || li.QuadPart < 0) {
+        close();
+        throw std::runtime_error("GetFileSizeEx failed on: " + path);
+    }
+    file_size_ = static_cast<size_t>(li.QuadPart);
+    if (file_size_ < 8) {
+        close();
+        throw std::runtime_error("Safetensors file too small: " + path);
+    }
+    HANDLE mh = CreateFileMappingA(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!mh) {
+        close();
+        throw std::runtime_error("CreateFileMappingA failed on: " + path);
+    }
+    map_handle_ = mh;
+    mapped_ = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+    if (!mapped_) {
+        close();
+        throw std::runtime_error("MapViewOfFile failed on: " + path);
+    }
+#else
     fd_ = ::open(path.c_str(), O_RDONLY);
     if (fd_ < 0) {
         throw std::runtime_error("Failed to open safetensors file: " + path);
@@ -176,6 +235,7 @@ void SafetensorsFile::open(const std::string& path) {
         throw std::runtime_error("mmap failed on: " + path);
     }
     madvise(mapped_, file_size_, MADV_SEQUENTIAL);
+#endif
 
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, mapped_, sizeof(uint64_t));
@@ -237,6 +297,20 @@ void SafetensorsFile::open(const std::string& path) {
 }
 
 void SafetensorsFile::close() {
+#ifdef _WIN32
+    if (mapped_) {
+        UnmapViewOfFile(mapped_);
+        mapped_ = nullptr;
+    }
+    if (map_handle_) {
+        CloseHandle(static_cast<HANDLE>(map_handle_));
+        map_handle_ = nullptr;
+    }
+    if (file_handle_) {
+        CloseHandle(static_cast<HANDLE>(file_handle_));
+        file_handle_ = nullptr;
+    }
+#else
     if (mapped_) {
         munmap(mapped_, file_size_);
         mapped_ = nullptr;
@@ -245,6 +319,7 @@ void SafetensorsFile::close() {
         ::close(fd_);
         fd_ = -1;
     }
+#endif
     file_size_ = 0;
     data_base_offset_ = 0;
     tensors_.clear();
@@ -265,7 +340,7 @@ const uint8_t* SafetensorsFile::data_ptr(const std::string& name) const {
 
 void SafetensorsShards::open_dir(const std::string& model_dir, const std::string& index_filename) {
     close();
-    std::string sep = (!model_dir.empty() && model_dir.back() == '/') ? "" : "/";
+    std::string sep = (!model_dir.empty() && (model_dir.back() == '/' || model_dir.back() == '\\')) ? "" : "/";
     std::string idx_path = model_dir + sep + index_filename;
     std::vector<std::string> shard_paths;
 
@@ -308,7 +383,8 @@ void SafetensorsShards::open_dir(const std::string& model_dir, const std::string
         }
     } else {
         std::string single = model_dir + sep + "model.safetensors";
-        if (access(single.c_str(), R_OK) != 0) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(single, ec)) {
             throw std::runtime_error("Missing " + idx_path + " and " + single);
         }
         shard_paths.push_back(single);

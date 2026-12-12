@@ -9,9 +9,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace amperegen {
@@ -127,7 +127,8 @@ public:
         }
 
         std::string sf_path = model_dir + "/model.safetensors";
-        if (access(sf_path.c_str(), R_OK) != 0) {
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(sf_path, ec)) {
             reason = "missing model.safetensors";
             return false;
         }

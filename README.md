@@ -32,6 +32,8 @@ The model family and weight format are auto-detected from `--model-path`.
 | NVIDIA RTX 4090 24GB (`sm_89`) | Verified on `Qwen4-35B-A3B-NVFP4` + `DFlash2` (`135K`–`185K` KV auto-sized, **470 tok/s** 6-domain mean, **757 tok/s** peak, **14.2K tok/s** prefill, 125K live context) |
 | NVIDIA RTX 3090 24GB (`sm_86`) / A100 (`sm_80`) | Supported (`sm_86` uses the same 24 GB auto-profile; portable `sm_80` binaries built & checked in CI) |
 | Blackwell / RTX 5090 / PRO 6000 (`sm_120`) | Supported, requires CUDA 12.8+ (`-DCMAKE_CUDA_ARCHITECTURES="120"`) |
+| Windows x64 (`RTX 30/40/50`) | **Experimental** — native MSVC + CUDA 13.4 binary (`amperegen.exe`) built & CPU-tested in CI; looking for hardware testers |
+| NVIDIA RTX Spark (`win-arm64`) / DGX Spark (`linux-aarch64`, `sm_121`) | **Experimental** — CUDA 13.4 `sm_121` builds + unified-memory auto-defaults (`--ple-offload cpu`, `--dense-fp8 on`) verified in CI; awaiting physical `sm_121` hardware testing |
 
 ## Build
 
@@ -51,6 +53,20 @@ ninja -C build
 ```
 
 Useful CMake flags: `-DCMAKE_CUDA_ARCHITECTURES="80;89;90;120"` (defaults to `native`), `-DAMPEREGEN_CPU_ONLY=ON` (CPU unit tests without CUDA), `-DAMPEREGEN_BUILD_TESTS=OFF`.
+
+<details>
+<summary>Windows x64 / Windows ARM64 (RTX Spark, Experimental)</summary>
+
+Requires Visual Studio (MSVC C++20), CMake ≥ 3.24, Ninja, and CUDA 13.4+ (for `win-arm64` / `sm_121`). `pcre2` and `utf8proc` are fetched and built statically automatically:
+
+```powershell
+# From an x64 or ARM64 Native Tools Command Prompt / PowerShell
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DAMPEREGEN_STATIC_DEPS=ON -DCMAKE_CUDA_ARCHITECTURES="89;120"
+ninja -C build
+.\build\amperegen.exe --list-gpus
+```
+
+</details>
 
 <details>
 <summary>Fedora 44 (GCC 15 + CUDA 12.8)</summary>

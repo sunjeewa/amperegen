@@ -806,7 +806,7 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
     // 1) Quantize full weight on device vs 256-row chunked streaming quantization from host
     __nv_bfloat16* d_w_full = nullptr;
     CUDA_CHECK(cudaMalloc(&d_w_full, h_w.size() * sizeof(__nv_bfloat16)));
-    CUDA_CHECK(cudaMemcpy(d_w_full, h_w.data(), h_w.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(d_w_full, h_w.data(), h_w.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, ctx.stream));
 
     GpuArena arena_full, arena_chunked;
     arena_full.init(4ULL * 1024 * 1024);
@@ -822,6 +822,7 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
     ASSERT_TRUE(fp8_qb->quantize_from_bf16_host_chunked(
         h_w.data(), N, K, arena_chunked, h_stage, CHUNK_STAGE_BYTES, d_stage, CHUNK_STAGE_BYTES,
         w_chunked, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
 
     std::vector<uint8_t> pk_full((size_t)N * K), pk_chunk((size_t)N * K);
     const size_t n_scales = (size_t)(N / 128) * (K / 128);
@@ -851,7 +852,7 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
         CUDA_CHECK(cudaMalloc(&d_y_ref, (size_t)M * N * 2));
         CUDA_CHECK(cudaMalloc(&d_y_fp8, (size_t)M * N * 2));
         CUDA_CHECK(cudaMalloc(&d_y_deq, (size_t)M * N * 2));
-        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, ctx.stream));
 
         launch_bf16_linear(ctx.cublas, d_x, d_w_full, d_y_ref, M, N, K, ctx.stream, false);
         launch_quant_linear(ctx.cublas, d_x, w_chunked, d_y_fp8, d_splitk, d_deq, M, ctx.stream);
@@ -891,8 +892,8 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
         CUDA_CHECK(cudaMalloc(&d_hx, h_hx.size() * 2));
         CUDA_CHECK(cudaMalloc(&d_hy_ref, (size_t)HM * HN * 2));
         CUDA_CHECK(cudaMalloc(&d_hy_fp8, (size_t)HM * HN * 2));
-        CUDA_CHECK(cudaMemcpy(d_hw, h_hw.data(), h_hw.size() * 2, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_hx, h_hx.data(), h_hx.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(d_hw, h_hw.data(), h_hw.size() * 2, cudaMemcpyHostToDevice, ctx.stream));
+        CUDA_CHECK(cudaMemcpyAsync(d_hx, h_hx.data(), h_hx.size() * 2, cudaMemcpyHostToDevice, ctx.stream));
         GpuArena hc_arena;
         hc_arena.init(4ULL * 1024 * 1024);
         QuantLinearWeight hw_fp8;
@@ -933,9 +934,9 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
     CUDA_CHECK(cudaMalloc(&d_hc_gpu, (size_t)T_EMB * Qwen4Config::HC_HIDDEN_SIZE * 2));
     CUDA_CHECK(cudaMalloc(&d_hc_host, (size_t)T_EMB * Qwen4Config::HC_HIDDEN_SIZE * 2));
     CUDA_CHECK(cudaMalloc(&d_toks, T_EMB * sizeof(int32_t)));
-    CUDA_CHECK(cudaMemcpy(d_emb_gpu, h_emb_pinned, (size_t)V_SMALL * H * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(d_emb_gpu, h_emb_pinned, (size_t)V_SMALL * H * 2, cudaMemcpyHostToDevice, ctx.stream));
     int32_t h_toks[T_EMB] = {0, 7, 15, 23, 31, 42, 55, 63};
-    CUDA_CHECK(cudaMemcpy(d_toks, h_toks, sizeof(h_toks), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(d_toks, h_toks, sizeof(h_toks), cudaMemcpyHostToDevice, ctx.stream));
 
     qwen4_embed_repeat_hc_launch(d_toks, d_emb_gpu, d_hc_gpu, T_EMB, ctx.stream);
 

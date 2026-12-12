@@ -3,34 +3,88 @@
 #include "server/json_lite.hpp"
 #include "server/tool_parser.hpp"
 
-#include <arpa/inet.h>
+#include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstring>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
 #include <optional>
 #include <sstream>
-#include <sys/socket.h>
 #include <thread>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 namespace amperegen {
 
 namespace {
 
-bool send_all(int fd, const void* data, size_t len) {
+#ifdef _WIN32
+void ensure_winsock_init() {
+    static const bool ok = []() {
+        WSADATA wsa {};
+        return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
+    }();
+    if (!ok) {
+        throw std::runtime_error("WSAStartup() failed");
+    }
+}
+
+inline SOCKET to_native_socket(SocketFd fd) { return static_cast<SOCKET>(fd); }
+inline void close_socket(SocketFd fd) { ::closesocket(to_native_socket(fd)); }
+inline void shutdown_socket(SocketFd fd) { ::shutdown(to_native_socket(fd), SD_BOTH); }
+inline intptr_t sock_send(SocketFd fd, const char* p, size_t len) {
+    int chunk = (len > static_cast<size_t>(INT_MAX)) ? INT_MAX : static_cast<int>(len);
+    return static_cast<intptr_t>(::send(to_native_socket(fd), p, chunk, 0));
+}
+inline intptr_t sock_recv(SocketFd fd, char* p, size_t len) {
+    int chunk = (len > static_cast<size_t>(INT_MAX)) ? INT_MAX : static_cast<int>(len);
+    return static_cast<intptr_t>(::recv(to_native_socket(fd), p, chunk, 0));
+}
+#else
+inline void ensure_winsock_init() {}
+inline int to_native_socket(SocketFd fd) { return static_cast<int>(fd); }
+inline void close_socket(SocketFd fd) { ::close(to_native_socket(fd)); }
+inline void shutdown_socket(SocketFd fd) { ::shutdown(to_native_socket(fd), SHUT_RDWR); }
+inline intptr_t sock_send(SocketFd fd, const char* p, size_t len) {
+#ifdef MSG_NOSIGNAL
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
+    return static_cast<intptr_t>(::send(to_native_socket(fd), p, len, flags));
+}
+inline intptr_t sock_recv(SocketFd fd, char* p, size_t len) {
+    return static_cast<intptr_t>(::recv(to_native_socket(fd), p, len, 0));
+}
+#endif
+
+bool send_all(SocketFd fd, const void* data, size_t len) {
     const char* p = static_cast<const char*>(data);
     size_t sent = 0;
     while (sent < len) {
-        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        intptr_t n = sock_send(fd, p + sent, len - sent);
         if (n <= 0) return false;
         sent += (size_t)n;
     }
     return true;
 }
 
-void send_response(int fd, int status, const char* status_text, const char* content_type, const std::string& body) {
+void send_response(SocketFd fd, int status, const char* status_text, const char* content_type, const std::string& body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status << " " << status_text << "\r\n"
         << "Content-Type: " << content_type << "\r\n"
@@ -42,14 +96,14 @@ void send_response(int fd, int status, const char* status_text, const char* cont
     send_all(fd, body.data(), body.size());
 }
 
-void send_json_error(int fd, int status, const char* status_text, const std::string& msg) {
+void send_json_error(SocketFd fd, int status, const char* status_text, const std::string& msg) {
     Json err;
     err["error"]["message"] = msg;
     err["error"]["type"] = "invalid_request_error";
     send_response(fd, status, status_text, "application/json", err.dump());
 }
 
-bool send_sse_chunk(int fd, const std::string& payload) {
+bool send_sse_chunk(SocketFd fd, const std::string& payload) {
     std::string msg = "data: " + payload + "\n\n";
     return send_all(fd, msg.data(), msg.size());
 }
@@ -76,12 +130,12 @@ std::pair<std::string, std::string> split_qwen3_reasoning(const std::string& tex
 }
 
 // Decode HTTP/1.1 Transfer-Encoding: chunked request body from socket + initial buffered bytes.
-bool read_chunked_body(int fd, std::string& buf, std::string& out) {
+bool read_chunked_body(SocketFd fd, std::string& buf, std::string& out) {
     char tmp[8192];
     size_t pos = 0;
     auto ensure_bytes = [&](size_t need) -> bool {
         while (buf.size() - pos < need) {
-            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+            intptr_t n = sock_recv(fd, tmp, sizeof(tmp));
             if (n <= 0) return false;
             buf.append(tmp, (size_t)n);
         }
@@ -90,7 +144,7 @@ bool read_chunked_body(int fd, std::string& buf, std::string& out) {
     while (true) {
         size_t crlf = std::string::npos;
         while ((crlf = buf.find("\r\n", pos)) == std::string::npos) {
-            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
+            intptr_t n = sock_recv(fd, tmp, sizeof(tmp));
             if (n <= 0) return false;
             buf.append(tmp, (size_t)n);
         }
@@ -141,18 +195,26 @@ HttpServer::~HttpServer() { stop(); }
 
 void HttpServer::stop() {
     stop_flag_.store(true);
-    if (listen_fd_ >= 0) {
-        shutdown(listen_fd_, SHUT_RDWR);
-        close(listen_fd_);
-        listen_fd_ = -1;
+    if (listen_fd_ != kInvalidSocket) {
+        shutdown_socket(listen_fd_);
+        close_socket(listen_fd_);
+        listen_fd_ = kInvalidSocket;
     }
 }
 
 void HttpServer::serve() {
-    listen_fd_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) throw std::runtime_error("socket() failed");
+    ensure_winsock_init();
+    auto raw_listen = ::socket(AF_INET, SOCK_STREAM, 0);
+#ifdef _WIN32
+    if (raw_listen == INVALID_SOCKET) throw std::runtime_error("socket() failed");
+#else
+    if (raw_listen < 0) throw std::runtime_error("socket() failed");
+#endif
+    listen_fd_ = static_cast<SocketFd>(raw_listen);
+
     int opt = 1;
-    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    setsockopt(to_native_socket(listen_fd_), SOL_SOCKET, SO_REUSEADDR,
+               reinterpret_cast<const char*>(&opt), sizeof(opt));
 
     struct sockaddr_in addr {};
     addr.sin_family = AF_INET;
@@ -163,14 +225,14 @@ void HttpServer::serve() {
         inet_pton(AF_INET, host_.c_str(), &addr.sin_addr);
     }
 
-    if (bind(listen_fd_, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
-        close(listen_fd_);
-        listen_fd_ = -1;
+    if (::bind(to_native_socket(listen_fd_), reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close_socket(listen_fd_);
+        listen_fd_ = kInvalidSocket;
         throw std::runtime_error("bind() failed on port " + std::to_string(port_));
     }
-    if (listen(listen_fd_, 128) != 0) {
-        close(listen_fd_);
-        listen_fd_ = -1;
+    if (::listen(to_native_socket(listen_fd_), 128) != 0) {
+        close_socket(listen_fd_);
+        listen_fd_ = kInvalidSocket;
         throw std::runtime_error("listen() failed");
     }
 
@@ -179,21 +241,30 @@ void HttpServer::serve() {
     while (!stop_flag_.load()) {
         struct sockaddr_in caddr {};
         socklen_t clen = sizeof(caddr);
-        int cfd = accept(listen_fd_, reinterpret_cast<struct sockaddr*>(&caddr), &clen);
-        if (cfd < 0) {
+        auto raw_client = ::accept(to_native_socket(listen_fd_), reinterpret_cast<struct sockaddr*>(&caddr), &clen);
+#ifdef _WIN32
+        if (raw_client == INVALID_SOCKET) {
             if (stop_flag_.load()) break;
             continue;
         }
+#else
+        if (raw_client < 0) {
+            if (stop_flag_.load()) break;
+            continue;
+        }
+#endif
+        SocketFd cfd = static_cast<SocketFd>(raw_client);
         int one = 1;
-        setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(to_native_socket(cfd), IPPROTO_TCP, TCP_NODELAY,
+                   reinterpret_cast<const char*>(&one), sizeof(one));
         std::thread([this, cfd]() {
             handle_client(cfd);
-            close(cfd);
+            close_socket(cfd);
         }).detach();
     }
 }
 
-void HttpServer::handle_client(int fd) {
+void HttpServer::handle_client(SocketFd fd) {
     // Read HTTP request headers + body
     std::string raw;
     char buf[8192];
@@ -201,7 +272,7 @@ void HttpServer::handle_client(int fd) {
     size_t content_len = 0;
 
     while (hdr_end == std::string::npos) {
-        ssize_t n = recv(fd, buf, sizeof(buf), 0);
+        intptr_t n = sock_recv(fd, buf, sizeof(buf));
         if (n <= 0) return;
         raw.append(buf, (size_t)n);
         hdr_end = raw.find("\r\n\r\n");
@@ -249,7 +320,7 @@ void HttpServer::handle_client(int fd) {
             content_len = (size_t)std::stoull(lower_hdr.substr(val_start, val_end - val_start));
         }
         while (body.size() < content_len) {
-            ssize_t n = recv(fd, buf, sizeof(buf), 0);
+            intptr_t n = sock_recv(fd, buf, sizeof(buf));
             if (n <= 0) return;
             body.append(buf, (size_t)n);
         }
@@ -284,11 +355,11 @@ void HttpServer::handle_client(int fd) {
     }
 }
 
-void HttpServer::handle_health(int fd) {
+void HttpServer::handle_health(SocketFd fd) {
     send_response(fd, 200, "OK", "application/json", "{\"status\":\"ok\"}");
 }
 
-void HttpServer::handle_models(int fd) {
+void HttpServer::handle_models(SocketFd fd) {
     Json m;
     m["id"] = sched_.cfg.served_model_name;
     m["object"] = "model";
@@ -300,7 +371,7 @@ void HttpServer::handle_models(int fd) {
     send_response(fd, 200, "OK", "application/json", resp.dump());
 }
 
-void HttpServer::handle_metrics(int fd) {
+void HttpServer::handle_metrics(SocketFd fd) {
     std::ostringstream oss;
     int running = sched_.metrics.running_requests.load();
     int waiting = sched_.metrics.waiting_requests.load();
@@ -401,7 +472,7 @@ void HttpServer::handle_metrics(int fd) {
     send_response(fd, 200, "OK", "text/plain; version=0.0.4", oss.str());
 }
 
-void HttpServer::handle_server_info(int fd) {
+void HttpServer::handle_server_info(SocketFd fd) {
     uint64_t steps = sched_.metrics.total_spec_steps.load();
     uint64_t comm = sched_.metrics.total_spec_committed.load();
     uint64_t corr = sched_.metrics.total_spec_correct_drafts.load();
@@ -459,7 +530,7 @@ void HttpServer::handle_server_info(int fd) {
     send_response(fd, 200, "OK", "application/json", resp.dump());
 }
 
-void HttpServer::handle_completions(int fd, const std::string& body, bool is_chat) {
+void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool is_chat) {
     Json req_json;
     try {
         req_json = Json::parse(body);

@@ -67,7 +67,12 @@ public:
 
 private:
     std::string path_;
+#ifdef _WIN32
+    void* file_handle_ = nullptr;
+    void* map_handle_ = nullptr;
+#else
     int fd_ = -1;
+#endif
     void* mapped_ = nullptr;
     size_t file_size_ = 0;
     uint64_t data_base_offset_ = 0;

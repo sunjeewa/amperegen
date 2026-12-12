@@ -10,9 +10,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <filesystem>
 #include <stdexcept>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 namespace amperegen {
@@ -303,7 +303,7 @@ void Qwen4Weights::destroy() {
 
 Qwen4ProbeResult probe_qwen4_checkpoint(const std::string& model_dir) {
     Qwen4ProbeResult res;
-    std::string sep = (!model_dir.empty() && model_dir.back() == '/') ? "" : "/";
+    std::string sep = (!model_dir.empty() && (model_dir.back() == '/' || model_dir.back() == '\\')) ? "" : "/";
     std::string raw;
     if (!read_file_str(model_dir + sep + "config.json", raw)) {
         res.reason = "config.json not found";
@@ -385,7 +385,8 @@ Qwen4ProbeResult probe_qwen4_checkpoint(const std::string& model_dir) {
     }
 
     std::string idx_path = model_dir + sep + "model.safetensors.index.json";
-    if (access(idx_path.c_str(), R_OK) != 0) {
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(idx_path, ec)) {
         res.reason = "model.safetensors.index.json not found";
         return res;
     }
@@ -427,15 +428,25 @@ void load_qwen4_weights(
     // Decide PLE, embed_tokens, and dense linear FP8 placement
     size_t free_b = 0, total_b = 0;
     CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    int cur_dev = 0;
+    cudaDeviceProp dev_prop{};
+    bool is_integrated = false;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess &&
+        cudaGetDeviceProperties(&dev_prop, cur_dev) == cudaSuccess) {
+        is_integrated = (dev_prop.integrated != 0);
+    }
+
     bool ple_on_gpu = true;
     if (ple_offload == "cpu" || ple_offload == "host") {
         ple_on_gpu = false;
     } else if (ple_offload == "gpu" || ple_offload == "vram") {
         ple_on_gpu = true;
     } else {
-        // auto: keep 20.5 GB FP8 PLE in VRAM on >=56 GiB GPUs (170HX 64GB, A100 80GB, H100, PRO 6000);
-        // offload to zero-copy pinned mapped host memory on <56 GiB GPUs (RTX 5090 32GB, 48GB, 24GB GPUs).
-        ple_on_gpu = (total_b >= (56ULL * 1024 * 1024 * 1024));
+        // auto: on unified-memory SoCs (RTX Spark N1X / DGX Spark GB10), keep the 20.5 GB PLE table in
+        // zero-copy host-mapped unified RAM (avoids duplicating 20.5 GB with zero PCIe penalty).
+        // On discrete GPUs, keep PLE in VRAM on >=56 GiB GPUs (170HX 64GB, A100/H100 80GB, PRO 6000)
+        // and offload to zero-copy pinned mapped host memory on <56 GiB GPUs (RTX 5090 32GB, 48GB, 24GB).
+        ple_on_gpu = !is_integrated && (total_b >= (56ULL * 1024 * 1024 * 1024));
     }
 
     std::string embed_mode = embed_offload_arg;
@@ -469,7 +480,8 @@ void load_qwen4_weights(
         fp8_mask = 0;
     } else {
         // auto: enable fast FP8 dense (lm_head + GDN + QSA) on <28 GiB GPUs (24 GB 3090/4090)
-        fp8_mask = (total_b < (28ULL * 1024 * 1024 * 1024)) ? 7 : 0;
+        // and on unified-memory SoCs (RTX Spark / DGX Spark) to halve dense weight memory traffic.
+        fp8_mask = (is_integrated || total_b < (28ULL * 1024 * 1024 * 1024)) ? 7 : 0;
     }
 
     const WeightBackend* fp8_qb = nullptr;
