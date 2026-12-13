@@ -1,6 +1,6 @@
-# `amperegen` Benchmark Report (CMP 170HX 64GB `sm_80` & RTX 4090 24GB `sm_89`)
+# `amperegen` Benchmark Report (CMP 170HX 64GB `sm_80`, RTX 5090 32GB `sm_120`, & RTX 4090 24GB `sm_89`)
 
-Measured end-to-end over live OpenAI HTTP/SSE using `tools/bench_standard.py --preset standard` (`temperature=0.0`), apples-to-apples against **SGLang 1.0.0** and **vLLM 0.35 nightly** on an **NVIDIA CMP 170HX 64GB** (GA100 `sm_80`, 70 SMs, 32 MB L2, 1,493–1,651 GB/s HBM2e, **210 W power cap**), plus a live **24 GB consumer GPU** run on an **NVIDIA GeForce RTX 4090 24GB** (`sm_89`).
+Measured end-to-end over live OpenAI HTTP/SSE using `tools/bench_standard.py --preset standard` (`temperature=0.0`), apples-to-apples against **SGLang 1.0.0**, **vLLM 0.35 nightly**, **Strata v0.2.30**, **llama.cpp**, **Tortoise v0.1.4**, and **TensorFold v1.4.2** across an **NVIDIA CMP 170HX 64GB** (GA100 `sm_80`, 210 W), an **NVIDIA GeForce RTX 5090 32GB** (`sm_120`, 600 W), and an **NVIDIA GeForce RTX 4090 24GB** (`sm_89`).
 
 ---
 
@@ -66,7 +66,48 @@ Measured apples-to-apples (`2026-12-11`) with `tools/bench_standard.py --preset 
 - **Lossless target parity:** Both `--test-qwen4-mtp` (`8.82 ms/step` graphed `b=4`) and `--test-qwen4-dflash` (`9.80 ms/step` graphed `b=8` with `--dense-fp8 on`; `10.13 ms/step` BF16 dense) match greedy `q=1` (`170.6 tok/s` / `5.86 ms` FP8 dense; `159.6 tok/s` / `6.27 ms` BF16 dense) **bit-for-bit**: **256/256** short dense tokens and **48/48** long sparse tokens (`ctx > 2051`).
 - **Prefill architecture (`--profile-qwen4-prefill` = `12,844 tok/s` BF16 / `12,107 tok/s` FP8 @ 4K standalone):** Achieved via (1) 2D-tiled vectorized GDN conv1d (`12–13×` faster), (2) 100%-GPU grouped NVFP4 Tensor Core MoE prefill (`W13+SwiGLU` dual-N16/warp + `W2` `cp.async` 2-stage pipeline, eliminating 40 host syncs + ~51K expert launches), (3) 6-op native FP16 `fp8x4_to_f16x2_raw` dequant + `BQ=16` union-bitmask sparse QSA attention, and (4) fused HC norm/inject + vectorized GDN chunk-state staging.
 
-### 1e. Single 24 GB Consumer GPU: RTX 4090 (`sm_89`, `23.52 GiB` usable)
+### 1e. Single 32 GB Consumer Blackwell GPU: RTX 5090 7-Engine Battle Royale (`sm_120`, 600 W)
+
+Measured apples-to-apples (`2026-12-13`) on a single **NVIDIA GeForce RTX 5090 32GB** (`sm_120`, 170 SMs, 600 W, CUDA 13.2, Driver 595.112.13) with `tools/bench_standard.py --preset standard` (`temperature=0.0`, OpenAI `/v1/chat/completions` SSE). Native FP4 engines ran [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) + [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2); GGUF engines ran [`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`UD-Q4_K_XL` two-shard + `MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf`). Greedy output coherence was verified across all 5 completing engines.
+
+- **`amperegen` (`main`, compiled `-DCMAKE_CUDA_ARCHITECTURES=120`):** `--ple-offload cpu --dense-fp8 on --context-length 262144 --max-running-requests 16 --chunked-prefill-size 4096 --block-size 8 --kv-pool-gb 4 --prefix-cache-slots 8` (`30.9 GiB` VRAM, `394,752` FP8 KV tokens, `8` prefix cache slots). Note: `amperegen` still uses its `sm_80` W4A16 MMA kernels on `sm_120` (native Blackwell FP4 MMA not yet added).
+- **`Strata v0.2.30` (`strata-q4-lite 0.1.79` CUDA 13):** `UD-Q4_K_XL` with built-in MTP (`--context 64k --vision off`, `28.5 GiB` VRAM, `15 s` warm load after one-time prep).
+- **`llama.cpp` (`master` compiled `-DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120`):** `UD-Q4_K_XL` with `-ngl 99 -fa on -c 294912 -np 8 --cache-type-k q8_0 --cache-type-v q8_0` (`36K/slot × 8 slots`), tested vanilla (Ollama/default baseline), built-in `MTP-3` (`--spec-type draft-mtp --spec-draft-n-max 3`), and `DFlash2 Q8_0` (`--spec-type draft-dflash2 --spec-draft-n-max 7`).
+- **`Tortoise v0.1.4` (`tortoise-linux-x86_64` `sm_120`, Rust/CUDA):** `NVFP4` with zero-copy mmap PLE + FP8 dense/KV. At `--max-slots 8` with MTP, CUDA graph capture hit OOM on 32 GB; sizing to `--max-context 36864 --max-slots 4` (`27.8 GiB`) ran cleanly across all 4 suites.
+- **`TensorFold v1.4.2` (`tensorfold-native` CUDA, Zig/CUDA):** `NVFP4` + `DFlash2` (`36K`, `--prompt-cache-gib 0`). Verified both with `TF_QWEN4_Q8_BACKBONE=1 --parallel 4` (`30.7 GiB`, `89.3 tok/s` mean) and pure default BF16 backbone `--parallel 1` (`24.8 GiB`, `88.8 tok/s` mean); in `v1.4.2`, wide prefill is Metal+EXL3 only (`native_host.zig:173`), leaving CUDA NVFP4 at 16-token prompt chunks (`322 tok/s`, `448 tok/s` with `TF_QWEN4_FAST_PROJ=1`).
+- **Python datacenter engines (DNF on single 32 GB RTX 5090):** `SGLang 1.0` (`qwen4` branch) loaded weights (`24.6 GB` incl. DFlash2) leaving tight 32 GB headroom (requiring `--mamba-ssm-dtype bfloat16 --max-mamba-cache-size 25 --mem-fraction-static 0.92` for 5 running requests), took >7 min on 1/50 prefill graphs, and with `--cuda-graph-backend-prefill disabled` hung indefinitely during DFlash2 draft CUDA graph capture on `sm_120` (with both FlashInfer and Triton draft attention). `vLLM 0.35.0rc1.dev892` (`cu132`) loaded weights (`23.96 GiB`) and cached 11 CuTe-DSL `sm_120a` GDN kernels, then timed out (>7 min) during first-time `fused_moe_120` FlashInfer JIT compilation.
+
+| Rank | Engine | Quant / Spec | Warm Boot | VRAM | 8K / 32K Prefill | 6-Domain Decode Mean | Peak Decode | 8K Warm TTFT | `C=8` Agg |
+|---:|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **1** | **`amperegen`** (`main`) | `NVFP4` + **`DFlash2 b=8`** | `21.2 s` | `30.9 GiB` | **`21.6K` / `20.7K`** | **`577.2 tok/s`** (`τ=3.76`) | **`910.2 tok/s`** (`math`) | **`41.2 ms`** (`10.2×`) | **`1,051.8 tok/s`** |
+| *1b* | **`amperegen`** (`main`) | `NVFP4` + built-in `MTP b=8` | `28.4 s` | `30.7 GiB` | **`22.1K` / `21.2K`** | **`441.0 tok/s`** (`τ=3.94`) | `680.4 tok/s` (`rag_qa`) | — *(0 cache slots)* | `911.0 tok/s` |
+| **2** | **`Strata v0.2.30`** | `UD-Q4_K_XL` + `MTP` | `15 s` | `28.5 GiB` | `11.2K` / `12.3K` | **`290.9 tok/s`** | `367.8 tok/s` (`pp512`) | `139.3 ms` (`5.5×`) | `355.9 tok/s` *(365 @ C=4)* |
+| **3** | **`llama.cpp`** (`sm_120`) | `UD-Q4_K_XL` + `MTP-3` | `5.8 s` | `30.1 GiB` | `5.1K` / `5.2K` | `247.1 tok/s` | `298.8 tok/s` (`rag_qa`) | `307.0 ms` (`7.5×`) | `281.3 tok/s` |
+| *3b* | **`llama.cpp`** (`sm_120`) | `UD-Q4_K_XL` + `DFlash2` | `6.5 s` | `29.6 GiB` | `5.8K` / `6.4K` | `237.2 tok/s` | `349.8 tok/s` (`math`) | `306.0 ms` (`6.8×`) | `253.9 tok/s` |
+| *3c* | **`llama.cpp`** (`sm_120`) | `UD-Q4_K_XL` **Vanilla** | `5.4 s` | `28.4 GiB` | `6.3K` / `6.8K` | `176.0 tok/s` | `183.3 tok/s` (`pp512`) | `299.5 ms` (`6.3×`) | `323.1 tok/s` |
+| **4** | **`Tortoise v0.1.4`** | `NVFP4` + `MTP-2` *(36K, 4 slots)* | **`5.3 s`** | **`27.8 GiB`** | `10.2K` / `9.8K` | `221.8 tok/s` | `258.5 tok/s` (`rag_qa`) | `291.5 ms` (`3.5×`) | `283.3 tok/s` |
+| *4b* | **`Tortoise v0.1.4`** | `NVFP4` + `DFlash2 k=7` | `7.4 s` | `30.5 GiB` | `10.2K` / `10.0K` | `133.4 tok/s` | `177.6 tok/s` (`math`) | `295.0 ms` (`3.4×`) | `314.9 tok/s` |
+| **5** | **`TensorFold v1.4.2`** | `NVFP4` + `DFlash2` | `22.6 s` | `24.8–30.7 GiB` | `0.32K` *(0.45K fastproj)* | `89.3 tok/s` | `121.4 tok/s` (`rag_qa`) | `27,961 ms` (`0.93×`) | `46.7 tok/s` |
+| **DNF** | **`SGLang 1.0`** (`qwen4`) | `NVFP4` + `DFlash2 b=8` | *Hung* | `~29 GiB` | — | — | — | — | — |
+| **DNF** | **`vLLM 0.35`** nightly | `NVFP4` + `MTP b=4` | *Timeout* | `~24+ GiB` | — | — | — | — | — |
+
+#### RTX 5090 Per-Domain Decode & Concurrency Breakdown (Top 5 Completing Engines)
+
+| Workload | **`amperegen`** (`DFlash2 b=8`) | `Strata v0.2.30` (`MTP`) | `llama.cpp` (`MTP-3`) | `llama.cpp` (Vanilla) | `Tortoise v0.1.4` (`MTP-2`) | `TensorFold v1.4.2` |
+|---|---:|---:|---:|---:|---:|---:|
+| `code` (`tg=256`) | **`495.4 tok/s`** (`τ=3.19`) | `304.4` | `238.4` | `177.1` | `207.6` | `90.0` |
+| `math` (`tg=256`) | **`910.2 tok/s`** (`τ=5.71`) | `305.6` | `295.7` | `181.1` | `252.5` | `106.2` |
+| `json` (`tg=256`) | **`456.4 tok/s`** (`τ=2.88`) | `278.5` | `229.6` | `175.8` | `199.7` | `77.9` |
+| `reasoning` (`tg=256`) | **`474.8 tok/s`** (`τ=3.08`) | `282.3` | `222.1` | `175.5` | `215.9` | `76.4` |
+| `prose` (`tg=256`) | **`330.0 tok/s`** (`τ=2.09`) | `276.2` | `198.2` | `175.5` | `196.9` | `63.7` |
+| `rag_qa_4k` (`tg=256`) | **`796.4 tok/s`** (`τ=5.61`) | `298.3` | `298.8` | `171.2` | `258.5` | `121.4` |
+| `pp512_tg128` PP / TG | **`15,582` / `832.6`** | `2,761` / `367.8` | `1,378` / `288.0` | `1,568` / `183.3` | `1,915` / `243.4` | `323` / `72.3` |
+| `C=1` / `C=2` agg (`1K→256`) | **`550.5` / `768.7`** | `248.0` / `285.8` | `178.6` / `142.9` | `133.7` / `70.9` | `179.3` / `249.1` | `44.3` / `45.3` |
+| `C=4` / `C=8` agg (`1K→256`) | **`908.4` / `1,051.8`** | `365.1` / `355.9` | `205.6` / `281.3` | `123.2` / `323.1` | `283.2` / `283.3` | `46.5` / `46.7` |
+
+---
+
+### 1f. Single 24 GB Consumer GPU: RTX 4090 (`sm_89`, `23.52 GiB` usable)
 
 Official `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (`b=8`) launched with **zero manual memory flags** (`--context-length 131072`, `temperature=0.0`, thinking off). `amperegen v0.3.2` automatically enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (`20.97 GB` / `19.53 GiB` main weights), shared FP8 draft `lm_head` (`0.00 GB`), and auto-sizes the FP8 KV pool to **`135,696` tokens** (`1.38 GiB`; `--dense-fp8 full` expands auto-sized KV to **`185,040` tokens** / `1.88 GiB`):
 

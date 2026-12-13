@@ -31,7 +31,8 @@ The model family and weight format are auto-detected from `--model-path`.
 | NVIDIA CMP 170HX 64GB (`sm_80`, 210W) | Fully benchmarked — see [docs/BENCHMARK.md](docs/BENCHMARK.md) (`512K` context, `12.3K` prefill, `360` avg / `689 tok/s` peak with `--dense-fp8 on`) |
 | NVIDIA RTX 4090 24GB (`sm_89`) | Verified on `Qwen4-35B-A3B-NVFP4` + `DFlash2` (`135K`–`185K` KV auto-sized, **470 tok/s** 6-domain mean, **757 tok/s** peak, **14.2K tok/s** prefill, 125K live context) |
 | NVIDIA RTX 3090 24GB (`sm_86`) / A100 (`sm_80`) | Supported (`sm_86` uses the same 24 GB auto-profile; portable `sm_80` binaries built & checked in CI) |
-| Blackwell / RTX 5090 / PRO 6000 (`sm_120`) | Supported, requires CUDA 12.8+ (`-DCMAKE_CUDA_ARCHITECTURES="120"`) |
+| NVIDIA RTX 5090 32GB (`sm_120`, 600W) | Verified — **577 tok/s** 6-domain mean, **910 tok/s** peak (`math`), **21.6K tok/s** prefill, **1,052 tok/s** `C=8` agg, **41 ms** 8K warm TTFT (`394K` KV) — see [docs/BENCHMARK.md](docs/BENCHMARK.md) |
+| RTX PRO 6000 (`sm_120`) | Supported, requires CUDA 12.8+ (`-DCMAKE_CUDA_ARCHITECTURES="120"`) |
 | Windows x64 (`RTX 30/40/50`) | **Experimental** — native MSVC + CUDA 13.4 binary (`amperegen.exe`) built & CPU-tested in CI; looking for hardware testers |
 | NVIDIA RTX Spark (`win-arm64`) / DGX Spark (`linux-aarch64`, `sm_121`) | **Experimental** — CUDA 13.4 `sm_121` builds + unified-memory auto-defaults (`--ple-offload cpu`, `--dense-fp8 on`) verified in CI; awaiting physical `sm_121` hardware testing |
 
@@ -98,7 +99,7 @@ Auto-enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (`21.0
 *Tip: add `--dense-fp8 full` to trim another `0.47 GB` VRAM (**~185K** auto-sized KV tokens or extra desktop headroom).*
 
 ### RTX 5090 (32 GB)
-Auto-enables `--ple-offload cpu` and `< 48 GB` sizing; adding `--dense-fp8 on` boosts decode speed and expands KV to **~550K+ tokens**:
+Auto-enables `--ple-offload cpu` and `< 48 GB` sizing; adding `--dense-fp8 on` yields **~394K KV tokens + 8 prefix cache slots** (`577` mean / `910 tok/s` peak, `21.6K tok/s` prefill, `1,052 tok/s` `C=8` agg):
 
 ```bash
 ./build/amperegen \
@@ -106,8 +107,10 @@ Auto-enables `--ple-offload cpu` and `< 48 GB` sizing; adding `--dense-fp8 on` b
   --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
   --ple-offload cpu --dense-fp8 on \
   --context-length 262144 \
+  --max-running-requests 16 \
   --chunked-prefill-size 4096 \
-  --kv-pool-gb 6 --prefix-cache-slots 8 \
+  --block-size 8 \
+  --kv-pool-gb 4 --prefix-cache-slots 8 \
   --host 0.0.0.0 --port 8000
 ```
 
