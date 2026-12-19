@@ -14,6 +14,7 @@
 #include "model/muse_glimmer_model.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
+#include "model/qwen4_vision.hpp"
 #include "model/qwen4_mtp.hpp"
 #include "runtime/cuda_utils.cuh"
 
@@ -4168,6 +4169,282 @@ int run_test_muse_glimmer_dflash(
     return (exact == max_new) ? 0 : 1;
 }
 
+
+int run_test_qwen4_vision(
+    const std::string& model_dir,
+    const std::string& draft_dir,
+    const std::string& image_path,
+    const std::string& dump_vis_out,
+    const std::string& ple_offload,
+    int max_new,
+    bool has_draft
+) {
+    printf("=== QWEN4-35B-A3B-NVFP4 VISION TEST (image=%s, max_new=%d, ple=%s) ===\n",
+           image_path.c_str(), max_new, ple_offload.c_str());
+
+    Qwen4Model model;
+    model.init_context();
+
+    Qwen4VisionModel vis;
+    if (!vis.load_weights(model_dir, model.ctx.stream)) {
+        fprintf(stderr, "ERROR: Failed to load model.visual.* weights from %s\n", model_dir.c_str());
+        return 1;
+    }
+
+    ProcessedImage img = preprocess_image_file(image_path, vis.img_cfg);
+    printf("[vision] Image %dx%d -> resized %dx%d | grid=(%d,%d,%d) | patches=%d -> %d visual tokens\n",
+           img.orig_width, img.orig_height, img.resized_width, img.resized_height,
+           img.grid_t, img.grid_h, img.grid_w, img.num_patches, img.num_merged_tokens);
+
+    __nv_bfloat16* d_vis_emb = nullptr;
+    size_t emb_elems = (size_t)img.num_merged_tokens * vis.cfg.out_hidden_size;
+    CUDA_CHECK(cudaMalloc(&d_vis_emb, emb_elems * sizeof(__nv_bfloat16)));
+
+    // Warmup + timed ViT forward
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    auto tv0 = std::chrono::steady_clock::now();
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    double vis_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+    printf("[vision] ViT forward: %.2f ms (%d patches -> %d x %d)\n",
+           vis_ms, img.num_patches, img.num_merged_tokens, vis.cfg.out_hidden_size);
+
+    std::vector<__nv_bfloat16> h_emb(emb_elems);
+    CUDA_CHECK(cudaMemcpy(h_emb.data(), d_vis_emb, emb_elems * 2, cudaMemcpyDeviceToHost));
+    int nan_cnt = 0;
+    double l2 = 0.0;
+    for (size_t i = 0; i < emb_elems; ++i) {
+        float v = __bfloat162float(h_emb[i]);
+        if (std::isnan(v) || std::isinf(v)) ++nan_cnt;
+        l2 += (double)v * (double)v;
+    }
+    printf("[vision] Embeddings L2=%.4f | NaN/Inf=%d | first5=[%.4f, %.4f, %.4f, %.4f, %.4f]\n",
+           std::sqrt(l2), nan_cnt,
+           __bfloat162float(h_emb[0]), __bfloat162float(h_emb[1]), __bfloat162float(h_emb[2]),
+           __bfloat162float(h_emb[3]), __bfloat162float(h_emb[4]));
+    if (nan_cnt > 0) {
+        fprintf(stderr, "FAIL: NaN/Inf in vision embeddings!\n");
+        cudaFree(d_vis_emb);
+        return 1;
+    }
+
+    if (!dump_vis_out.empty()) {
+        std::vector<float> f32(emb_elems);
+        for (size_t i = 0; i < emb_elems; ++i) f32[i] = __bfloat162float(h_emb[i]);
+        std::ofstream ofs(dump_vis_out, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(f32.data()), (std::streamsize)(f32.size() * sizeof(float)));
+        printf("[vision] Dumped FP32 embeddings (%zu floats) to %s\n", f32.size(), dump_vis_out.c_str());
+    }
+
+    if (max_new <= 0) {
+        cudaFree(d_vis_emb);
+        model.destroy();
+        return 0;
+    }
+
+    // Load full Qwen4 text model + run greedy base q=1 vs optional DFlash2 b=8 parity on multimodal prompt!
+    model.load_weights(model_dir, ple_offload);
+    const int max_ctx = 16384;
+    model.init_workspace_and_pools(4096, 4, 1, 8, 2ULL * 1024 * 1024 * 1024, max_ctx, has_draft);
+
+    DFlash2Model draft;
+    if (has_draft) {
+        draft.init_for_qwen4(draft_dir, model, true, true, 4, 1, 8, max_ctx, model.ctx.stream);
+        model.set_dflash_capture_layers(draft.weights.spec.target_layer_ids, draft.weights.spec.num_capture_layers);
+    }
+
+    // Minimal valid Qwen4 multimodal prompt:
+    //   <|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe this image.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+    std::vector<int32_t> raw_prompt = {
+        248045, 846, 198,
+        vis.img_cfg.vision_start_token_id, vis.img_cfg.image_token_id, vis.img_cfg.vision_end_token_id,
+        74785, 419, 2168, 13, 248046, 198,
+        248045, 74455, 198
+    };
+    auto exp = expand_image_tokens_and_mrope(
+        raw_prompt, {img}, vis.img_cfg.image_token_id, vis.cfg.spatial_merge_size);
+    const int P = (int)exp.token_ids.size();
+    const int max_blks = (P + max_new + 64) / 16 + 4;
+    printf("[vision] Multimodal prompt: %d tokens (%d visual), mrope_delta=%d\n",
+           P, (int)exp.vision_token_positions.size(), exp.mrope_delta);
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_mrope = nullptr, *d_vidx = nullptr;
+    int32_t *d_slots = nullptr, *d_bt = nullptr, *d_cu = nullptr, *d_kv = nullptr;
+    int32_t *d_ss = nullptr, *d_last = nullptr, *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_mrope, (size_t)P * 3 * 4));
+    CUDA_CHECK(cudaMalloc(&d_vidx, (size_t)exp.vision_token_positions.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 16 * 4));
+
+    auto run_base_q1 = [&](int slot, int blk_base) -> std::vector<int32_t> {
+        model.reset_state_slot(slot, model.ctx.stream);
+        model.set_slot_mrope_delta(slot, exp.mrope_delta, model.ctx.stream);
+        std::vector<int32_t> h_pos(P), h_slots(P), h_bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) h_bt[i] = blk_base + i;
+        for (int i = 0; i < P; ++i) {
+            h_pos[i] = i;
+            h_slots[i] = (blk_base + i / 16) * 16 + (i % 16);
+        }
+        int32_t h_cu[2] = {0, P}, h_kv = P, h_ss = slot, h_last = P - 1;
+        CUDA_CHECK(cudaMemcpy(d_tok, exp.token_ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mrope, exp.mrope_pos.data(), (size_t)P * 3 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vidx, exp.vision_token_positions.data(), exp.vision_token_positions.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cu, h_cu, 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kv, &h_kv, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ss, &h_ss, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_last, &h_last, 4, cudaMemcpyHostToDevice));
+
+        __nv_bfloat16* logits = model.forward_prefill(
+            d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+            1, P, P, P, max_blks, model.ctx.stream, true, nullptr, false, nullptr,
+            d_vis_emb, d_vidx, (int)exp.vision_token_positions.size(), d_mrope);
+        launch_argmax(logits, d_top1, 1, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+        int32_t cur = 0;
+        CUDA_CHECK(cudaMemcpy(&cur, d_top1, 4, cudaMemcpyDeviceToHost));
+        std::vector<int32_t> gen = {cur};
+        for (int step = 1; step < max_new; ++step) {
+            int pos = P + step - 1;
+            int32_t sl = (blk_base + pos / 16) * 16 + (pos % 16);
+            int32_t kv_now = pos + 1;
+            CUDA_CHECK(cudaMemcpy(d_tok, &cur, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_slots, &sl, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kv, &kv_now, 4, cudaMemcpyHostToDevice));
+            __nv_bfloat16* dl = model.forward_decode(
+                d_tok, d_pos, d_slots, d_bt, d_ss, d_kv,
+                1, 1, max_blks, std::max(2051, kv_now), true, model.ctx.stream);
+            launch_argmax(dl, d_top1, 1, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+            CUDA_CHECK(cudaMemcpy(&cur, d_top1, 4, cudaMemcpyDeviceToHost));
+            gen.push_back(cur);
+        }
+        return gen;
+    };
+
+    auto base_toks = run_base_q1(0, 0);
+    printf("[vision] Base q=1 generated %zu tokens | first16:", base_toks.size());
+    for (int i = 0; i < std::min<int>(16, (int)base_toks.size()); ++i) printf(" %d", base_toks[i]);
+    printf("\n");
+
+    int ret = 0;
+    if (has_draft) {
+        // Verify bit-exact DFlash2 b=8 speculative parity on the multimodal prompt!
+        int slot = 1, blk_base = max_blks;
+        model.reset_state_slot(slot, model.ctx.stream);
+        model.set_slot_mrope_delta(slot, exp.mrope_delta, model.ctx.stream);
+        std::vector<int32_t> h_pos(P), h_slots(P), h_bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) h_bt[i] = blk_base + i;
+        for (int i = 0; i < P; ++i) {
+            h_pos[i] = i;
+            h_slots[i] = (blk_base + i / 16) * 16 + (i % 16);
+        }
+        int32_t h_cu[2] = {0, P}, h_kv = P, h_ss = slot, h_last = P - 1;
+        CUDA_CHECK(cudaMemcpy(d_tok, exp.token_ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mrope, exp.mrope_pos.data(), (size_t)P * 3 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vidx, exp.vision_token_positions.data(), exp.vision_token_positions.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cu, h_cu, 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kv, &h_kv, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ss, &h_ss, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_last, &h_last, 4, cudaMemcpyHostToDevice));
+
+        __nv_bfloat16* logits = model.forward_prefill(
+            d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+            1, P, P, P, max_blks, model.ctx.stream, true, nullptr, true, nullptr,
+            d_vis_emb, d_vidx, (int)exp.vision_token_positions.size(), d_mrope);
+        int32_t* d_ctx_sl = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ctx_sl, (size_t)std::max(P, 16) * 4));
+        std::vector<int32_t> h_csl(P, slot);
+        CUDA_CHECK(cudaMemcpy(d_ctx_sl, h_csl.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        draft.materialize_context_kv(model, model.ws.aux_hidden, d_pos, d_ctx_sl, P, model.ctx.stream);
+        launch_argmax(logits, d_top1, 1, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+        int32_t anchor = 0;
+        CUDA_CHECK(cudaMemcpy(&anchor, d_top1, 4, cudaMemcpyDeviceToHost));
+
+        std::vector<int32_t> spec_toks = {anchor};
+        int32_t *d_anchor = nullptr, *d_pref = nullptr, *d_dids = nullptr, *d_dpos = nullptr, *d_cands = nullptr;
+        int32_t *d_acc = nullptr, *d_comm = nullptr, *d_bonus = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+        CUDA_CHECK(cudaMalloc(&d_pref, 4));
+        CUDA_CHECK(cudaMalloc(&d_dids, 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_dpos, 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_cands, 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_acc, 4));
+        CUDA_CHECK(cudaMalloc(&d_comm, 4));
+        CUDA_CHECK(cudaMalloc(&d_bonus, 4));
+        CUDA_CHECK(cudaMalloc(&d_out, 8 * 4));
+        int32_t h_csl8[8] = {slot, slot, slot, slot, slot, slot, slot, slot};
+        CUDA_CHECK(cudaMemcpy(d_ctx_sl, h_csl8, 8 * 4, cudaMemcpyHostToDevice));
+
+        int cur_len = P;
+        int steps = 0, total_comm = 0;
+        while ((int)spec_toks.size() < max_new) {
+            int32_t h_sl8[8];
+            for (int k = 0; k < 8; ++k) h_sl8[k] = (blk_base + (cur_len + k) / 16) * 16 + ((cur_len + k) % 16);
+            int32_t kv_now = cur_len + 8;
+            CUDA_CHECK(cudaMemcpy(d_anchor, &anchor, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pref, &cur_len, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_slots, h_sl8, 8 * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kv, &kv_now, 4, cudaMemcpyHostToDevice));
+
+            draft.propose_candidates(model, d_anchor, d_pref, d_ss, nullptr, nullptr, nullptr,
+                                     d_dids, d_dpos, d_cands, 1, 8, model.ctx.stream);
+            model.forward_decode(d_cands, d_dpos, d_slots, d_bt, d_ss, d_kv,
+                                 1, 8, max_blks, std::max(2051, kv_now), false, model.ctx.stream, nullptr, true);
+            launch_argmax(model.ws.logits, d_top1, 8, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+            launch_dflash_accept_greedy(d_cands, d_top1, d_acc, d_comm, d_bonus, d_out, nullptr, 1, 8, model.ctx.stream);
+            model.commit_verify(d_ss, d_pref, d_comm, 1, 8, model.ctx.stream);
+            draft.materialize_context_kv(model, model.ws.aux_hidden, d_dpos, d_ctx_sl, 8, model.ctx.stream, d_comm, 8);
+
+            int32_t comm = 0, h_out8[8] = {};
+            CUDA_CHECK(cudaMemcpy(&comm, d_comm, 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_out8, d_out, 8 * 4, cudaMemcpyDeviceToHost));
+            for (int k = 0; k < comm && (int)spec_toks.size() < max_new; ++k) {
+                spec_toks.push_back(h_out8[k]);
+            }
+            anchor = h_out8[comm - 1];
+            cur_len += comm;
+            ++steps;
+            total_comm += comm;
+        }
+        int match = 0;
+        for (int i = 0; i < max_new; ++i) {
+            if (base_toks[i] == spec_toks[i]) ++match;
+            else {
+                printf("[vision] MISMATCH at idx=%d: base=%d vs dflash=%d\n", i, base_toks[i], spec_toks[i]);
+                break;
+            }
+        }
+        printf("[vision] Multimodal DFlash2 Parity: %d/%d %s | mean_tau=%.2f\n",
+               match, max_new, (match == max_new) ? "EXACT" : "FAIL",
+               steps > 0 ? (double)total_comm / steps : 1.0);
+        if (match != max_new) ret = 1;
+
+        cudaFree(d_ctx_sl); cudaFree(d_anchor); cudaFree(d_pref); cudaFree(d_dids);
+        cudaFree(d_dpos); cudaFree(d_cands); cudaFree(d_acc); cudaFree(d_comm);
+        cudaFree(d_bonus); cudaFree(d_out);
+        draft.destroy();
+    }
+
+    cudaFree(d_vis_emb); cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_mrope);
+    cudaFree(d_vidx); cudaFree(d_slots); cudaFree(d_bt); cudaFree(d_cu);
+    cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last); cudaFree(d_top1);
+    model.destroy();
+    return ret;
+}
+
+} // namespace
+
 int main(int argc, char** argv) {
     std::string mode = "stage1";
     std::string model_dir = "./models/Qwen3.8-27B-FP8";
@@ -4178,6 +4455,8 @@ int main(int argc, char** argv) {
     std::string out_ids;
     std::string weight_backend = "auto";
     std::string ple_offload = "auto";
+    std::string image_path;
+    std::string dump_vis_out;
     int max_new = 256;
     int block_size = 8;
     bool explicit_bs = false;
@@ -4200,6 +4479,9 @@ int main(int argc, char** argv) {
         else if (a == "--test-qwen4") mode = "test_qwen4";
         else if (a == "--test-qwen4-mtp") mode = "test_qwen4_mtp";
         else if (a == "--test-qwen4-dflash") mode = "test_qwen4_dflash";
+        else if (a == "--test-qwen4-vision") mode = "test_qwen4_vision";
+        else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
+        else if (a == "--dump-vis-out" && i + 1 < argc) dump_vis_out = argv[++i];
         else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
         else if (a == "--test-muse-glimmer") mode = "test_muse_glimmer";
         else if (a == "--test-muse-glimmer-dflash") mode = "test_muse_glimmer_dflash";
@@ -4235,6 +4517,8 @@ int main(int argc, char** argv) {
         } else if (mode == "test_qwen4_mtp") {
             int q4_bs = explicit_bs ? block_size : Qwen4Config::MTP_DEFAULT_BLOCK_SIZE;
             return run_test_qwen4_mtp(model_dir, ref_dir, ple_offload, q4_bs, max_new, use_graph);
+        } else if (mode == "test_qwen4_vision") {
+            return run_test_qwen4_vision(model_dir, draft_dir, image_path, dump_vis_out, ple_offload, max_new, explicit_draft_dir);
         } else if (mode == "test_qwen4_dflash") {
             int q4_bs = explicit_bs ? block_size : DFlash2Config::DEFAULT_BLOCK_SIZE;
             return run_test_qwen4_dflash(model_dir, draft_dir, ref_dir, ple_offload, q4_bs, max_new, draft_fp8, fp8_lm_draft, use_graph);
