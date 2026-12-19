@@ -245,6 +245,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
     add_library(amperegen_core STATIC
         cpp/loader/model_loader.cpp
         cpp/loader/inkling2_loader.cpp
+        cpp/loader/muse_glimmer_loader.cpp
         cpp/loader/qwen4_loader.cpp
         ${AMPEREGEN_WEIGHT_SOURCES}
         cpp/kernels/norms_rope.cu
@@ -256,6 +257,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/inkling2_attn.cu
         cpp/kernels/inkling2_moe.cu
         cpp/kernels/inkling2_mtp.cu
+        cpp/kernels/muse_glimmer.cu
         cpp/kernels/qwen4_hc_ple.cu
         cpp/kernels/qwen4_gdn.cu
         cpp/kernels/qwen4_qsa.cu
@@ -265,6 +267,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/model/dflash_model.cpp
         cpp/model/inkling2_model.cpp
         cpp/model/inkling2_mtp.cpp
+        cpp/model/muse_glimmer_model.cpp
         cpp/model/qwen4_model.cpp
         cpp/model/qwen4_mtp.cpp
     )
@@ -609,6 +612,17 @@ if(AMPEREGEN_BUILD_TESTS)
     target_compile_options(amperegen_core_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen_core_cpu_tests PRIVATE amperegen_safetensors GTest::gtest_main)
     gtest_discover_tests(amperegen_core_cpu_tests
+        PROPERTIES LABELS "cpu"
+    )
+
+    # CPU-only Muse Glimmer 1.5 tests (config, streaming ATEM tool/reasoning parser, minja sameas/unique/sort)
+    add_executable(amperegen_muse_glimmer_tests
+        tests/test_muse_glimmer.cpp
+    )
+    target_include_directories(amperegen_muse_glimmer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp)
+    target_compile_options(amperegen_muse_glimmer_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_link_libraries(amperegen_muse_glimmer_tests PRIVATE amperegen_tokenizer GTest::gtest_main)
+    gtest_discover_tests(amperegen_muse_glimmer_tests
         PROPERTIES LABELS "cpu"
     )
 

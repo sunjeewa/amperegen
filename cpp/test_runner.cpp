@@ -2,10 +2,12 @@
 #include "kernels/bf16_gemm.cuh"
 #include "loader/inkling2_loader.hpp"
 #include "loader/model_loader.hpp"
+#include "loader/muse_glimmer_loader.hpp"
 #include "loader/qwen4_loader.hpp"
 #include "model/dflash_model.hpp"
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
+#include "model/muse_glimmer_model.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_mtp.hpp"
@@ -3185,6 +3187,178 @@ int run_profile_qwen4_prefill(
     return 0;
 }
 
+int run_test_muse_glimmer(const std::string& model_dir, const std::string& ref_dir, int max_new, bool use_graph) {
+    printf("=== MUSE-GLIMMER-1.5 BF16 VERIFICATION & BENCHMARK ===\n");
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_muse_glimmer || !probe.ok) {
+        printf("[FAIL] Probe failed: %s\n", probe.reason.c_str());
+        return 1;
+    }
+
+    MuseGlimmerModel model;
+    model.init_context();
+    model.load_weights(model_dir);
+
+    const auto& cfg = model.weights.cfg;
+    const int V = cfg.vocab_size;
+    constexpr int KV_BLK = MuseGlimmerConfig::KV_BLOCK_SIZE;
+
+    std::vector<int32_t> prompt;
+    std::string pids_path = ref_dir + "/prompt_ids.bin";
+    {
+        std::ifstream f(pids_path, std::ios::binary);
+        if (f.good()) {
+            prompt = read_i32_file(pids_path);
+            printf("[muse_glimmer] Loaded %zu prompt tokens from %s\n", prompt.size(), pids_path.c_str());
+        } else {
+            // Default short prompt: <|begin_of_text|><|start|>user<|message|>What is 2+2?<|eot|><|start|>assistant
+            prompt = {200000, 200022, 1344, 200023, 3668, 373, 220, 30, 23, 30, 43, 200008, 200022, 140680};
+            printf("[muse_glimmer] Using built-in %zu-token prompt\n", prompt.size());
+        }
+    }
+
+    int max_chunk = std::max(2048, (int)prompt.size());
+    int max_ctx = (int)prompt.size() + max_new + 64;
+    model.init_workspace_and_pools(max_chunk, 2, 1, 1, 2ULL * 1024 * 1024 * 1024, std::max(65536, max_ctx), false);
+    cudaStream_t st = model.ctx.stream;
+
+    int max_blks = (max_ctx + KV_BLK - 1) / KV_BLK + 4;
+    std::vector<int32_t> h_pos(prompt.size()), h_slots(prompt.size()), h_bt(max_blks);
+    for (int i = 0; i < max_blks; ++i) h_bt[i] = i;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        h_pos[i] = (int)i;
+        h_slots[i] = (int)i;
+    }
+    int32_t h_cu[2] = {0, (int)prompt.size()};
+    int32_t h_kv = (int)prompt.size();
+    int32_t h_ss = 0;
+    int32_t h_last = (int)prompt.size() - 1;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kv = nullptr, *d_ss = nullptr, *d_last = nullptr, *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, std::max<size_t>(prompt.size(), 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, std::max<size_t>(prompt.size(), 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, std::max<size_t>(prompt.size(), 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 4));
+
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data(), prompt.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), prompt.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, h_slots.data(), prompt.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_kv, &h_kv, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_ss, &h_ss, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_last, &h_last, 4, cudaMemcpyHostToDevice, st));
+
+    auto t_pf0 = std::chrono::steady_clock::now();
+    model.forward_prefill(
+        d_tok, d_pos, d_slots, d_bt, d_cu, d_kv, d_ss,
+        1, (int)prompt.size(), (int)prompt.size(), max_blks,
+        d_last, model.ws.logits, st, false);
+    launch_argmax(model.ws.logits, d_top1, 1, V, st);
+    int32_t tok0 = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&tok0, d_top1, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+    printf("[muse_glimmer] Prefill %zu tok in %.2f ms (%.1f tok/s), first_tok=%d\n",
+           prompt.size(), pf_ms, (double)prompt.size() * 1000.0 / pf_ms, tok0);
+
+    // Optional PyTorch logits parity check
+    std::string ref_logits_path = ref_dir + "/logits_bf16.bin";
+    {
+        std::ifstream f(ref_logits_path, std::ios::binary);
+        if (f.good()) {
+            std::vector<__nv_bfloat16> got(V);
+            CUDA_CHECK(cudaMemcpy(got.data(), model.ws.logits, (size_t)V * 2, cudaMemcpyDeviceToHost));
+            auto ref = read_bf16_file(ref_logits_path);
+            compare_bf16("muse_prefill_logits", got, ref);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int i = 0; i < V; ++i) {
+                double a = __bfloat162float(got[i]), b = __bfloat162float(ref[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            double cos_sim = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+            printf("[muse_glimmer] Last-token logits cosine similarity vs PyTorch: %.6f\n", cos_sim);
+        }
+    }
+
+    // Greedy decode loop (with optional CUDA graph)
+    std::vector<int32_t> gen;
+    gen.push_back(tok0);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+
+    auto t_dec0 = std::chrono::steady_clock::now();
+    int32_t cur_tok = tok0;
+    for (int step = 1; step < max_new; ++step) {
+        if (cur_tok == cfg.eos_token_0 || cur_tok == cfg.eos_token_1) break;
+        int pos = (int)prompt.size() + step - 1;
+        int kv_len = pos + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &cur_tok, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kv_len, 4, cudaMemcpyHostToDevice, st));
+
+        if (use_graph) {
+            if (step == 1) {
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+                launch_argmax(model.ws.logits, d_top1, 1, V, st);
+            } else if (step == 2) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+                launch_argmax(model.ws.logits, d_top1, 1, V, st);
+                CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(graph_exec, st));
+            } else {
+                CUDA_CHECK(cudaGraphLaunch(graph_exec, st));
+            }
+        } else {
+            model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+            launch_argmax(model.ws.logits, d_top1, 1, V, st);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(&cur_tok, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        gen.push_back(cur_tok);
+    }
+    double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+    int dec_steps = std::max(0, (int)gen.size() - 1);
+    printf("[muse_glimmer] Decoded %d tokens in %.2f ms (%.2f tok/s, graph=%s)\n",
+           dec_steps, dec_ms, (dec_steps > 0 && dec_ms > 1e-6) ? ((double)dec_steps * 1000.0 / dec_ms) : 0.0,
+           use_graph ? "on" : "off");
+    printf("[muse_glimmer] Generated IDs (%zu):", gen.size());
+    for (size_t i = 0; i < std::min<size_t>(gen.size(), 32); ++i) printf(" %d", gen[i]);
+    printf("\n");
+
+    std::string ref_gen_path = ref_dir + "/gen_ids.bin";
+    {
+        std::ifstream f(ref_gen_path, std::ios::binary);
+        if (f.good()) {
+            auto ref_gen = read_i32_file(ref_gen_path);
+            size_t cmp_n = std::min(gen.size(), ref_gen.size());
+            size_t exact = 0;
+            for (size_t i = 0; i < cmp_n; ++i) {
+                if (gen[i] == ref_gen[i]) ++exact;
+                else break;
+            }
+            printf("[muse_glimmer] Greedy prefix parity vs PyTorch: %zu/%zu EXACT\n", exact, cmp_n);
+        }
+    }
+
+    if (graph_exec) cudaGraphExecDestroy(graph_exec);
+    if (graph) cudaGraphDestroy(graph);
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last); cudaFree(d_top1);
+    model.destroy();
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -3220,6 +3394,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-qwen4-mtp") mode = "test_qwen4_mtp";
         else if (a == "--test-qwen4-dflash") mode = "test_qwen4_dflash";
         else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
+        else if (a == "--test-muse-glimmer") mode = "test_muse_glimmer";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
@@ -3254,6 +3429,8 @@ int main(int argc, char** argv) {
             return run_test_qwen4_dflash(model_dir, draft_dir, ref_dir, ple_offload, q4_bs, max_new, draft_fp8, fp8_lm_draft, use_graph);
         } else if (mode == "profile_qwen4_prefill") {
             return run_profile_qwen4_prefill(model_dir, ple_offload);
+        } else if (mode == "test_muse_glimmer") {
+            return run_test_muse_glimmer(model_dir, ref_dir, max_new, use_graph);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

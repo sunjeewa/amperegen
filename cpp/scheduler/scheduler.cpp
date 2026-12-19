@@ -48,9 +48,89 @@ void Scheduler::init(const EngineConfig& config) {
     cfg = config;
     detected_gpus_ = enumerate_gpus(/*query_free_vram=*/false);
 
-    auto q4_probe = probe_qwen4_checkpoint(cfg.model_dir);
-    auto ink_probe = q4_probe.is_qwen4 ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);
-    if (q4_probe.is_qwen4) {
+    auto muse_probe = probe_muse_glimmer_checkpoint(cfg.model_dir);
+    auto q4_probe = muse_probe.is_muse_glimmer ? Qwen4ProbeResult{} : probe_qwen4_checkpoint(cfg.model_dir);
+    auto ink_probe = (muse_probe.is_muse_glimmer || q4_probe.is_qwen4)
+        ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);
+    if (muse_probe.is_muse_glimmer) {
+        if (!muse_probe.ok) {
+            throw std::runtime_error("MuseGlimmer checkpoint qualification failed: " + muse_probe.reason);
+        }
+        model_family_ = ModelFamily::MUSE_GLIMMER;
+        if (cfg.explicit_draft_dir && !cfg.draft_dir.empty()) {
+            fprintf(stderr, "[scheduler] Note: MuseGlimmer DFlash-2 assistant draft support is not wired yet; running without speculative decoding.\n");
+        }
+        cfg.enable_dflash = false;
+        cfg.block_size = 1;
+
+        muse_glimmer.init_context();
+        muse_glimmer.load_weights(cfg.model_dir);
+
+        if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
+
+        {
+            const auto& mc = muse_glimmer.weights.cfg;
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 4096) {
+                cfg.chunked_prefill_size = (free_b >= (18ULL * 1024 * 1024 * 1024)) ? 4096 : 2048;
+            }
+            if (!cfg.explicit_max_running && cfg.max_running_requests > 8) {
+                cfg.max_running_requests = (free_b >= (16ULL * 1024 * 1024 * 1024)) ? 8 : 4;
+            }
+            if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 8) {
+                cfg.prefix_cache_slots = 8;
+            }
+
+            int active_slots = cfg.max_running_requests + 2;
+            size_t swa_per_slot = (size_t)mc.num_local_layers * 2 * (size_t)mc.sliding_window * (size_t)mc.kv_dim() * 2;
+            size_t logits_per_slot = (size_t)mc.vocab_size * 2;
+            size_t bytes_per_slot = swa_per_slot + logits_per_slot;
+            int rope_max_pos_est = std::max(65536, cfg.context_length + 1024);
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 220000ULL +
+                            (size_t)rope_max_pos_est * 512ULL +
+                            (256ULL * 1024 * 1024);
+            size_t headroom_b = 1536ULL * 1024 * 1024;
+            size_t base_fixed = ws_est + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
+
+            if (!cfg.explicit_kv_pool || cfg.kv_pool_bytes == 0 || cfg.kv_pool_bytes > avail_pools) {
+                size_t max_cache_b = avail_pools / 4;
+                int fit_cache = (bytes_per_slot > 0) ? (int)(max_cache_b / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > fit_cache) cfg.prefix_cache_slots = fit_cache;
+                size_t kv_avail = (avail_pools > (size_t)cfg.prefix_cache_slots * bytes_per_slot)
+                    ? (avail_pools - (size_t)cfg.prefix_cache_slots * bytes_per_slot) : 0;
+                size_t kv_target = cfg.explicit_kv_pool ? std::min(cfg.kv_pool_bytes, kv_avail) : kv_avail;
+                kv_target = (kv_target / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                cfg.kv_pool_bytes = std::max<size_t>(kv_target, 256ULL * 1024 * 1024);
+                fprintf(stderr,
+                        "[scheduler] Auto-sized MuseGlimmer for %.1f GiB GPU: kv_pool=%.2f GiB, prefix_cache=%d, max_running=%d, chunk=%d (free=%.2f GiB)\n",
+                        total_b / 1073741824.0, cfg.kv_pool_bytes / 1073741824.0,
+                        cfg.prefix_cache_slots, cfg.max_running_requests, cfg.chunked_prefill_size, free_b / 1073741824.0);
+            } else {
+                int max_safe_cache = (avail_pools > cfg.kv_pool_bytes && bytes_per_slot > 0)
+                    ? (int)((avail_pools - cfg.kv_pool_bytes) / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > max_safe_cache) {
+                    fprintf(stderr, "[scheduler] Clamping MuseGlimmer prefix_cache_slots %d -> %d (free=%.2f GiB)\n",
+                            cfg.prefix_cache_slots, max_safe_cache, free_b / 1073741824.0);
+                    cfg.prefix_cache_slots = max_safe_cache;
+                }
+            }
+        }
+
+        int active_slots = cfg.max_running_requests + 2;
+        int max_slots = active_slots + cfg.prefix_cache_slots;
+        int rope_max_pos = std::max(65536, cfg.context_length + 1024);
+
+        muse_glimmer.init_workspace_and_pools(
+            cfg.chunked_prefill_size,
+            max_slots,
+            cfg.max_running_requests,
+            /*max_block_size=*/1,
+            cfg.kv_pool_bytes,
+            rope_max_pos,
+            /*alloc_aux_hidden=*/false);
+    } else if (q4_probe.is_qwen4) {
         if (!q4_probe.ok) {
             throw std::runtime_error("Qwen4 checkpoint qualification failed: " + q4_probe.reason);
         }
@@ -492,7 +572,9 @@ void Scheduler::stop() {
     dfree(d_cached_logits_);
     checkpoints_.clear();
 
-    if (is_qwen4()) {
+    if (is_muse_glimmer()) {
+        muse_glimmer.destroy();
+    } else if (is_qwen4()) {
         if (enable_qwen4_dflash_) draft.destroy();
         if (enable_qwen4_mtp_) qwen4_mtp.destroy();
         qwen4.destroy();
@@ -1055,7 +1137,14 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, &sslot, 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
-    if (is_qwen4()) {
+    if (is_muse_glimmer()) {
+        muse_glimmer.forward_prefill(
+            d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
+            1, chunk, chunk, max_blocks_per_seq_,
+            is_last ? d_last_idx_ : nullptr,
+            is_last ? muse_glimmer.ws.logits : nullptr,
+            st, /*capture_aux_hidden=*/false);
+    } else if (is_qwen4()) {
         int aux_lo = chunk;
         if (enable_qwen4_dflash_) {
             int win = draft.weights.spec.sliding_window;
@@ -1231,9 +1320,11 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
     }
 
     // Use Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) speculative decoding when enabled!
-    bool run_spec = is_qwen4()
-        ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
-        : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash);
+    bool run_spec = is_muse_glimmer()
+        ? false
+        : (is_qwen4()
+            ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
+            : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash));
     int q_len = run_spec ? cfg.block_size : 1;
 
     // Ensure KV blocks for q_len tokens for every request in batch
@@ -1590,7 +1681,13 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_meta_, B * 4, cudaMemcpyHostToDevice, st));
 
         auto enqueue_dec = [&]() {
-            if (is_qwen4()) {
+            if (is_muse_glimmer()) {
+                muse_glimmer.forward_decode(
+                    d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, 1, max_blocks_per_seq_, 65536,
+                    /*commit_inplace=*/true, muse_glimmer.ws.logits, st,
+                    /*capture_aux_hidden=*/false);
+            } else if (is_qwen4()) {
                 qwen4.forward_decode(
                     d_tok_, d_pos_, d_slots_, d_bt_, d_sslots_, d_kvlen_,
                     B, 1, max_blocks_per_seq_, q4_seq_hint,

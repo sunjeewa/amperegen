@@ -72,9 +72,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-cuda-graph") cfg.enable_cuda_graph = false;
         else if (a == "--no-auto-truncate") cfg.allow_auto_truncate = false;
         else if (a == "-h" || a == "--help") {
-            printf("amperegen — Bare-metal C++20/CUDA inference engine (sm_80+: Qwen4-35B-A3B-NVFP4, Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
+            printf("amperegen — Bare-metal C++20/CUDA inference engine (sm_80+: Qwen4-35B-A3B-NVFP4, Muse-Glimmer-1.5-30B, Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
                    "Options:\n"
-                   "  --model-path PATH           Target checkpoint (auto-detects Qwen4, Inkling-2-Mini, or Qwen3.8; default: %s)\n"
+                   "  --model-path PATH           Target checkpoint (auto-detects Muse-Glimmer-1.5, Qwen4, Inkling-2-Mini, or Qwen3.8; default: %s)\n"
                    "  --draft-path PATH           DFlash2 draft checkpoint (Qwen3.8 default: %s; optional for Qwen4 to use DFlash2 instead of MTP)\n"
                    "  --served-model-name NAME    Model name in API (default: basename of --model-path)\n"
                    "  --weight-backend ID         Curated Qwen3.8 weight plugin: auto | %s (default: auto)\n"

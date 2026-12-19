@@ -1361,7 +1361,7 @@ static bool in(const Value & value, const Value & container) {
 
 class BinaryOpExpr : public Expression {
 public:
-    enum class Op { StrConcat, Add, Sub, Mul, MulMul, Div, DivDiv, Mod, Eq, Ne, Lt, Gt, Le, Ge, And, Or, In, NotIn, Is, IsNot };
+    enum class Op { StrConcat, Add, Sub, Mul, MulMul, Div, DivDiv, Mod, Eq, Ne, Lt, Gt, Le, Ge, And, Or, In, NotIn, Is, IsNot, IsSameAs, IsNotSameAs };
 private:
     std::shared_ptr<Expression> left;
     std::shared_ptr<Expression> right;
@@ -1399,6 +1399,17 @@ public:
             auto value = eval();
             return Value(op == Op::Is ? value : !value);
           }
+          if (op == Op::IsSameAs || op == Op::IsNotSameAs) {
+            auto r = right->evaluate(context);
+            bool same = false;
+            if (l.is_null() && r.is_null()) same = true;
+            else if (l.is_boolean() && r.is_boolean()) same = (l.get<bool>() == r.get<bool>());
+            else if (l.is_number_integer() && r.is_number_integer()) same = (l.get<int64_t>() == r.get<int64_t>());
+            else if (l.is_number_float() && r.is_number_float()) same = (l.get<double>() == r.get<double>());
+            else if (l.is_string() && r.is_string()) same = (l.get<std::string>() == r.get<std::string>());
+            else if (!l.is_boolean() && !r.is_boolean() && !l.is_null() && !r.is_null()) same = (l == r);
+            return Value(op == Op::IsSameAs ? same : !same);
+          }
 
           if (op == Op::And) {
             if (!l.to_bool()) return Value(false);
@@ -1431,7 +1442,7 @@ public:
           throw std::runtime_error("Unknown binary operator");
         };
 
-        if (l.is_callable()) {
+        if (l.is_callable() && op != Op::Is && op != Op::IsNot) {
           return Value::callable([l, do_eval](const std::shared_ptr<Context> & context, ArgumentsValue & args) {
             auto ll = l.call(context, args);
             return do_eval(ll); //args[0].second);
@@ -2013,6 +2024,22 @@ private:
 
               auto identifier = parseIdentifier();
               if (!identifier) throw std::runtime_error("Expected identifier after 'is' keyword");
+
+              if (identifier->get_name() == "sameas") {
+                std::shared_ptr<Expression> rhs;
+                if (!consumeToken("(").empty()) {
+                  rhs = parseExpression();
+                  if (!rhs) throw std::runtime_error("Expected expression inside sameas(...)");
+                  if (consumeToken(")").empty()) throw std::runtime_error("Expected ')' after sameas(...)");
+                } else {
+                  rhs = parseStringConcat();
+                  if (!rhs) throw std::runtime_error("Expected expression after 'sameas'");
+                }
+                return std::make_shared<BinaryOpExpr>(
+                    left->location,
+                    std::move(left), std::move(rhs),
+                    negated ? BinaryOpExpr::Op::IsNotSameAs : BinaryOpExpr::Op::IsSameAs);
+              }
 
               return std::make_shared<BinaryOpExpr>(
                   left->location,
@@ -3031,18 +3058,46 @@ inline std::shared_ptr<Context> Context::builtins() {
   globals.set("in", simple_function("in", { "item", "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       return in(args.at("item"), args.at("items"));
   }));
-  globals.set("unique", simple_function("unique", { "items" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+  globals.set("unique", simple_function("unique", { "items", "case_sensitive" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
       auto & items = args.at("items");
       if (!items.is_array()) throw std::runtime_error("object is not iterable");
+      bool case_sensitive = args.get<bool>("case_sensitive", false);
       std::unordered_set<Value> seen;
       auto result = Value::array();
       for (size_t i = 0, n = items.size(); i < n; i++) {
-        auto pair = seen.insert(items.at(i));
+        const auto & item = items.at(i);
+        Value key = item;
+        if (!case_sensitive && item.is_string()) {
+          std::string s = item.get<std::string>();
+          for (char & c : s) c = (char)std::tolower((unsigned char)c);
+          key = Value(std::move(s));
+        }
+        auto pair = seen.insert(key);
         if (pair.second) {
-          result.push_back(items.at(i));
+          result.push_back(item);
         }
       }
       return result;
+  }));
+  globals.set("replace", simple_function("replace", { "s", "old", "new", "count" }, [](const std::shared_ptr<Context> &, Value & args) -> Value {
+      std::string str = args.at("s").to_str();
+      std::string old_s = args.at("old").to_str();
+      std::string new_s = args.at("new").to_str();
+      int64_t count = args.contains("count") ? args.at("count").to_int() : -1;
+      if (old_s.empty()) return str;
+      std::string out;
+      size_t pos = 0;
+      int64_t replaced = 0;
+      while (count < 0 || replaced < count) {
+        size_t found = str.find(old_s, pos);
+        if (found == std::string::npos) break;
+        out.append(str, pos, found - pos);
+        out.append(new_s);
+        pos = found + old_s.size();
+        ++replaced;
+      }
+      out.append(str, pos, std::string::npos);
+      return out;
   }));
   auto make_filter = [](const Value & filter, Value & extra_args) -> Value {
     return simple_function("", { "value" }, [=](const std::shared_ptr<Context> & context, Value & args) {
