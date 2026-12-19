@@ -53,6 +53,15 @@ int main(int argc, char** argv) {
                 cfg.dense_fp8 = "on";
             }
         }
+        else if (a == "--vision") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.vision_mode = argv[++i];
+            } else {
+                cfg.vision_mode = "on";
+            }
+        }
+        else if (a == "--no-vision") cfg.vision_mode = "off";
+        else if (a == "--vision-max-pixels" && i + 1 < argc) cfg.vision_max_pixels = atoi(argv[++i]);
         else if (a == "--kv-pool-gb" && i + 1 < argc) {
             std::string v = argv[++i];
             if (v == "auto" || atof(v.c_str()) <= 0.0) {
@@ -81,6 +90,9 @@ int main(int argc, char** argv) {
                    "  --ple-offload MODE          Qwen4 PLE n-gram table placement: auto | gpu | cpu (default: auto; GPU on >=56GB, pinned host on <56GB)\n"
                    "  --embed-offload MODE        Qwen4 embed_tokens placement: auto | gpu | cpu (default: auto; GPU on >=28GB, pinned host on <28GB)\n"
                    "  --dense-fp8 [MODE]          Qwen4 load-time FP8 E4M3 dense linears: auto | on | full | off (default: auto = on for <28GB GPUs)\n"
+                   "  --vision [MODE]             Qwen4 ViT vision encoder (~0.89 GB): auto | on | off (default: auto = on on >=26GB GPUs)\n"
+                   "  --no-vision                 Disable Qwen4 vision encoder\n"
+                   "  --vision-max-pixels N       Max resized pixels per image (default: 4194304 = 2048x2048)\n"
                    "  --list-weight-backends      List compiled curated weight plugins and exit\n"
                    "  --list-gpus                 List identified CUDA GPUs and exit\n"
                    "  --host HOST --port PORT     Bind address (default: 0.0.0.0:8000)\n"

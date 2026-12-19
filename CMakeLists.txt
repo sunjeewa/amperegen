@@ -176,6 +176,18 @@ target_include_directories(amperegen_safetensors PUBLIC
 target_compile_options(amperegen_safetensors PRIVATE ${AMPEREGEN_CXX_FLAGS})
 target_link_libraries(amperegen_safetensors PUBLIC Threads::Threads)
 
+# CPU-only Qwen4 image preprocessor, base64/data-URI decoder, and M-RoPE position builder
+add_library(amperegen_vision_cpu STATIC
+    cpp/vision/qwen4_image_processor.cpp
+)
+target_include_directories(amperegen_vision_cpu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpp
+)
+target_include_directories(amperegen_vision_cpu SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_compile_options(amperegen_vision_cpu PRIVATE ${AMPEREGEN_CXX_FLAGS})
+
 if(NOT AMPEREGEN_CPU_ONLY)
     find_package(CUDAToolkit REQUIRED)
 
@@ -260,6 +272,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/qwen4_gdn.cu
         cpp/kernels/qwen4_qsa.cu
         cpp/kernels/qwen4_moe.cu
+        cpp/kernels/qwen4_vision.cu
         cpp/kernels/sampling.cu
         cpp/model/qwen35_model.cpp
         cpp/model/dflash_model.cpp
@@ -267,6 +280,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/model/inkling2_mtp.cpp
         cpp/model/qwen4_model.cpp
         cpp/model/qwen4_mtp.cpp
+        cpp/model/qwen4_vision.cpp
     )
 
     target_compile_definitions(amperegen_core PUBLIC
@@ -286,6 +300,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         if(WIN32)
             target_link_libraries(amperegen_core PUBLIC
                 amperegen_safetensors
+                amperegen_vision_cpu
                 CUDA::cudart_static
                 CUDA::cublas
                 CUDA::cublasLt
@@ -294,6 +309,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         else()
             target_link_libraries(amperegen_core PUBLIC
                 amperegen_safetensors
+                amperegen_vision_cpu
                 CUDA::cudart_static
                 CUDA::cublas
                 CUDA::cublasLt
@@ -305,6 +321,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
     else()
         target_link_libraries(amperegen_core PUBLIC
             amperegen_safetensors
+            amperegen_vision_cpu
             CUDA::cudart
             CUDA::cublas
             CUDA::cublasLt
@@ -609,6 +626,16 @@ if(AMPEREGEN_BUILD_TESTS)
     target_compile_options(amperegen_core_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen_core_cpu_tests PRIVATE amperegen_safetensors GTest::gtest_main)
     gtest_discover_tests(amperegen_core_cpu_tests
+        PROPERTIES LABELS "cpu"
+    )
+
+    # CPU-only Qwen4 vision preprocessing, base64/PNG decoding, grid interpolation & 3D M-RoPE unit tests
+    add_executable(amperegen_vision_cpu_tests
+        tests/test_qwen4_vision.cpp
+    )
+    target_compile_options(amperegen_vision_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_link_libraries(amperegen_vision_cpu_tests PRIVATE amperegen_vision_cpu GTest::gtest_main)
+    gtest_discover_tests(amperegen_vision_cpu_tests
         PROPERTIES LABELS "cpu"
     )
 

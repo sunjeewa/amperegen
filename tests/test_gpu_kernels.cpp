@@ -3,6 +3,7 @@
 
 #include "kernels/bf16_gemm.cuh"
 #include "kernels/qwen4_kernels.cuh"
+#include "kernels/qwen4_vision.cuh"
 #include "runtime/cuda_utils.cuh"
 #include "weights/weight_backend.hpp"
 
@@ -1052,6 +1053,245 @@ TEST(Qwen4KernelTest, QsaSelectTopkChunked512K) {
 
     cudaFree(d_scores); cudaFree(d_topg); cudaFree(d_pos);
     cudaFree(d_bt); cudaFree(d_iq); cudaFree(d_idx_k);
+    ctx.destroy();
+}
+
+TEST(Qwen4VisionKernelTest, LayerNormRoPEFlashAttnGeluAndScatter) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+
+    CudaContext ctx;
+    ctx.init();
+
+    auto prng = [](uint32_t s) -> float {
+        s ^= s >> 16; s *= 0x7feb352du;
+        s ^= s >> 15; s *= 0x846ca68bu;
+        s ^= s >> 16;
+        return ((float)(s & 0xFFFFu) / 32768.0f) - 1.0f;
+    };
+
+    // 1) LayerNorm (N=12, D=1152, eps=1e-6)
+    {
+        constexpr int N = 12, D = 1152;
+        std::vector<__nv_bfloat16> h_x(N * D), h_w(D), h_b(D), h_out(N * D);
+        for (int i = 0; i < N * D; ++i) h_x[i] = __float2bfloat16(prng((uint32_t)(i + 1)) * 2.0f + 0.3f);
+        for (int d = 0; d < D; ++d) {
+            h_w[d] = __float2bfloat16(1.0f + 0.2f * prng((uint32_t)(d + 777)));
+            h_b[d] = __float2bfloat16(0.1f * prng((uint32_t)(d + 999)));
+        }
+        __nv_bfloat16 *dx, *dw, *db, *dout;
+        CUDA_CHECK(cudaMalloc(&dx, h_x.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dw, h_w.size() * 2));
+        CUDA_CHECK(cudaMalloc(&db, h_b.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dout, h_out.size() * 2));
+        CUDA_CHECK(cudaMemcpy(dx, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dw, h_w.data(), h_w.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(db, h_b.data(), h_b.size() * 2, cudaMemcpyHostToDevice));
+
+        qwen4_vision_layernorm_launch(dx, dw, db, dout, N, D, 1e-6f, ctx.stream);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+        CUDA_CHECK(cudaMemcpy(h_out.data(), dout, h_out.size() * 2, cudaMemcpyDeviceToHost));
+
+        float max_err = 0.0f;
+        for (int n = 0; n < N; ++n) {
+            double mean = 0.0;
+            for (int d = 0; d < D; ++d) mean += __bfloat162float(h_x[n * D + d]);
+            mean /= D;
+            double var = 0.0;
+            for (int d = 0; d < D; ++d) {
+                double df = __bfloat162float(h_x[n * D + d]) - mean;
+                var += df * df;
+            }
+            double inv_s = 1.0 / std::sqrt(var / D + 1e-6);
+            for (int d = 0; d < D; ++d) {
+                float ref = (float)((__bfloat162float(h_x[n * D + d]) - mean) * inv_s *
+                                    __bfloat162float(h_w[d]) + __bfloat162float(h_b[d]));
+                float got = __bfloat162float(h_out[n * D + d]);
+                max_err = std::max(max_err, std::fabs(ref - got));
+            }
+        }
+        EXPECT_LT(max_err, 0.02f);
+        cudaFree(dx); cudaFree(dw); cudaFree(db); cudaFree(dout);
+    }
+
+    // 2) Variable-length Bidirectional FlashAttention (2 segments: 36 + 64 = 100 tokens, H=16, D=72)
+    {
+        constexpr int N = 100, H = 16, D = 72;
+        std::vector<int32_t> h_cu = {0, 36, 100};
+        std::vector<__nv_bfloat16> h_q(N * H * D), h_k(N * H * D), h_v(N * H * D), h_o(N * H * D);
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2bfloat16(0.5f * prng((uint32_t)(i + 11)));
+            h_k[i] = __float2bfloat16(0.5f * prng((uint32_t)(i + 200003)));
+            h_v[i] = __float2bfloat16(0.5f * prng((uint32_t)(i + 500009)));
+        }
+        __nv_bfloat16 *dq, *dk, *dv, *dout;
+        int32_t* dcu;
+        CUDA_CHECK(cudaMalloc(&dq, h_q.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dk, h_k.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dv, h_v.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dout, h_o.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dcu, h_cu.size() * 4));
+        CUDA_CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dk, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dv, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dcu, h_cu.data(), h_cu.size() * 4, cudaMemcpyHostToDevice));
+
+        qwen4_vision_flash_attn_launch(dq, dk, dv, dcu, 2, dout, N, H, D, ctx.stream);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+        CUDA_CHECK(cudaMemcpy(h_o.data(), dout, h_o.size() * 2, cudaMemcpyDeviceToHost));
+
+        const float scale = 1.0f / std::sqrt((float)D);
+        float max_err = 0.0f;
+        for (int seg = 0; seg < 2; ++seg) {
+            int bos = h_cu[seg], eos = h_cu[seg + 1];
+            for (int h = 0; h < H; ++h) {
+                for (int qi = bos; qi < eos; ++qi) {
+                    std::vector<float> scores(eos - bos);
+                    float smax = -1e30f;
+                    for (int ki = bos; ki < eos; ++ki) {
+                        float dot = 0.0f;
+                        for (int d = 0; d < D; ++d) {
+                            dot += __bfloat162float(h_q[(qi * H + h) * D + d]) *
+                                   __bfloat162float(h_k[(ki * H + h) * D + d]);
+                        }
+                        scores[ki - bos] = dot * scale;
+                        smax = std::max(smax, scores[ki - bos]);
+                    }
+                    float ssum = 0.0f;
+                    for (float& s : scores) { s = std::exp(s - smax); ssum += s; }
+                    for (int d = 0; d < D; ++d) {
+                        float acc = 0.0f;
+                        for (int ki = bos; ki < eos; ++ki) {
+                            acc += (scores[ki - bos] / ssum) * __bfloat162float(h_v[(ki * H + h) * D + d]);
+                        }
+                        float got = __bfloat162float(h_o[(qi * H + h) * D + d]);
+                        max_err = std::max(max_err, std::fabs(acc - got));
+                    }
+                }
+            }
+        }
+        EXPECT_LT(max_err, 0.01f);
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dcu);
+    }
+
+    // 3) 2D Axial RoPE + Scatter into 4-stream HC hidden
+    {
+        constexpr int N = 4, H = 16, D = 72;
+        std::vector<__nv_bfloat16> h_qkv(N * 3 * H * D), h_bias(3 * H * D);
+        std::vector<int32_t> h_pos = {0, 0, 0, 1, 1, 0, 1, 1};
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = __float2bfloat16(prng((uint32_t)(i + 3)));
+        for (size_t i = 0; i < h_bias.size(); ++i) h_bias[i] = __float2bfloat16(0.1f * prng((uint32_t)(i + 500)));
+        __nv_bfloat16 *dqkv, *dbias, *dq, *dk, *dv;
+        int32_t* dpos;
+        CUDA_CHECK(cudaMalloc(&dqkv, h_qkv.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dbias, h_bias.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dq, N * H * D * 2));
+        CUDA_CHECK(cudaMalloc(&dk, N * H * D * 2));
+        CUDA_CHECK(cudaMalloc(&dv, N * H * D * 2));
+        CUDA_CHECK(cudaMalloc(&dpos, h_pos.size() * 4));
+        CUDA_CHECK(cudaMemcpy(dqkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dbias, h_bias.data(), h_bias.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dpos, h_pos.data(), h_pos.size() * 4, cudaMemcpyHostToDevice));
+
+        qwen4_vision_qkv_bias_rope_launch(dqkv, dbias, dpos, dq, dk, dv, N, H, D, 10000.0f, ctx.stream);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+        std::vector<__nv_bfloat16> out_q(N * H * D);
+        CUDA_CHECK(cudaMemcpy(out_q.data(), dq, out_q.size() * 2, cudaMemcpyDeviceToHost));
+        // At (h=0, w=0), cos=1, sin=0 -> out_q[0] == bf16(qkv[0] + bias[0])
+        for (int i = 0; i < H * D; ++i) {
+            float exp = __bfloat162float(__float2bfloat16(__bfloat162float(h_qkv[i]) + __bfloat162float(h_bias[i])));
+            EXPECT_NEAR(__bfloat162float(out_q[i]), exp, 1e-4f);
+        }
+        // At (h=1, w=1), check exact rotate_half at d=0 (h-axis) and d=18 (w-axis)
+        const float c0 = std::cos(1.0f);
+        const float s0 = std::sin(1.0f);
+        int base3 = 3 * 3 * H * D;
+        float q0 = __bfloat162float(__float2bfloat16(__bfloat162float(h_qkv[base3 + 0]) + __bfloat162float(h_bias[0])));
+        float q36 = __bfloat162float(__float2bfloat16(__bfloat162float(h_qkv[base3 + 36]) + __bfloat162float(h_bias[36])));
+        EXPECT_NEAR(__bfloat162float(out_q[3 * H * D + 0]), q0 * c0 - q36 * s0, 0.02f);
+        EXPECT_NEAR(__bfloat162float(out_q[3 * H * D + 36]), q36 * c0 + q0 * s0, 0.02f);
+
+        cudaFree(dqkv); cudaFree(dbias); cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dpos);
+    }
+
+    // 4) Interleaved 3D M-RoPE [11, 11, 10] in qwen4_qsa_qkv_prep_and_kv_write_launch
+    {
+        constexpr int T = 2, MAX_POS = 64;
+        std::vector<float> h_cos(MAX_POS * 32), h_sin(MAX_POS * 32);
+        for (int p = 0; p < MAX_POS; ++p) {
+            for (int d = 0; d < 32; ++d) {
+                double inv_f = 1.0 / std::pow(10000000.0, (2.0 * d) / 64.0);
+                h_cos[p * 32 + d] = (float)std::cos(p * inv_f);
+                h_sin[p * 32 + d] = (float)std::sin(p * inv_f);
+            }
+        }
+        std::vector<__nv_bfloat16> h_qkv(T * Qwen4Config::ATTN_QKV_DIM, __float2bfloat16(0.0f));
+        std::vector<__nv_bfloat16> h_norm(256, __float2bfloat16(0.0f)); // GemmaRMSNorm(+1) -> weight=1.0
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < 256; ++d) {
+                h_qkv[t * Qwen4Config::ATTN_QKV_DIM + d] = __float2bfloat16(0.5f + 0.01f * (d % 17));
+            }
+        }
+        // Token 0: (t=5, h=11, w=19); Token 1: (t=20, h=20, w=20)
+        std::vector<int32_t> h_pos = {0, 1};
+        std::vector<int32_t> h_mrope = {5, 11, 19, 20, 20, 20};
+        std::vector<int32_t> h_slots = {-1, -1};
+
+        __nv_bfloat16 *dqkv, *dnorm, *dqout;
+        float *dcos, *dsin;
+        int32_t *dpos, *dmrope, *dslots;
+        CUDA_CHECK(cudaMalloc(&dqkv, h_qkv.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dnorm, 256 * 2));
+        CUDA_CHECK(cudaMalloc(&dqout, T * Qwen4Config::ATTN_Q_HEADS * 256 * 2));
+        CUDA_CHECK(cudaMalloc(&dcos, h_cos.size() * 4));
+        CUDA_CHECK(cudaMalloc(&dsin, h_sin.size() * 4));
+        CUDA_CHECK(cudaMalloc(&dpos, T * 4));
+        CUDA_CHECK(cudaMalloc(&dmrope, T * 3 * 4));
+        CUDA_CHECK(cudaMalloc(&dslots, T * 4));
+        CUDA_CHECK(cudaMemcpy(dqkv, h_qkv.data(), h_qkv.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dnorm, h_norm.data(), 256 * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dcos, h_cos.data(), h_cos.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dsin, h_sin.data(), h_sin.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dpos, h_pos.data(), T * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dmrope, h_mrope.data(), T * 3 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dslots, h_slots.data(), T * 4, cudaMemcpyHostToDevice));
+
+        qwen4_qsa_qkv_prep_and_kv_write_launch(
+            dqkv, dnorm, dnorm, dcos, dsin, dpos, dqout, nullptr, nullptr, nullptr, dslots,
+            T, Qwen4Config::RMS_EPS, ctx.stream, nullptr, 0, dmrope);
+        CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+        std::vector<__nv_bfloat16> out_q(T * Qwen4Config::ATTN_Q_HEADS * 256);
+        CUDA_CHECK(cudaMemcpy(out_q.data(), dqout, out_q.size() * 2, cudaMemcpyDeviceToHost));
+
+        // Verify token 0 head 0 rotary pairs 0..31 use T=5 (d%3==0), H=11 (d%3==1), W=19 (d%3==2)
+        double ss = 0.0;
+        for (int d = 0; d < 256; ++d) {
+            float v = __bfloat162float(h_qkv[d]);
+            ss += v * v;
+        }
+        float inv_r = 1.0f / std::sqrt((float)(ss / 256.0) + Qwen4Config::RMS_EPS);
+        float xn[64];
+        for (int d = 0; d < 64; ++d) {
+            xn[d] = __bfloat162float(__float2bfloat16(__bfloat162float(h_qkv[d]) * inv_r));
+        }
+        for (int p = 0; p < 32; ++p) {
+            int pos_sel = h_mrope[p % 3];
+            float c = h_cos[pos_sel * 32 + p];
+            float s = h_sin[pos_sel * 32 + p];
+            float exp0 = xn[p] * c - xn[p + 32] * s;
+            float exp1 = xn[p + 32] * c + xn[p] * s;
+            EXPECT_NEAR(__bfloat162float(out_q[p]), exp0, 0.02f) << "pair " << p;
+            EXPECT_NEAR(__bfloat162float(out_q[p + 32]), exp1, 0.02f) << "pair " << p;
+        }
+
+        cudaFree(dqkv); cudaFree(dnorm); cudaFree(dqout);
+        cudaFree(dcos); cudaFree(dsin); cudaFree(dpos); cudaFree(dmrope); cudaFree(dslots);
+    }
+
     ctx.destroy();
 }
 

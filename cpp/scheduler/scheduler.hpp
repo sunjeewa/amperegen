@@ -5,6 +5,8 @@
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_mtp.hpp"
+#include "model/qwen4_vision.hpp"
+#include "vision/qwen4_image_processor.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -44,6 +46,15 @@ struct Request {
     std::vector<int32_t> committed_tokens; // exact tokens [0..seq_len-1] committed into KV/GDN/DFlash2
     int sys_prefix_len = 0;                // optional system-prompt+tools boundary for shared-system caching
     SamplingParams sampling;
+
+    // Optional Qwen4 multimodal vision inputs (empty for text-only requests)
+    std::vector<ProcessedImage> images;
+    std::vector<int32_t> mrope_pos;              // [prompt_ids.size() * 3] = (t, h, w) per prompt token
+    std::vector<int32_t> vision_token_positions; // sorted prompt indices matching ViT embeddings 1-to-1
+    int32_t mrope_delta = 0;
+    __nv_bfloat16* d_vis_embeds = nullptr;       // GPU [num_vis_embeds, 2048], freed once prefill finishes
+    int num_vis_embeds = 0;
+    bool has_vision() const { return !vision_token_positions.empty(); }
 
     // Runtime state (owned by scheduler thread once admitted)
     int state_slot = -1;
@@ -110,6 +121,8 @@ struct EngineConfig {
     std::string ple_offload = "auto";    // Qwen4 PLE table placement: "auto", "gpu", "cpu"
     std::string embed_offload = "auto";  // Qwen4 embed_tokens placement: "auto" (cpu on <28GB), "gpu", "cpu"
     std::string dense_fp8 = "auto";      // Qwen4 load-time FP8 dense linears: "auto" (on on <28GB), "on", "off"
+    std::string vision_mode = "auto";    // Qwen4 ViT vision encoder: "auto" (on if >=26 GiB GPU), "on", "off"
+    int vision_max_pixels = 4194304;     // Qwen4 max pixels per image (default 2048x2048 = 4096 visual tokens)
     int context_length = 200000;
     bool allow_auto_truncate = true;
     int max_running_requests = 16;
@@ -182,6 +195,7 @@ public:
     Inkling2MTPModel inkling2_mtp;
     Qwen4Model qwen4;
     Qwen4MTPModel qwen4_mtp;
+    Qwen4VisionModel qwen4_vision;
 
     void init(const EngineConfig& config);
     void start();
@@ -190,6 +204,7 @@ public:
     ModelFamily model_family() const { return model_family_; }
     bool is_inkling2() const { return model_family_ == ModelFamily::INKLING2_LOOP; }
     bool is_qwen4() const { return model_family_ == ModelFamily::QWEN4_MOE; }
+    bool vision_enabled() const { return is_qwen4() && qwen4_vision.loaded(); }
     const char* model_family_name() const {
         if (is_qwen4()) return "qwen4_moe";
         if (is_inkling2()) return "inkling2_loop";
@@ -211,7 +226,7 @@ public:
             size_t spec_w = enable_qwen4_dflash_
                 ? draft.total_weight_bytes()
                 : (enable_qwen4_mtp_ ? (qwen4_mtp.weights.arena.used() + qwen4_mtp.draft_lm_arena.used()) : 0);
-            return qwen4.weights.vram_bytes() + spec_w;
+            return qwen4.weights.vram_bytes() + spec_w + qwen4_vision.vram_bytes();
         }
         if (is_inkling2()) {
             return inkling2.weights.arena.used() + (enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0);
@@ -255,8 +270,15 @@ public:
     }
     const std::vector<GpuDeviceInfo>& detected_gpus() const { return detected_gpus_; }
 
-    // Submit a new request
-    std::shared_ptr<Request> submit(std::vector<int32_t> prompt_ids, const SamplingParams& sp, int sys_prefix_len = 0);
+    // Submit a new request (optional multimodal vision fields for Qwen4)
+    std::shared_ptr<Request> submit(
+        std::vector<int32_t> prompt_ids,
+        const SamplingParams& sp,
+        int sys_prefix_len = 0,
+        std::vector<ProcessedImage> images = {},
+        std::vector<int32_t> mrope_pos = {},
+        std::vector<int32_t> vision_token_positions = {},
+        int32_t mrope_delta = 0);
 
 private:
     ModelFamily model_family_ = ModelFamily::QWEN35;
@@ -342,6 +364,8 @@ private:
 
     int32_t* d_tok_ = nullptr;
     int32_t* d_pos_ = nullptr;
+    int32_t* d_mrope_pos_ = nullptr;
+    int32_t* d_vis_idx_ = nullptr;
     int32_t* d_slots_ = nullptr;
     int32_t* d_bt_ = nullptr;
     int32_t* d_cu_ = nullptr;

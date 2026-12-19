@@ -467,7 +467,11 @@ void qwen4_qsa_qkv_prep_and_kv_write_launch(
     float eps,
     cudaStream_t stream,
     const int32_t* commit_lens_minus1 = nullptr, // optional [B] mask for MTP verify commit
-    int q_len_for_mask = 0);
+    int q_len_for_mask = 0,
+    const int32_t* mrope_pos = nullptr,          // optional [T, 3] (t, h, w) for multimodal prefill
+    const int32_t* state_slots = nullptr,        // optional [B] for decode/verify mrope_delta lookup
+    const int32_t* slot_mrope_delta = nullptr,   // optional [max_slots] scalar offset for decode/verify
+    int q_len_for_slot = 1);
 
 // Indexer Q prep (GemmaRMSNorm(+1) + partial RoPE 64/128):
 // Reads iq from iqk[:, 0..511] (stride 640) -> writes iq_out [T, 4, 128] BF16.
@@ -480,7 +484,11 @@ void qwen4_qsa_indexer_q_prep_launch(
     __nv_bfloat16* iq_out,            // [T, 4, 128]
     int T,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* mrope_pos = nullptr,
+    const int32_t* state_slots = nullptr,
+    const int32_t* slot_mrope_delta = nullptr,
+    int q_len_for_slot = 1);
 
 // Indexer K update (prefill / extend, varlen B seqs):
 // Reads ik_raw from iqk[:, 512..639] (stride 640).
@@ -502,7 +510,9 @@ void qwen4_qsa_indexer_k_prefill_launch(
     int max_q_len,
     int max_blocks_per_seq,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* mrope_pos = nullptr,          // optional [total_T, 3]
+    int32_t* qsa_tail_mrope_pos = nullptr);      // optional [num_slots, 3] (per QSA layer)
 
 // Indexer K update (decode / spec-verify: B x q_len tokens):
 // If commit_inplace == true: updates index_k_tail[slot] directly.
@@ -526,7 +536,9 @@ void qwen4_qsa_indexer_k_decode_verify_launch(
     float eps,
     cudaStream_t stream,
     const int32_t* active_lens = nullptr, // optional [B]: actual tokens to commit per seq (<= q_len)
-    const int32_t* prefix_lens_before = nullptr); // required if active_lens != nullptr
+    const int32_t* prefix_lens_before = nullptr, // required if active_lens != nullptr
+    const int32_t* slot_mrope_delta = nullptr,   // optional [num_slots]
+    int32_t* qsa_tail_mrope_pos = nullptr);      // optional [num_slots, 3] (per QSA layer)
 
 // Single-launch commit of index_k_tail across all 10 QSA layers after spec verify accept!
 void qwen4_qsa_indexer_commit_tail_launch(
@@ -537,7 +549,8 @@ void qwen4_qsa_indexer_commit_tail_launch(
     const int32_t* commit_lens,                // [B] accepted count in [1..q_len]
     int B,
     int q_len,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t* const* qsa_tail_mrope_pos_ptrs = nullptr); // optional device array [10] of [num_slots, 3]
 
 // QSA Top-512 Group Scorer + Selector:
 // For each query token `q_idx` with `q_pos` (`comp_g = (q_pos + 1) / 4`):

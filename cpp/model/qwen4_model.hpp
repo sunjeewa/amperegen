@@ -31,6 +31,13 @@ struct Qwen4StatePools {
     // 10 QSA layers per-slot incomplete group-4 tail: [max_state_slots, 3, 128] BF16
     __nv_bfloat16* qsa_index_k_tail[Qwen4Config::NUM_QSA_LAYERS] = {};
 
+    // Multimodal 3D M-RoPE per-slot state (zeroed/disabled for text-only requests):
+    //   slot_mrope_delta:   [max_state_slots] int32 (scalar offset added during decode/verify)
+    //   qsa_tail_mrope_pos: [max_state_slots, 3] int32 per QSA layer (first token (t,h,w) of open tail group, -1 = scalar)
+    int32_t* slot_mrope_delta = nullptr;
+    int32_t* qsa_tail_mrope_pos[Qwen4Config::NUM_QSA_LAYERS] = {};
+    int32_t** d_qsa_tail_mrope_ptrs = nullptr;
+
     // PLE per-slot state (layer 1):
     //   ple_tok_hist:   [max_state_slots, 2] int32 (init [EOS, EOS])
     //   ple_conv_state: [max_state_slots, 9, 8192] BF16 (init 0)
@@ -219,6 +226,7 @@ public:
     void reset_state_slot(int slot, cudaStream_t stream);
     void copy_state_slot(int dst_slot, int src_slot, cudaStream_t stream);
     void copy_kv_block(int dst_block, int src_block, cudaStream_t stream);
+    void set_slot_mrope_delta(int slot, int32_t delta, cudaStream_t stream);
 
     // Prefill / Extend forward pass.
     // Returns logits [B, VOCAB] (or nullptr if compute_logits == false).
@@ -243,7 +251,11 @@ public:
         bool compute_logits = true,
         const Qwen4DebugCallback* debug = nullptr,
         bool capture_aux_hidden = false,
-        Qwen4ProfileStats* prof = nullptr);
+        Qwen4ProfileStats* prof = nullptr,
+        const __nv_bfloat16* d_vision_embeds = nullptr,
+        const int32_t* d_vision_indices = nullptr,
+        int num_vision_in_chunk = 0,
+        const int32_t* d_mrope_pos = nullptr);
 
     // Decode (q_len=1, commit_inplace=true) or Speculative Verify (q_len=2..8, commit_inplace=false).
     // Returns logits [B * q_len, VOCAB].

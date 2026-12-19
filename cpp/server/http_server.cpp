@@ -319,6 +319,11 @@ void HttpServer::handle_client(SocketFd fd) {
             size_t val_end = lower_hdr.find("\r\n", val_start);
             content_len = (size_t)std::stoull(lower_hdr.substr(val_start, val_end - val_start));
         }
+        if (content_len > 128ULL * 1024 * 1024) {
+            send_json_error(fd, 413, "Payload Too Large", "Request body exceeds 128 MiB limit");
+            return;
+        }
+        if (content_len > body.size()) body.reserve(content_len);
         while (body.size() < content_len) {
             intptr_t n = sock_recv(fd, buf, sizeof(buf));
             if (n <= 0) return;
@@ -522,6 +527,7 @@ void HttpServer::handle_server_info(SocketFd fd) {
     resp["speculative_num_draft_tokens"] = (sched_.spec_algorithm_name() != "NONE") ? sched_.cfg.block_size : 0;
     resp["weight_backend"] = sched_.weight_backend_id();
     resp["weight_quant"] = sched_.weight_quant_desc();
+    resp["vision"] = sched_.vision_enabled();
     resp["tokenizer"] = "native_cpp_bpe";
     resp["chat_template"] = tok_.has_chat_template() ? "minja" : "none";
     resp["detokenizer"] = "native_cpp_bpe";
@@ -542,6 +548,10 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
 
     // Tokenize natively in C++ (minja chat template + utf8proc + PCRE2 + ByteLevel BPE)
     std::vector<int32_t> prompt_ids;
+    std::vector<ProcessedImage> req_images;
+    std::vector<int32_t> req_mrope_pos;
+    std::vector<int32_t> req_vis_positions;
+    int32_t req_mrope_delta = 0;
     bool start_in_think = false;
     int sys_prefix_len = 0;
     bool enable_tool_parsing = false;
@@ -554,6 +564,86 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
                 send_json_error(fd, 400, "Bad Request", "messages must be a non-empty array");
                 return;
             }
+
+            // Extract OpenAI multimodal image parts (in exact message/part order) and strip bulky base64
+            // payloads before passing messages into Jinja chat_template rendering.
+            std::vector<std::string> image_urls;
+            bool has_multimodal_parts = false;
+            const Json& raw_msgs = req_json.at("messages");
+            for (const auto& m : raw_msgs.as_array()) {
+                if (!m.is_object()) continue;
+                std::string role = (m.contains("role") && m.at("role").is_string()) ? m.at("role").as_string() : "";
+                if (role == "system" || role == "developer") continue;
+                if (!m.contains("content") || !m.at("content").is_array()) continue;
+                for (const auto& part : m.at("content").as_array()) {
+                    if (!part.is_object() || !part.contains("type") || !part.at("type").is_string()) continue;
+                    const std::string& ptype = part.at("type").as_string();
+                    if (ptype == "image_url" || ptype == "image") {
+                        has_multimodal_parts = true;
+                        std::string url;
+                        if (part.contains("image_url")) {
+                            const auto& iu = part.at("image_url");
+                            if (iu.is_string()) url = iu.as_string();
+                            else if (iu.is_object() && iu.contains("url") && iu.at("url").is_string())
+                                url = iu.at("url").as_string();
+                        } else if (part.contains("image") && part.at("image").is_string()) {
+                            url = part.at("image").as_string();
+                        } else if (part.contains("url") && part.at("url").is_string()) {
+                            url = part.at("url").as_string();
+                        }
+                        if (url.empty()) {
+                            send_json_error(fd, 400, "Bad Request", "Empty image_url in message content part");
+                            return;
+                        }
+                        image_urls.push_back(std::move(url));
+                    } else if (ptype == "video" || ptype == "video_url" || ptype == "audio" || ptype == "audio_url") {
+                        send_json_error(fd, 400, "Bad Request", "Only text and image_url content parts are supported");
+                        return;
+                    }
+                }
+            }
+
+            Json stripped_msgs;
+            const Json* msgs_for_tpl = &raw_msgs;
+            if (has_multimodal_parts) {
+                if (!sched_.vision_enabled()) {
+                    send_json_error(
+                        fd, 400, "Bad Request",
+                        "Vision encoder is not loaded on this server (start Qwen4 with --vision on)");
+                    return;
+                }
+                req_images.reserve(image_urls.size());
+                for (const auto& u : image_urls) {
+                    req_images.push_back(preprocess_image_data_uri(u, sched_.qwen4_vision.img_cfg));
+                }
+                // Build lightweight messages copy without multi-MB base64 strings for Jinja rendering
+                Json::Array ma;
+                ma.reserve(raw_msgs.as_array().size());
+                for (const auto& m : raw_msgs.as_array()) {
+                    if (!m.is_object() || !m.contains("content") || !m.at("content").is_array()) {
+                        ma.push_back(m);
+                        continue;
+                    }
+                    Json mc = m;
+                    Json::Array pa;
+                    pa.reserve(m.at("content").as_array().size());
+                    for (const auto& part : m.at("content").as_array()) {
+                        if (part.is_object() && part.contains("type") && part.at("type").is_string() &&
+                            (part.at("type").as_string() == "image_url" || part.at("type").as_string() == "image")) {
+                            Json slim;
+                            slim["type"] = part.at("type").as_string();
+                            pa.push_back(std::move(slim));
+                        } else {
+                            pa.push_back(part);
+                        }
+                    }
+                    mc["content"] = Json(std::move(pa));
+                    ma.push_back(std::move(mc));
+                }
+                stripped_msgs = Json(std::move(ma));
+                msgs_for_tpl = &stripped_msgs;
+            }
+
             bool tool_choice_none = false;
             std::string forced_tool_name;
             if (req_json.contains("tool_choice")) {
@@ -597,10 +687,23 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
                 merged_ctk["enable_thinking"] = req_json.at("enable_thinking").as_bool();
             }
             const Json* ctk_ptr = merged_ctk.as_object().empty() ? nullptr : &merged_ctk;
-            ChatRenderResult cr = tok_.render_chat(req_json.at("messages"), effective_tools_ptr, ctk_ptr, true);
+            ChatRenderResult cr = tok_.render_chat(*msgs_for_tpl, effective_tools_ptr, ctk_ptr, true);
             prompt_ids = std::move(cr.token_ids);
             start_in_think = cr.in_think;
             sys_prefix_len = cr.sys_prefix_len;
+
+            if (!req_images.empty()) {
+                auto exp = expand_image_tokens_and_mrope(
+                    prompt_ids,
+                    req_images,
+                    sched_.qwen4_vision.img_cfg.image_token_id,
+                    sched_.qwen4_vision.cfg.spatial_merge_size);
+                prompt_ids = std::move(exp.token_ids);
+                req_mrope_pos = std::move(exp.mrope_pos);
+                req_vis_positions = std::move(exp.vision_token_positions);
+                req_mrope_delta = exp.mrope_delta;
+                sys_prefix_len = 0;
+            }
         } else {
             if (!req_json.contains("prompt")) {
                 send_json_error(fd, 400, "Bad Request", "Missing prompt field");
@@ -625,10 +728,10 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
         return;
     }
 
-    // Context length check / auto-truncate
+    // Context length check / auto-truncate (never silently chop multimodal prompts with <|image_pad|> tokens)
     int max_ctx = sched_.cfg.context_length;
     if ((int)prompt_ids.size() >= max_ctx) {
-        if (sched_.cfg.allow_auto_truncate) {
+        if (sched_.cfg.allow_auto_truncate && req_images.empty()) {
             prompt_ids.erase(prompt_ids.begin(), prompt_ids.begin() + ((int)prompt_ids.size() - (max_ctx - 2)));
             sys_prefix_len = 0;
         } else {
@@ -671,7 +774,10 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
     }
 
     int prompt_tokens = (int)prompt_ids.size();
-    auto req = sched_.submit(std::move(prompt_ids), sp, sys_prefix_len);
+    auto req = sched_.submit(
+        std::move(prompt_ids), sp, sys_prefix_len,
+        std::move(req_images), std::move(req_mrope_pos),
+        std::move(req_vis_positions), req_mrope_delta);
     std::string req_id = (is_chat ? "chatcmpl-" : "cmpl-") + std::to_string(req->id);
     int64_t created = std::chrono::duration_cast<std::chrono::seconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
