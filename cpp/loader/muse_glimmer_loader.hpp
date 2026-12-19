@@ -13,6 +13,8 @@ struct MuseGlimmerProbeResult {
     bool is_muse_glimmer = false;
     bool ok = false;
     bool is_bf16 = false;
+    bool is_nvfp4 = false;      // modelopt W4A16/NVFP4 group-16 checkpoint (host-dequant to BF16)
+    int nvfp4_group_size = 0;
     bool has_vision = false;
     std::string quant_method;
     std::string reason;

@@ -1,8 +1,13 @@
+#include "loader/muse_glimmer_quant.hpp"
+#include "loader/nvfp4_dequant.hpp"
 #include "model/muse_glimmer_config.hpp"
 #include "server/muse_glimmer_parser.hpp"
 #include "server/tokenizer.hpp"
 
 #include <gtest/gtest.h>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -101,6 +106,116 @@ TEST(MuseGlimmerCpuTest, AtemToolCallsAndSchemaCoercion) {
     EXPECT_EQ(args.at("timeout").as_int(), 30);
     EXPECT_TRUE(args.at("dry_run").as_bool());
     EXPECT_EQ(args.at("env").at("A").as_int(), 1);
+}
+
+TEST(MuseGlimmerCpuTest, Nvfp4E2M1NibbleDecode) {
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x0), 0.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x1), 0.5f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x2), 1.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x3), 1.5f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x4), 2.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x5), 3.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x6), 4.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x7), 6.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x8), -0.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0x9), -0.5f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0xA), -1.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0xB), -1.5f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0xC), -2.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0xD), -3.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0xE), -4.0f);
+    EXPECT_FLOAT_EQ(e2m1_nibble_to_float(0xF), -6.0f);
+}
+
+TEST(MuseGlimmerCpuTest, Nvfp4E4M3DecodeKnownValues) {
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0x00), 0.0f);
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0x38), 1.0f);   // e=7 (bias), m=0
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0x40), 2.0f);   // e=8, m=0
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0x7E), 448.0f); // max finite
+    EXPECT_TRUE(std::isnan(e4m3_byte_to_float(0x7F)));
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0xB8), -1.0f);
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0x01), 0.001953125f); // subnormal 2^-9
+    EXPECT_FLOAT_EQ(e4m3_byte_to_float(0x80), -0.0f);
+}
+
+TEST(MuseGlimmerCpuTest, FloatToBf16BitsRoundToNearestEven) {
+    EXPECT_EQ(float_to_bf16_bits(1.0f), 0x3F80);
+    EXPECT_EQ(float_to_bf16_bits(-2.5f), 0xC020);
+    EXPECT_EQ(float_to_bf16_bits(0.0f), 0x0000);
+    EXPECT_EQ(float_to_bf16_bits(0.5f), 0x3F00);
+    // Exact tie (1 + 2^-8): round down to even mantissa
+    EXPECT_EQ(float_to_bf16_bits(1.0f + 0.00390625f), 0x3F80);
+    // Tie + sticky (1 + 2^-8 + 2^-9): round up
+    EXPECT_EQ(float_to_bf16_bits(1.0f + 0.00390625f + 0.001953125f), 0x3F81);
+}
+
+TEST(MuseGlimmerCpuTest, Nvfp4DequantRowsSynthetic) {
+    // One group of 16 inputs: scale byte 0x38 (1.0), global 2.0 -> s = 2.0.
+    // Packed bytes carry nibble pairs (even=low, odd=high):
+    // (0,1) (2,3) (4,5) (6,7) (8,9) (A,B) (C,D) (E,F)
+    const size_t in_dim = 16;
+    const uint8_t scales[1] = {0x38};
+    const uint8_t packed[8] = {0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE};
+    uint16_t out[16] = {};
+    nvfp4_dequant_rows(packed, scales, 2.0f, in_dim, 0, 1, out);
+
+    const float expected[16] = {0, 1, 2, 3, 4, 6, 8, 12, -0.f, -1, -2, -3, -4, -6, -8, -12};
+    for (int i = 0; i < 16; ++i) {
+        uint32_t u = ((uint32_t)out[i]) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        EXPECT_FLOAT_EQ(f, expected[i]) << "element " << i;
+    }
+}
+
+TEST(MuseGlimmerCpuTest, Nvfp4DequantRowsMultiGroupOffsets) {
+    // in_dim=32 (2 groups): group 0 scale 1.0, group 1 scale 0.5 (0x30), global 1.0
+    const size_t in_dim = 32;
+    const uint8_t scales[2] = {0x38, 0x30};
+    // Group 0: all nibbles 2 (value 1.0) -> bytes 0x22; group 1: all nibbles 4 (2.0) -> 0x44 * 0.5 = 1.0
+    uint8_t packed[16] = {};
+    for (int i = 0; i < 8; ++i) packed[i] = 0x22;
+    for (int i = 8; i < 16; ++i) packed[i] = 0x44;
+    uint16_t out[32] = {};
+    nvfp4_dequant_rows(packed, scales, 1.0f, in_dim, 0, 1, out);
+    auto to_float = [&](uint16_t bits) {
+        uint32_t u = ((uint32_t)bits) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    for (int i = 0; i < 16; ++i) EXPECT_FLOAT_EQ(to_float(out[i]), 1.0f) << "g0 " << i;
+    for (int i = 16; i < 32; ++i) EXPECT_FLOAT_EQ(to_float(out[i]), 1.0f) << "g1 " << i;
+}
+
+TEST(MuseGlimmerCpuTest, HfQuantQualifyNvfp4) {
+    std::string reason;
+
+    const std::string good = R"({"quantization":{"quantized_layers":{
+        "model.language_model.layers.0.self_attn.q_proj":{"quant_algo":"W4A16_NVFP4","group_size":16},
+        "model.language_model.layers.0.mlp.gate_proj":{"quant_algo":"NVFP4","group_size":16},
+        "model.language_model.embed_tokens":{"quant_algo":"W4A16_NVFP4","group_size":16},
+        "lm_head":{"quant_algo":"W4A16_NVFP4","group_size":16},
+        "model.vision_tower.layers.0.attn.q_proj":{"quant_algo":"MXFP8","group_size":32}
+    }}})";
+    EXPECT_TRUE(muse_glimmer_hf_quant_qualifies_nvfp4(Json::parse(good), reason)) << reason;
+
+    const std::string bad_algo = R"({"quantization":{"quantized_layers":{
+        "model.language_model.layers.0.self_attn.q_proj":{"quant_algo":"W4A8INT8","group_size":128}
+    }}})";
+    EXPECT_FALSE(muse_glimmer_hf_quant_qualifies_nvfp4(Json::parse(bad_algo), reason));
+
+    const std::string bad_group = R"({"quantization":{"quantized_layers":{
+        "model.language_model.layers.0.self_attn.q_proj":{"quant_algo":"NVFP4","group_size":32}
+    }}})";
+    EXPECT_FALSE(muse_glimmer_hf_quant_qualifies_nvfp4(Json::parse(bad_group), reason));
+
+    const std::string vision_only = R"({"quantization":{"quantized_layers":{
+        "model.vision_tower.layers.0.attn.q_proj":{"quant_algo":"MXFP8","group_size":32}
+    }}})";
+    EXPECT_FALSE(muse_glimmer_hf_quant_qualifies_nvfp4(Json::parse(vision_only), reason));
+
+    EXPECT_FALSE(muse_glimmer_hf_quant_qualifies_nvfp4(Json::parse("{}"), reason));
 }
 
 TEST(MuseGlimmerCpuTest, MinjaSameAsUniqueSortAndSystemPrefix) {

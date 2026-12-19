@@ -3,7 +3,9 @@
 #include "loader/inkling2_loader.hpp"
 #include "loader/model_loader.hpp"
 #include "loader/muse_glimmer_loader.hpp"
+#include "loader/nvfp4_dequant.hpp"
 #include "loader/qwen4_loader.hpp"
+#include "loader/safetensors.hpp"
 #include "model/dflash_model.hpp"
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
@@ -3361,6 +3363,120 @@ int run_test_muse_glimmer(const std::string& model_dir, const std::string& ref_d
 
 } // namespace
 
+// Verify host-side NVFP4 dequantization against a BF16 Muse Glimmer checkpoint.
+// model_dir = NVFP4 checkpoint, ref_dir = BF16 checkpoint of the same model.
+// Prints per-tensor cosine / NRMSE / norm-ratio plus a nibble-swapped negative
+// control, and exits non-zero if any tensor looks wrong.
+int run_test_muse_nvfp4_dequant(const std::string& model_dir, const std::string& ref_dir) {
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_muse_glimmer || !probe.ok || !probe.is_nvfp4) {
+        fprintf(stderr, "FATAL: %s is not a qualified NVFP4 MuseGlimmer checkpoint: %s\n",
+                model_dir.c_str(), probe.reason.c_str());
+        return 1;
+    }
+
+    SafetensorsShards nv, bf;
+    nv.open_dir(model_dir);
+    bf.open_dir(ref_dir);
+
+    const std::string pfx = nv.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+    const std::string bf_probe = bf.has(pfx + "layers.0.self_attn.q_proj.weight")
+                                     ? pfx + "layers.0.self_attn.q_proj.weight"
+                                     : "model.layers.0.self_attn.q_proj.weight";
+    if (!bf.has(bf_probe)) {
+        fprintf(stderr, "FATAL: %s does not look like a BF16 Muse Glimmer checkpoint\n", ref_dir.c_str());
+        return 1;
+    }
+    const std::string bf_pfx = bf_probe.substr(0, bf_probe.rfind("layers.0."));
+
+    const size_t H = (size_t)probe.cfg.hidden_size;
+    const size_t Q_DIM = (size_t)probe.cfg.q_dim();
+    const size_t INTER = (size_t)probe.cfg.intermediate_size;
+
+    auto bf16_bits_to_float = [](uint16_t bits) -> float {
+        uint32_t u = ((uint32_t)bits) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+
+    struct Sample {
+        std::string nv_base;  // NVFP4 base name (suffixes appended by the loader convention)
+        std::string ref_name; // BF16 tensor name
+        size_t in_dim;
+        size_t rows;
+    };
+    const std::vector<Sample> samples = {
+        {pfx + "layers.0.self_attn.q_proj",  bf_pfx + "layers.0.self_attn.q_proj.weight",  H,     512},
+        {pfx + "layers.26.self_attn.o_proj", bf_pfx + "layers.26.self_attn.o_proj.weight", Q_DIM, 512},
+        {pfx + "layers.51.mlp.gate_proj",    bf_pfx + "layers.51.mlp.gate_proj.weight",    H,     512},
+        {pfx + "layers.51.mlp.down_proj",    bf_pfx + "layers.51.mlp.down_proj.weight",    INTER, 512},
+        {pfx + "embed_tokens",               bf_pfx + "embed_tokens.weight",               H,     512},
+        {"lm_head",                          "lm_head.weight",                            H,     512},
+    };
+
+    bool all_ok = true;
+    printf("%-44s %9s %9s %10s %9s  %s\n",
+           "tensor", "cosine", "nrmse", "norm_ratio", "swap_cos", "verdict");
+    for (const auto& s : samples) {
+        const std::string wn = s.nv_base + ".weight";
+        const std::string sn = wn + "_scale";
+        const std::string gn = wn + "_scale_2";
+        if (!nv.has(wn) || !nv.has(sn) || !nv.has(gn) || !bf.has(s.ref_name)) {
+            printf("%-44s  MISSING tensor\n", s.nv_base.c_str());
+            all_ok = false;
+            continue;
+        }
+        const auto& wi = nv.info(wn);
+        if (wi.dtype != DType::U8 || wi.shape.size() != 2 || (size_t)wi.shape[1] != s.in_dim / 2) {
+            printf("%-44s  bad shape/dtype\n", s.nv_base.c_str());
+            all_ok = false;
+            continue;
+        }
+
+        float global_scale = 0.0f;
+        std::memcpy(&global_scale, nv.data_ptr(gn), sizeof(float));
+        const size_t rows = std::min(s.rows, (size_t)wi.shape[0]);
+
+        std::vector<uint16_t> q(rows * s.in_dim), q_swap(rows * s.in_dim);
+        nvfp4_dequant_rows(nv.data_ptr(wn), nv.data_ptr(sn), global_scale, s.in_dim, 0, rows, q.data());
+        {
+            // Negative control: swap nibbles within every packed byte of the sampled rows.
+            const size_t packed_bytes = rows * (s.in_dim / 2);
+            std::vector<uint8_t> swapped(packed_bytes);
+            const uint8_t* src = nv.data_ptr(wn);
+            for (size_t i = 0; i < packed_bytes; ++i) {
+                swapped[i] = static_cast<uint8_t>((src[i] >> 4) | ((src[i] & 0xFu) << 4));
+            }
+            nvfp4_dequant_rows(swapped.data(), nv.data_ptr(sn), global_scale, s.in_dim, 0, rows, q_swap.data());
+        }
+
+        const uint16_t* ref_bits = reinterpret_cast<const uint16_t*>(bf.data_ptr(s.ref_name));
+        double dot = 0, nq = 0, nr = 0, d2 = 0, dot_swap = 0;
+        for (size_t i = 0; i < rows * s.in_dim; ++i) {
+            const float wq = bf16_bits_to_float(q[i]);
+            const float ws = bf16_bits_to_float(q_swap[i]);
+            const float wr = bf16_bits_to_float(ref_bits[i]);
+            dot += (double)wq * wr;
+            nq += (double)wq * wq;
+            nr += (double)wr * wr;
+            d2 += (double)(wq - wr) * (wq - wr);
+            dot_swap += (double)ws * wr;
+        }
+        const double cosine = dot / std::sqrt(nq * nr);
+        const double cosine_swap = dot_swap / std::sqrt(nq * nr);
+        const double nrmse = std::sqrt(d2 / nr);
+        const double norm_ratio = std::sqrt(nq / nr);
+        const bool ok = cosine > 0.90 && norm_ratio > 0.90 && norm_ratio < 1.10 && cosine_swap < 0.5;
+        all_ok = all_ok && ok;
+        printf("%-44s %9.5f %9.5f %10.5f %9.5f  %s\n",
+               s.nv_base.c_str(), cosine, nrmse, norm_ratio, cosine_swap, ok ? "OK" : "FAIL");
+    }
+
+    printf("%s: NVFP4 dequant validation %s\n", model_dir.c_str(), all_ok ? "PASSED" : "FAILED");
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "stage1";
     std::string model_dir = "./models/Qwen3.8-27B-FP8";
@@ -3395,6 +3511,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-qwen4-dflash") mode = "test_qwen4_dflash";
         else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
         else if (a == "--test-muse-glimmer") mode = "test_muse_glimmer";
+        else if (a == "--test-muse-nvfp4-dequant") mode = "test_muse_nvfp4_dequant";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
@@ -3431,6 +3548,8 @@ int main(int argc, char** argv) {
             return run_profile_qwen4_prefill(model_dir, ple_offload);
         } else if (mode == "test_muse_glimmer") {
             return run_test_muse_glimmer(model_dir, ref_dir, max_new, use_graph);
+        } else if (mode == "test_muse_nvfp4_dequant") {
+            return run_test_muse_nvfp4_dequant(model_dir, ref_dir);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());
