@@ -3,10 +3,12 @@
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
 #include "model/muse_glimmer_model.hpp"
+#include "model/muse_glimmer_vision.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_mtp.hpp"
 #include "model/qwen4_vision.hpp"
+#include "vision/muse_glimmer_image_processor.hpp"
 #include "vision/qwen4_image_processor.hpp"
 
 #include <atomic>
@@ -199,6 +201,7 @@ public:
     Qwen4Model qwen4;
     Qwen4MTPModel qwen4_mtp;
     MuseGlimmerModel muse_glimmer;
+    MuseGlimmerVisionModel muse_vision;
     Qwen4VisionModel qwen4_vision;
 
     void init(const EngineConfig& config);
@@ -209,7 +212,10 @@ public:
     bool is_inkling2() const { return model_family_ == ModelFamily::INKLING2_LOOP; }
     bool is_qwen4() const { return model_family_ == ModelFamily::QWEN4_MOE; }
     bool is_muse_glimmer() const { return model_family_ == ModelFamily::MUSE_GLIMMER; }
-    bool vision_enabled() const { return is_qwen4() && qwen4_vision.loaded(); }
+    bool vision_enabled() const {
+        return (is_qwen4() && qwen4_vision.loaded()) ||
+               (is_muse_glimmer() && muse_vision.loaded());
+    }
     const char* model_family_name() const {
         if (is_muse_glimmer()) return "muse_glimmer";
         if (is_qwen4()) return "qwen4_moe";
@@ -231,7 +237,9 @@ public:
     int active_kv_block_size() const { return 16; }
     size_t active_weight_bytes() const {
         if (is_muse_glimmer()) {
-            return muse_glimmer.weights.vram_bytes() + (enable_muse_dflash_ ? draft.total_weight_bytes() : 0);
+            return muse_glimmer.weights.vram_bytes() +
+                   (enable_muse_dflash_ ? draft.total_weight_bytes() : 0) +
+                   muse_vision.vram_bytes();
         }
         if (is_qwen4()) {
             size_t spec_w = enable_qwen4_dflash_

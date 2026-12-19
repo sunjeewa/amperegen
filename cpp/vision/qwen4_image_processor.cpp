@@ -386,8 +386,9 @@ ProcessedImage preprocess_rgb_image(
     return out;
 }
 
-ProcessedImage preprocess_image_bytes(
-    const uint8_t* bytes, size_t len, const Qwen4ImageConfig& cfg)
+void decode_image_bytes_to_rgb(
+    const uint8_t* bytes, size_t len,
+    std::vector<uint8_t>& out_rgb, int& out_width, int& out_height)
 {
     if (!bytes || len == 0) {
         throw std::runtime_error("Empty encoded image buffer");
@@ -406,14 +407,19 @@ ProcessedImage preprocess_image_bytes(
         stbi_image_free(rgb);
         throw std::runtime_error("Decoded image dimensions out of supported range");
     }
-    try {
-        ProcessedImage out = preprocess_rgb_image(rgb, w, h, cfg);
-        stbi_image_free(rgb);
-        return out;
-    } catch (...) {
-        stbi_image_free(rgb);
-        throw;
-    }
+    out_width = w;
+    out_height = h;
+    out_rgb.assign(rgb, rgb + (size_t)w * (size_t)h * 3);
+    stbi_image_free(rgb);
+}
+
+ProcessedImage preprocess_image_bytes(
+    const uint8_t* bytes, size_t len, const Qwen4ImageConfig& cfg)
+{
+    std::vector<uint8_t> rgb;
+    int w = 0, h = 0;
+    decode_image_bytes_to_rgb(bytes, len, rgb, w, h);
+    return preprocess_rgb_image(rgb.data(), w, h, cfg);
 }
 
 ProcessedImage preprocess_image_file(const std::string& path, const Qwen4ImageConfig& cfg) {

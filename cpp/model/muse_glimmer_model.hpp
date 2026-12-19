@@ -143,7 +143,10 @@ public:
         const int32_t* d_last_token_indices, // [B] (nullable; if null & d_logits_out != null -> all total_T logits)
         __nv_bfloat16* d_logits_out,         // [B or total_T, vocab_size] (nullable)
         cudaStream_t stream,
-        bool capture_aux_hidden = false);
+        bool capture_aux_hidden = false,
+        const __nv_bfloat16* d_vis_embeds = nullptr, // [vis_count, H] projected + normed vision embeddings
+        const int32_t* d_vis_indices = nullptr,      // [vis_count] token indices within [0, total_T)
+        int vis_count = 0);
 
     // Full L-layer Decode / Spec-Verify forward (100% CUDA-graph safe!)
     void forward_decode(

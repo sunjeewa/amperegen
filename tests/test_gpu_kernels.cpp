@@ -4,6 +4,7 @@
 #include "kernels/bf16_gemm.cuh"
 #include "kernels/kernels.cuh"
 #include "kernels/muse_glimmer_kernels.cuh"
+#include "kernels/muse_glimmer_vision.cuh"
 #include "kernels/qwen4_kernels.cuh"
 #include "kernels/qwen4_vision.cuh"
 #include "runtime/cuda_utils.cuh"
@@ -1599,9 +1600,6 @@ TEST(MuseGlimmerKernelTest, Nvfp4GemmSplitKMultiMTAndFusedEmbedAndDFlashB16) {
     ctx.destroy();
 }
 
-} // namespace
-} // namespace amperegen
-
 TEST(Qwen4VisionKernelTest, LayerNormRoPEFlashAttnGeluAndScatter) {
     std::string skip_reason;
     if (!has_supported_gpu(&skip_reason)) {
@@ -1836,6 +1834,223 @@ TEST(Qwen4VisionKernelTest, LayerNormRoPEFlashAttnGeluAndScatter) {
 
         cudaFree(dqkv); cudaFree(dnorm); cudaFree(dqout);
         cudaFree(dcos); cudaFree(dsin); cudaFree(dpos); cudaFree(dmrope); cudaFree(dslots);
+    }
+
+    ctx.destroy();
+}
+
+TEST(MuseGlimmerVisionKernelTest, DequantMxfp8Nvfp4FlashAttn96PixelShuffleAndScatter) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    auto fp8_cpu = [](uint8_t b) -> float {
+        uint32_t sign = (uint32_t)(b >> 7) << 31;
+        uint32_t exp = (b >> 3) & 0xFu;
+        uint32_t man = b & 0x7u;
+        if (exp == 0) {
+            if (man == 0) { float z = 0.0f; std::memcpy(&z, &sign, 4); return z; }
+            float s = 1.0f; uint32_t u = sign | 0x3F800000u; std::memcpy(&s, &u, 4);
+            return s * ((float)man / 512.0f);
+        }
+        if (exp == 15 && man == 7) return 0.0f;
+        uint32_t u = sign | ((exp + 120u) << 23) | (man << 20);
+        float f = 0.0f; std::memcpy(&f, &u, 4); return f;
+    };
+
+    // 1) MXFP8 (group=32, E8M0 scale_inv) -> BF16
+    {
+        constexpr int N = 16, K = 64;
+        std::vector<uint8_t> h_fp8(N * K), h_sc(N * (K / 32));
+        for (int i = 0; i < N * K; ++i) {
+            uint8_t v = (uint8_t)((i * 37 + 13) & 0xFF);
+            if ((v & 0x7Fu) == 0x7Fu) v = 0x7Eu;
+            h_fp8[i] = v;
+        }
+        for (int i = 0; i < N * (K / 32); ++i) h_sc[i] = (uint8_t)(114 + (i % 6));
+
+        uint8_t *d_fp8 = nullptr, *d_sc = nullptr;
+        __nv_bfloat16* d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_fp8, h_fp8.size()));
+        CUDA_CHECK(cudaMalloc(&d_sc, h_sc.size()));
+        CUDA_CHECK(cudaMalloc(&d_out, N * K * 2));
+        CUDA_CHECK(cudaMemcpy(d_fp8, h_fp8.data(), h_fp8.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+
+        launch_muse_vis_dequant_mxfp8_bf16(d_fp8, d_sc, d_out, N, K, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> got(N * K);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out, N * K * 2, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < N; ++r) {
+            for (int c = 0; c < K; ++c) {
+                uint8_t e = h_sc[r * (K / 32) + c / 32];
+                float s = std::ldexp(1.0f, (int)e - 127);
+                float ref = __bfloat162float(__float2bfloat16(fp8_cpu(h_fp8[r * K + c]) * s));
+                EXPECT_NEAR(__bfloat162float(got[r * K + c]), ref, 1e-4f);
+            }
+        }
+        cudaFree(d_fp8); cudaFree(d_sc); cudaFree(d_out);
+    }
+
+    // 2) Row-major NVFP4 (group=16) -> BF16
+    {
+        constexpr int N = 8, K = 64;
+        constexpr float S2 = 0.0025f;
+        static constexpr float LUT[16] = {
+             0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+            -0.0f,-0.5f,-1.0f,-1.5f,-2.0f,-3.0f,-4.0f,-6.0f
+        };
+        std::vector<uint8_t> h_u8(N * (K / 2)), h_sc(N * (K / 16));
+        for (size_t i = 0; i < h_u8.size(); ++i) h_u8[i] = (uint8_t)((i * 53 + 7) & 0xFF);
+        for (size_t i = 0; i < h_sc.size(); ++i) h_sc[i] = (uint8_t)(80 + (i % 32));
+
+        uint8_t *d_u8 = nullptr, *d_sc = nullptr;
+        __nv_bfloat16* d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_u8, h_u8.size()));
+        CUDA_CHECK(cudaMalloc(&d_sc, h_sc.size()));
+        CUDA_CHECK(cudaMalloc(&d_out, N * K * 2));
+        CUDA_CHECK(cudaMemcpy(d_u8, h_u8.data(), h_u8.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), h_sc.size(), cudaMemcpyHostToDevice));
+
+        launch_muse_vis_dequant_nvfp4_bf16(d_u8, d_sc, S2, d_out, N, K, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> got(N * K);
+        CUDA_CHECK(cudaMemcpy(got.data(), d_out, N * K * 2, cudaMemcpyDeviceToHost));
+        for (int r = 0; r < N; ++r) {
+            for (int c = 0; c < K; ++c) {
+                uint8_t by = h_u8[r * (K / 2) + (c / 2)];
+                uint8_t nib = (c & 1) ? (by >> 4) : (by & 0xFu);
+                float sc = fp8_cpu(h_sc[r * (K / 16) + (c / 16)]) * S2;
+                float ref = __bfloat162float(__float2bfloat16(LUT[nib] * sc));
+                EXPECT_NEAR(__bfloat162float(got[r * K + c]), ref, 1e-4f);
+            }
+        }
+        cudaFree(d_u8); cudaFree(d_sc); cudaFree(d_out);
+    }
+
+    // 3) Tensor Core Bidirectional FlashAttention for D=96 across 2 variable-length segments
+    {
+        constexpr int N = 76, H = 4, D = 96;
+        std::vector<int32_t> h_cu = {0, 44, 76};
+        std::vector<__nv_bfloat16> h_q(N * H * D), h_k(N * H * D), h_v(N * H * D);
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2bfloat16(0.25f * sinf((float)i * 0.07f + 0.1f));
+            h_k[i] = __float2bfloat16(0.25f * cosf((float)i * 0.09f + 0.2f));
+            h_v[i] = __float2bfloat16(0.25f * sinf((float)i * 0.11f + 0.3f));
+        }
+
+        __nv_bfloat16 *dq = nullptr, *dk = nullptr, *dv = nullptr, *dout = nullptr;
+        int32_t* dcu = nullptr;
+        CUDA_CHECK(cudaMalloc(&dq, h_q.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dk, h_k.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dv, h_v.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dout, h_q.size() * 2));
+        CUDA_CHECK(cudaMalloc(&dcu, h_cu.size() * 4));
+        CUDA_CHECK(cudaMemcpy(dq, h_q.data(), h_q.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dk, h_k.data(), h_k.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dv, h_v.data(), h_v.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(dcu, h_cu.data(), h_cu.size() * 4, cudaMemcpyHostToDevice));
+
+        qwen4_vision_flash_attn_launch(dq, dk, dv, dcu, 2, dout, N, H, D, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> got(N * H * D);
+        CUDA_CHECK(cudaMemcpy(got.data(), dout, got.size() * 2, cudaMemcpyDeviceToHost));
+
+        const double scale = 1.0 / std::sqrt((double)D);
+        float max_err = 0.0f;
+        for (int seg = 0; seg < 2; ++seg) {
+            int s0 = h_cu[seg], s1 = h_cu[seg + 1];
+            for (int qi : {s0, (s0 + s1) / 2, s1 - 1}) {
+                for (int h = 0; h < H; ++h) {
+                    std::vector<double> scores(s1 - s0);
+                    double mx = -1e30;
+                    for (int ki = s0; ki < s1; ++ki) {
+                        double dot = 0.0;
+                        for (int d = 0; d < D; ++d) {
+                            dot += (double)__bfloat162float(h_q[(qi * H + h) * D + d]) *
+                                   (double)__bfloat162float(h_k[(ki * H + h) * D + d]);
+                        }
+                        scores[ki - s0] = dot * scale;
+                        mx = std::max(mx, scores[ki - s0]);
+                    }
+                    double sum = 0.0;
+                    for (auto& v : scores) { v = std::exp(v - mx); sum += v; }
+                    for (int d = 0; d < D; ++d) {
+                        double acc = 0.0;
+                        for (int ki = s0; ki < s1; ++ki) {
+                            acc += (scores[ki - s0] / sum) * (double)__bfloat162float(h_v[(ki * H + h) * D + d]);
+                        }
+                        max_err = std::max(max_err, std::fabs((float)acc - __bfloat162float(got[(qi * H + h) * D + d])));
+                    }
+                }
+            }
+        }
+        EXPECT_LT(max_err, 1.5e-2f);
+        cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dout); cudaFree(dcu);
+    }
+
+    // 4) Pixel shuffle [4, D] -> [D, 4], weightless RMSNorm, and residual scatter
+    {
+        constexpr int N_IN = 8, N_OUT = 2, D = 16;
+        std::vector<__nv_bfloat16> h_src(N_IN * D);
+        for (int r = 0; r < N_IN; ++r) {
+            for (int c = 0; c < D; ++c) h_src[r * D + c] = __float2bfloat16((float)(r * 100 + c));
+        }
+        std::vector<int32_t> h_idx = {0, 1, 4, 5, 2, 3, 6, 7};
+
+        __nv_bfloat16 *d_src = nullptr, *d_dst = nullptr, *d_res = nullptr;
+        int32_t *d_idx = nullptr, *d_tidx = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_src, h_src.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_dst, N_OUT * 4 * D * 2));
+        CUDA_CHECK(cudaMalloc(&d_res, 4 * (4 * D) * 2));
+        CUDA_CHECK(cudaMalloc(&d_idx, h_idx.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_tidx, N_OUT * 4));
+        CUDA_CHECK(cudaMemcpy(d_src, h_src.data(), h_src.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_idx, h_idx.data(), h_idx.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_res, 0, 4 * (4 * D) * 2));
+        int32_t h_tidx[2] = {1, 3};
+        CUDA_CHECK(cudaMemcpy(d_tidx, h_tidx, sizeof(h_tidx), cudaMemcpyHostToDevice));
+
+        launch_muse_vis_pixel_shuffle(d_src, d_idx, d_dst, N_OUT, D, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<__nv_bfloat16> got_shuf(N_OUT * 4 * D);
+        CUDA_CHECK(cudaMemcpy(got_shuf.data(), d_dst, got_shuf.size() * 2, cudaMemcpyDeviceToHost));
+        for (int o = 0; o < N_OUT; ++o) {
+            for (int c = 0; c < D; ++c) {
+                for (int s = 0; s < 4; ++s) {
+                    int sr = h_idx[o * 4 + s];
+                    EXPECT_FLOAT_EQ(__bfloat162float(got_shuf[o * 4 * D + c * 4 + s]),
+                                    __bfloat162float(h_src[sr * D + c]));
+                }
+            }
+        }
+
+        // Weightless RMSNorm + scatter into rows 1 and 3
+        launch_muse_vis_weightless_rmsnorm(d_dst, N_OUT, 4 * D, 1e-5f, st);
+        launch_muse_vis_scatter_embeds(d_dst, d_tidx, d_res, N_OUT, 4 * D, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<__nv_bfloat16> got_res(4 * 4 * D);
+        CUDA_CHECK(cudaMemcpy(got_res.data(), d_res, got_res.size() * 2, cudaMemcpyDeviceToHost));
+        for (int c = 0; c < 4 * D; ++c) {
+            EXPECT_FLOAT_EQ(__bfloat162float(got_res[0 * 4 * D + c]), 0.0f);
+            EXPECT_FLOAT_EQ(__bfloat162float(got_res[2 * 4 * D + c]), 0.0f);
+        }
+        double ss1 = 0.0;
+        for (int c = 0; c < 4 * D; ++c) {
+            float v = __bfloat162float(got_res[1 * 4 * D + c]);
+            ss1 += (double)v * v;
+        }
+        EXPECT_NEAR(std::sqrt(ss1 / (4 * D)), 1.0, 2e-2);
+
+        cudaFree(d_src); cudaFree(d_dst); cudaFree(d_res); cudaFree(d_idx); cudaFree(d_tidx);
     }
 
     ctx.destroy();

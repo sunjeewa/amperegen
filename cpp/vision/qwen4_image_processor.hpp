@@ -75,6 +75,11 @@ std::vector<uint8_t> decode_base64(const std::string& b64);
 // Throws std::runtime_error if not a valid base64 image data URI.
 std::vector<uint8_t> decode_image_data_uri(const std::string& url);
 
+// Decode encoded image bytes (PNG/JPEG/BMP/GIF via stb_image) into interleaved RGB uint8 pixels.
+void decode_image_bytes_to_rgb(
+    const uint8_t* bytes, size_t len,
+    std::vector<uint8_t>& out_rgb, int& out_width, int& out_height);
+
 // Preprocess raw RGB uint8 pixels [height, width, 3] into a ProcessedImage (antialiased bicubic resize +
 // normalize + spatial-merge-block patchify + BF16 conversion).
 ProcessedImage preprocess_rgb_image(

@@ -176,9 +176,10 @@ target_include_directories(amperegen_safetensors PUBLIC
 target_compile_options(amperegen_safetensors PRIVATE ${AMPEREGEN_CXX_FLAGS})
 target_link_libraries(amperegen_safetensors PUBLIC Threads::Threads)
 
-# CPU-only Qwen4 image preprocessor, base64/data-URI decoder, and M-RoPE position builder
+# CPU-only vision image preprocessors (Qwen4 + Muse-Glimmer), base64/data-URI decoder, and grid/M-RoPE builders
 add_library(amperegen_vision_cpu STATIC
     cpp/vision/qwen4_image_processor.cpp
+    cpp/vision/muse_glimmer_image_processor.cpp
 )
 target_include_directories(amperegen_vision_cpu PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/cpp
@@ -271,6 +272,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/inkling2_mtp.cu
         cpp/kernels/muse_glimmer.cu
         cpp/kernels/muse_glimmer_nvfp4.cu
+        cpp/kernels/muse_glimmer_vision.cu
         cpp/kernels/qwen4_hc_ple.cu
         cpp/kernels/qwen4_gdn.cu
         cpp/kernels/qwen4_qsa.cu
@@ -282,6 +284,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/model/inkling2_model.cpp
         cpp/model/inkling2_mtp.cpp
         cpp/model/muse_glimmer_model.cpp
+        cpp/model/muse_glimmer_vision.cpp
         cpp/model/qwen4_model.cpp
         cpp/model/qwen4_mtp.cpp
         cpp/model/qwen4_vision.cpp
@@ -644,9 +647,10 @@ if(AMPEREGEN_BUILD_TESTS)
         PROPERTIES LABELS "cpu"
     )
 
-    # CPU-only Qwen4 vision preprocessing, base64/PNG decoding, grid interpolation & 3D M-RoPE unit tests
+    # CPU-only vision preprocessing (Qwen4 + Muse-Glimmer), base64/PNG decoding, grid interpolation & token expansion tests
     add_executable(amperegen_vision_cpu_tests
         tests/test_qwen4_vision.cpp
+        tests/test_muse_glimmer_vision.cpp
     )
     target_compile_options(amperegen_vision_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen_vision_cpu_tests PRIVATE amperegen_vision_cpu GTest::gtest_main)

@@ -579,7 +579,7 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
                 for (const auto& part : m.at("content").as_array()) {
                     if (!part.is_object() || !part.contains("type") || !part.at("type").is_string()) continue;
                     const std::string& ptype = part.at("type").as_string();
-                    if (ptype == "image_url" || ptype == "image") {
+                    if (ptype == "image_url" || ptype == "image" || ptype == "input_image") {
                         has_multimodal_parts = true;
                         std::string url;
                         if (part.contains("image_url")) {
@@ -610,12 +610,16 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
                 if (!sched_.vision_enabled()) {
                     send_json_error(
                         fd, 400, "Bad Request",
-                        "Vision encoder is not loaded on this server (start Qwen4 with --vision on)");
+                        "Vision encoder is not loaded on this server (start with --vision on)");
                     return;
                 }
                 req_images.reserve(image_urls.size());
                 for (const auto& u : image_urls) {
-                    req_images.push_back(preprocess_image_data_uri(u, sched_.qwen4_vision.img_cfg));
+                    if (sched_.is_muse_glimmer()) {
+                        req_images.push_back(preprocess_muse_glimmer_image_data_uri(u, sched_.muse_vision.img_cfg));
+                    } else {
+                        req_images.push_back(preprocess_image_data_uri(u, sched_.qwen4_vision.img_cfg));
+                    }
                 }
                 // Build lightweight messages copy without multi-MB base64 strings for Jinja rendering
                 Json::Array ma;
@@ -630,7 +634,9 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
                     pa.reserve(m.at("content").as_array().size());
                     for (const auto& part : m.at("content").as_array()) {
                         if (part.is_object() && part.contains("type") && part.at("type").is_string() &&
-                            (part.at("type").as_string() == "image_url" || part.at("type").as_string() == "image")) {
+                            (part.at("type").as_string() == "image_url" ||
+                             part.at("type").as_string() == "image" ||
+                             part.at("type").as_string() == "input_image")) {
                             Json slim;
                             slim["type"] = part.at("type").as_string();
                             pa.push_back(std::move(slim));
@@ -694,16 +700,28 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
             sys_prefix_len = cr.sys_prefix_len;
 
             if (!req_images.empty()) {
-                auto exp = expand_image_tokens_and_mrope(
-                    prompt_ids,
-                    req_images,
-                    sched_.qwen4_vision.img_cfg.image_token_id,
-                    sched_.qwen4_vision.cfg.spatial_merge_size);
-                prompt_ids = std::move(exp.token_ids);
-                req_mrope_pos = std::move(exp.mrope_pos);
-                req_vis_positions = std::move(exp.vision_token_positions);
-                req_mrope_delta = exp.mrope_delta;
-                sys_prefix_len = 0;
+                if (sched_.is_muse_glimmer()) {
+                    auto exp = expand_muse_glimmer_image_tokens(
+                        prompt_ids,
+                        req_images,
+                        sched_.muse_vision.img_cfg.image_token_id,
+                        sched_.muse_vision.img_cfg.image_start_token_id,
+                        sched_.muse_vision.img_cfg.image_end_token_id);
+                    prompt_ids = std::move(exp.token_ids);
+                    req_vis_positions = std::move(exp.vision_token_positions);
+                    sys_prefix_len = 0;
+                } else {
+                    auto exp = expand_image_tokens_and_mrope(
+                        prompt_ids,
+                        req_images,
+                        sched_.qwen4_vision.img_cfg.image_token_id,
+                        sched_.qwen4_vision.cfg.spatial_merge_size);
+                    prompt_ids = std::move(exp.token_ids);
+                    req_mrope_pos = std::move(exp.mrope_pos);
+                    req_vis_positions = std::move(exp.vision_token_positions);
+                    req_mrope_delta = exp.mrope_delta;
+                    sys_prefix_len = 0;
+                }
             }
         } else {
             if (!req_json.contains("prompt")) {

@@ -12,6 +12,7 @@
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
 #include "model/muse_glimmer_model.hpp"
+#include "model/muse_glimmer_vision.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_vision.hpp"
@@ -4443,7 +4444,173 @@ int run_test_qwen4_vision(
     return ret;
 }
 
-} // namespace
+int run_test_muse_glimmer_vision(
+    const std::string& model_dir,
+    const std::string& draft_dir,
+    const std::string& image_path,
+    const std::string& dump_vis_out,
+    int max_new,
+    bool has_draft
+) {
+    printf("=== MUSE-GLIMMER-1.5 VISION TEST (image=%s, max_new=%d, draft=%s) ===\n",
+           image_path.c_str(), max_new, has_draft ? "dflash2" : "none");
+
+    MuseGlimmerModel model;
+    model.init_context();
+
+    MuseGlimmerVisionModel vis;
+    if (!vis.load_weights(model_dir, model.ctx.stream)) {
+        fprintf(stderr, "ERROR: Failed to load Muse-Glimmer vision weights from %s\n", model_dir.c_str());
+        return 1;
+    }
+
+    ProcessedImage img = preprocess_muse_glimmer_image_file(image_path, vis.img_cfg);
+    printf("[muse_vision] Image %dx%d -> resized %dx%d | grid=(%d,%d,%d) | patches=%d -> %d visual tokens\n",
+           img.orig_width, img.orig_height, img.resized_width, img.resized_height,
+           img.grid_t, img.grid_h, img.grid_w, img.num_patches, img.num_merged_tokens);
+
+    __nv_bfloat16* d_vis_emb = nullptr;
+    size_t emb_elems = (size_t)img.num_merged_tokens * vis.cfg.text_hidden_size;
+    CUDA_CHECK(cudaMalloc(&d_vis_emb, emb_elems * sizeof(__nv_bfloat16)));
+
+    // Warmup + timed 50-layer ViT forward
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    auto tv0 = std::chrono::steady_clock::now();
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    double vis_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+    printf("[muse_vision] ViT + Adapter + Proj forward: %.2f ms (%d patches -> %d x %d)\n",
+           vis_ms, img.num_patches, img.num_merged_tokens, vis.cfg.text_hidden_size);
+
+    std::vector<__nv_bfloat16> h_emb(emb_elems);
+    CUDA_CHECK(cudaMemcpy(h_emb.data(), d_vis_emb, emb_elems * 2, cudaMemcpyDeviceToHost));
+    int nan_cnt = 0;
+    double l2 = 0.0;
+    for (size_t i = 0; i < emb_elems; ++i) {
+        float v = __bfloat162float(h_emb[i]);
+        if (std::isnan(v) || std::isinf(v)) ++nan_cnt;
+        l2 += (double)v * (double)v;
+    }
+    printf("[muse_vision] Embeddings L2=%.4f | RMS=%.4f | NaN/Inf=%d | first5=[%.4f, %.4f, %.4f, %.4f, %.4f]\n",
+           std::sqrt(l2), std::sqrt(l2 / (double)emb_elems), nan_cnt,
+           __bfloat162float(h_emb[0]), __bfloat162float(h_emb[1]), __bfloat162float(h_emb[2]),
+           __bfloat162float(h_emb[3]), __bfloat162float(h_emb[4]));
+    if (nan_cnt > 0) {
+        fprintf(stderr, "FAIL: NaN/Inf in Muse-Glimmer vision embeddings!\n");
+        cudaFree(d_vis_emb);
+        vis.destroy();
+        model.destroy();
+        return 1;
+    }
+
+    if (!dump_vis_out.empty()) {
+        std::vector<float> f32(emb_elems);
+        for (size_t i = 0; i < emb_elems; ++i) f32[i] = __bfloat162float(h_emb[i]);
+        std::ofstream ofs(dump_vis_out, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(f32.data()), (std::streamsize)(f32.size() * sizeof(float)));
+        printf("[muse_vision] Dumped FP32 embeddings (%zu floats) to %s\n", f32.size(), dump_vis_out.c_str());
+    }
+
+    if (max_new <= 0) {
+        cudaFree(d_vis_emb);
+        vis.destroy();
+        model.destroy();
+        return 0;
+    }
+
+    model.load_weights(model_dir);
+    DFlash2Spec dspec = has_draft ? parse_dflash2_spec(draft_dir) : DFlash2Spec::muse_glimmer();
+    const int bs = has_draft ? dspec.block_size : 1;
+    if (has_draft) model.set_dflash_capture_layers(dspec.target_layer_ids, dspec.num_capture_layers);
+    const int max_ctx = 16384;
+    model.init_workspace_and_pools(4096, 2, 1, bs, 2ULL * 1024 * 1024 * 1024, max_ctx, has_draft);
+
+    DFlash2Model draft;
+    if (has_draft) {
+        draft.init_for_muse_glimmer(draft_dir, model, false, 2, 1, bs, max_ctx, model.ctx.stream);
+    }
+
+    // Minimal Muse-Glimmer multimodal prompt: <|begin_of_text|><|start|>user<|message|><|patch|>Describe this image.<|eot|><|start|>assistant
+    std::vector<int32_t> raw_prompt = {
+        200000, 200022, 1344, 200023,
+        vis.img_cfg.image_token_id,
+        74785, 419, 2168, 13, 200008, 200022, 140680
+    };
+    auto exp = expand_muse_glimmer_image_tokens(
+        raw_prompt, {img},
+        vis.img_cfg.image_token_id,
+        vis.img_cfg.image_start_token_id,
+        vis.img_cfg.image_end_token_id);
+    const int P = (int)exp.token_ids.size();
+    const int V = model.weights.cfg.vocab_size;
+    const int max_blks = (P + max_new + 64) / 16 + 4;
+    cudaStream_t st = model.ctx.stream;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_vidx = nullptr, *d_slots = nullptr;
+    int32_t *d_bt = nullptr, *d_cu = nullptr, *d_kv = nullptr, *d_ss = nullptr, *d_last = nullptr, *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_vidx, (size_t)exp.vision_token_positions.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 4));
+
+    std::vector<int32_t> h_bt(max_blks), h_pos(P), h_slots(P);
+    std::iota(h_bt.begin(), h_bt.end(), 0);
+    for (int i = 0; i < P; ++i) { h_pos[i] = i; h_slots[i] = i; }
+    int32_t h_cu[2] = {0, P};
+    int32_t h_kv = P, h_ss = 0, h_last = P - 1;
+
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, exp.token_ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_vidx, exp.vision_token_positions.data(), exp.vision_token_positions.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_kv, &h_kv, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_ss, &h_ss, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_last, &h_last, 4, cudaMemcpyHostToDevice, st));
+
+    model.forward_prefill(
+        d_tok, d_pos, d_slots, d_bt, d_cu, d_kv, d_ss,
+        1, P, P, max_blks, d_last, model.ws.logits, st, false,
+        d_vis_emb, d_vidx, (int)exp.vision_token_positions.size());
+    launch_argmax(model.ws.logits, d_top1, 1, V, st);
+    int32_t cur = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&cur, d_top1, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    printf("[muse_vision] Prefill %d tokens (%zu visual) OK, first_tok=%d\n",
+           P, exp.vision_token_positions.size(), cur);
+
+    std::vector<int32_t> gen = {cur};
+    for (int step = 1; step < max_new; ++step) {
+        int pos = P + step - 1;
+        int kvl = pos + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &cur, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kvl, 4, cudaMemcpyHostToDevice, st));
+        model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+        launch_argmax(model.ws.logits, d_top1, 1, V, st);
+        CUDA_CHECK(cudaMemcpyAsync(&cur, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        gen.push_back(cur);
+    }
+    printf("[muse_vision] Generated %zu tokens:", gen.size());
+    for (size_t i = 0; i < std::min<size_t>(gen.size(), 24); ++i) printf(" %d", gen[i]);
+    printf("\n");
+
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_vidx); cudaFree(d_slots);
+    cudaFree(d_bt); cudaFree(d_cu); cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last); cudaFree(d_top1);
+    cudaFree(d_vis_emb);
+    if (has_draft) draft.destroy();
+    vis.destroy();
+    model.destroy();
+    return 0;
+}
 
 int main(int argc, char** argv) {
     std::string mode = "stage1";
@@ -4460,6 +4627,7 @@ int main(int argc, char** argv) {
     int max_new = 256;
     int block_size = 8;
     bool explicit_bs = false;
+    bool explicit_draft_dir = false;
     bool use_dflash = false;
     bool draft_fp8 = true;
     bool fp8_lm_draft = true;
@@ -4485,11 +4653,12 @@ int main(int argc, char** argv) {
         else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
         else if (a == "--test-muse-glimmer") mode = "test_muse_glimmer";
         else if (a == "--test-muse-glimmer-dflash") mode = "test_muse_glimmer_dflash";
+        else if (a == "--test-muse-glimmer-vision") mode = "test_muse_glimmer_vision";
         else if (a == "--test-muse-nvfp4-dequant") mode = "test_muse_nvfp4_dequant";
         else if (a == "--test-muse-nvfp4-gemm") mode = "test_muse_nvfp4_gemm";
         else if (a == "--test-muse-nvfp4-loader") mode = "test_muse_nvfp4_loader";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
-        else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
+        else if (a == "--draft-dir" && i + 1 < argc) { draft_dir = argv[++i]; explicit_draft_dir = true; }
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
         else if (a == "--ple-offload" && i + 1 < argc) ple_offload = argv[++i];
         else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
@@ -4529,6 +4698,8 @@ int main(int argc, char** argv) {
         } else if (mode == "test_muse_glimmer_dflash") {
             int mg_bs = explicit_bs ? block_size : 0;
             return run_test_muse_glimmer_dflash(model_dir, draft_dir, prompt_ids, mg_bs, max_new, draft_fp8, use_graph);
+        } else if (mode == "test_muse_glimmer_vision") {
+            return run_test_muse_glimmer_vision(model_dir, draft_dir, image_path, dump_vis_out, max_new, explicit_draft_dir);
         } else if (mode == "test_muse_nvfp4_dequant") {
             return run_test_muse_nvfp4_dequant(model_dir, ref_dir);
         } else if (mode == "test_muse_nvfp4_gemm") {

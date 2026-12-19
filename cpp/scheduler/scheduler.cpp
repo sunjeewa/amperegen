@@ -74,6 +74,26 @@ void Scheduler::init(const EngineConfig& config) {
         muse_glimmer.init_context();
         muse_glimmer.load_weights(cfg.model_dir, cfg.muse_nvfp4_bf16_dequant);
 
+        // Optional Muse-Glimmer 50-layer ViT vision encoder (~1.75 GiB MXFP8+NVFP4 / ~3.75 GiB BF16)
+        {
+            size_t vf = 0, vt = 0;
+            CUDA_CHECK(cudaMemGetInfo(&vf, &vt));
+            bool want_vision = false;
+            if (cfg.vision_mode == "on" || cfg.vision_mode == "1" || cfg.vision_mode == "true") {
+                want_vision = true;
+            } else if (cfg.vision_mode == "off" || cfg.vision_mode == "0" || cfg.vision_mode == "false") {
+                want_vision = false;
+            } else {
+                want_vision = (vt >= (26ULL * 1024 * 1024 * 1024)) && (vf >= (6ULL * 1024 * 1024 * 1024));
+            }
+            if (want_vision) {
+                bool ok = muse_vision.load_weights(cfg.model_dir, muse_glimmer.ctx.stream, cfg.vision_max_pixels);
+                if (!ok && (cfg.vision_mode == "on" || cfg.vision_mode == "1" || cfg.vision_mode == "true")) {
+                    throw std::runtime_error("--vision on requested, but checkpoint has no model.vision_tower.* weights");
+                }
+            }
+        }
+
         if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
         {
@@ -629,6 +649,7 @@ void Scheduler::stop() {
     checkpoints_.clear();
 
     if (is_muse_glimmer()) {
+        muse_vision.destroy();
         if (enable_muse_dflash_) draft.destroy();
         muse_glimmer.destroy();
     } else if (is_qwen4()) {
@@ -1218,6 +1239,38 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
     if (is_muse_glimmer()) {
+        const __nv_bfloat16* chunk_vis_embeds = nullptr;
+        const int32_t* chunk_vis_indices = nullptr;
+        int chunk_vis_count = 0;
+
+        if (req->has_vision()) {
+            const int MH = muse_glimmer.weights.cfg.hidden_size;
+            if (off == 0 && !req->images.empty()) {
+                size_t emb_bytes = (size_t)req->num_vis_embeds * MH * sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMalloc(&req->d_vis_embeds, emb_bytes));
+                muse_vision.encode_images(muse_glimmer.ctx.cublas, req->images, req->d_vis_embeds, st);
+                req->images.clear();
+                req->images.shrink_to_fit();
+            }
+            auto it_lo = std::lower_bound(
+                req->vision_token_positions.begin(), req->vision_token_positions.end(), off);
+            auto it_hi = std::lower_bound(
+                it_lo, req->vision_token_positions.end(), off + chunk);
+            int v_lo = (int)(it_lo - req->vision_token_positions.begin());
+            int v_cnt = (int)(it_hi - it_lo);
+            if (v_cnt > 0 && req->d_vis_embeds != nullptr) {
+                int32_t* h_vidx = h_meta_ + (size_t)chunk * 2;
+                for (int i = 0; i < v_cnt; ++i) {
+                    h_vidx[i] = req->vision_token_positions[v_lo + i] - off;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_vis_idx_, h_vidx, (size_t)v_cnt * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st));
+                chunk_vis_embeds = req->d_vis_embeds + (size_t)v_lo * MH;
+                chunk_vis_indices = d_vis_idx_;
+                chunk_vis_count = v_cnt;
+            }
+        }
+
         int aux_lo = chunk;
         if (enable_muse_dflash_) {
             int win = draft.weights.spec.sliding_window;
@@ -1234,7 +1287,8 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
             1, chunk, chunk, max_blocks_per_seq_,
             is_last ? d_last_idx_ : nullptr,
             is_last ? muse_glimmer.ws.logits : nullptr,
-            st, /*capture_aux_hidden=*/need_aux);
+            st, /*capture_aux_hidden=*/need_aux,
+            chunk_vis_embeds, chunk_vis_indices, chunk_vis_count);
         if (need_aux) {
             int n_mat = chunk - aux_lo;
             int32_t* h_cs = h_meta_ + chunk;

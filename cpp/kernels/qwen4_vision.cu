@@ -48,7 +48,9 @@ __global__ void qwen4_vision_add_bias_pos_embed_kernel(
 
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         // Match PyTorch: patch_out = bf16(gemm + bias), pe = bf16(sum(w_k * pe_k)), out = bf16(patch_out + pe)
-        float pv = __bfloat162float(__float2bfloat16(__bfloat162float(row[d]) + __bfloat162float(patch_bias[d])));
+        float pv = patch_bias
+            ? __bfloat162float(__float2bfloat16(__bfloat162float(row[d]) + __bfloat162float(patch_bias[d])))
+            : __bfloat162float(row[d]);
         float pe = w0 * __bfloat162float(p0[d]) +
                    w1 * __bfloat162float(p1[d]) +
                    w2 * __bfloat162float(p2[d]) +
@@ -226,6 +228,7 @@ __device__ __forceinline__ void mma_m16n8k16_bf16_vis(
 //     Zero shuffles between QK^T and PV! Only ~11 KB SMEM -> high SM occupancy.
 //     Grid: (ceil(N / 64), num_heads), Block: 128
 // ============================================================================
+template <int D_PAD>
 __global__ void qwen4_vision_flash_attn_tc_kernel(
     const __nv_bfloat16* __restrict__ q,
     const __nv_bfloat16* __restrict__ k,
@@ -240,9 +243,8 @@ __global__ void qwen4_vision_flash_attn_tc_kernel(
 ) {
     constexpr int BQ = 64;
     constexpr int BK = 32;
-    constexpr int D_PAD = 80;
-    constexpr int D_K16 = D_PAD / 16; // 5
-    constexpr int D_N8  = D_PAD / 8;  // 10
+    constexpr int D_K16 = D_PAD / 16; // 5 for D=80, 6 for D=96
+    constexpr int D_N8  = D_PAD / 8;  // 10 for D=80, 12 for D=96
 
     const int h = blockIdx.y;
     const int cta_q_base = blockIdx.x * BQ;
@@ -648,7 +650,9 @@ __global__ void qwen4_vision_bias_gelu_kernel(
     size_t total = (size_t)N * D;
     if (idx >= total) return;
     int col = (int)(idx % (size_t)D);
-    float v = __bfloat162float(__float2bfloat16(__bfloat162float(x[idx]) + __bfloat162float(bias[col])));
+    float v = bias
+        ? __bfloat162float(__float2bfloat16(__bfloat162float(x[idx]) + __bfloat162float(bias[col])))
+        : __bfloat162float(x[idx]);
     float y;
     if constexpr (TANH_APPROX) {
         // PyTorch gelu_pytorch_tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
@@ -771,11 +775,11 @@ void qwen4_vision_flash_attn_launch(
     float scale = 1.0f / sqrtf((float)head_dim);
     if (head_dim <= 80) {
         dim3 grid((N + 63) / 64, num_heads);
-        qwen4_vision_flash_attn_tc_kernel<<<grid, 128, 0, stream>>>(
+        qwen4_vision_flash_attn_tc_kernel<80><<<grid, 128, 0, stream>>>(
             q, k, v, cu_seqlens, num_segs, out, N, num_heads, head_dim, scale);
     } else if (head_dim <= 96) {
-        dim3 grid((N + 3) / 4, num_heads);
-        qwen4_vision_flash_attn_kernel<96><<<grid, 128, 0, stream>>>(
+        dim3 grid((N + 63) / 64, num_heads);
+        qwen4_vision_flash_attn_tc_kernel<96><<<grid, 128, 0, stream>>>(
             q, k, v, cu_seqlens, num_segs, out, N, num_heads, head_dim, scale);
     } else {
         dim3 grid((N + 3) / 4, num_heads);

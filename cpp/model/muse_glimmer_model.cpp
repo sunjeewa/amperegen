@@ -1,6 +1,7 @@
 #include "model/muse_glimmer_model.hpp"
 #include "kernels/bf16_gemm.cuh"
 #include "kernels/kernels.cuh"
+#include "kernels/muse_glimmer_vision.cuh"
 #include "kernels/qwen4_kernels.cuh"
 #include <algorithm>
 #include <cstdio>
@@ -353,7 +354,10 @@ void MuseGlimmerModel::forward_prefill(
     const int32_t* d_last_token_indices,
     __nv_bfloat16* d_logits_out,
     cudaStream_t stream,
-    bool capture_aux_hidden
+    bool capture_aux_hidden,
+    const __nv_bfloat16* d_vis_embeds,
+    const int32_t* d_vis_indices,
+    int vis_count
 ) {
     if (total_T <= 0) return;
     if (total_T > ws.max_tokens) {
@@ -379,6 +383,10 @@ void MuseGlimmerModel::forward_prefill(
         launch_muse_normed_embed_lookup(
             d_token_ids, weights.embed_tokens, ws.residual,
             total_T, H, V, cfg.rms_norm_eps, stream);
+    }
+    if (d_vis_embeds != nullptr && d_vis_indices != nullptr && vis_count > 0) {
+        launch_muse_vis_scatter_embeds(
+            d_vis_embeds, d_vis_indices, ws.residual, vis_count, H, stream);
     }
     launch_muse_rmsnorm(
         ws.residual, weights.layers[0].input_layernorm, ws.norm_out,
