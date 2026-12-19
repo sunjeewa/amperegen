@@ -1,5 +1,7 @@
 #include "kernels/kernels.cuh"
 #include "kernels/bf16_gemm.cuh"
+#include "kernels/muse_glimmer_kernels.cuh"
+#include "kernels/qwen4_kernels.cuh"
 #include "loader/inkling2_loader.hpp"
 #include "loader/model_loader.hpp"
 #include "loader/muse_glimmer_loader.hpp"
@@ -3477,6 +3479,205 @@ int run_test_muse_nvfp4_dequant(const std::string& model_dir, const std::string&
     return all_ok ? 0 : 1;
 }
 
+// Validate the packed NVFP4 dense kernels (muse_glimmer_nvfp4.cu) against the
+// Phase-1 host-dequant oracle on real checkpoint tensors:
+//  1. GEMM: GPU-pack each sampled matrix (qwen4 MMA packers), run
+//     launch_muse_nvfp4_gemm on deterministic random activations, compare vs
+//     host-dequantized weights x CPU fp32 matmul (cosine / norm-ratio).
+//  2. Embed gather: launch_muse_nvfp4_embed_gather must be BIT-EXACT vs
+//     nvfp4_dequant_rows (same op order: e2m1 * (e4m3 * scale2), RNE to bf16).
+int run_test_muse_nvfp4_gemm(const std::string& model_dir) {
+    auto bf16_bits_to_float = [](uint16_t bits) -> float {
+        uint32_t u = ((uint32_t)bits) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_nvfp4) {
+        printf("Not a qualified NVFP4 Muse Glimmer checkpoint: %s\n", probe.reason.c_str());
+        return 1;
+    }
+    printf("Muse Glimmer NVFP4 packed-kernel validation (group %d)\n", probe.nvfp4_group_size);
+
+    SafetensorsShards nv;
+    nv.open_dir(model_dir);
+
+    const std::string pfx = nv.has("model.language_model.layers.0.self_attn.q_proj.weight")
+                                ? "model.language_model."
+                                : "model.";
+    constexpr int T = 3;
+    bool all_ok = true;
+
+    struct Sample { const std::string base; size_t N; size_t K; };
+    const std::vector<Sample> samples = {
+        {pfx + "layers.0.self_attn.q_proj.weight", 4096, 6656},
+        {pfx + "layers.26.self_attn.o_proj.weight", 6656, 4096},
+        {pfx + "layers.51.mlp.gate_proj.weight", 19968, 6656},
+        {pfx + "layers.51.mlp.down_proj.weight", 6656, 19968},
+    };
+
+    printf("%-44s %9s %10s %9s  %s\n", "tensor", "cosine", "norm_ratio", "min_cos", "verdict");
+    for (const auto& s : samples) {
+        const std::string wn = s.base, sn = s.base + "_scale", gn = s.base + "_scale_2";
+        if (!nv.has(wn) || !nv.has(sn) || !nv.has(gn)) {
+            printf("%-44s  MISSING tensors\n", s.base.c_str());
+            all_ok = false;
+            continue;
+        }
+        const auto& wi = nv.info(wn);
+        if (wi.dtype != DType::U8 || wi.shape.size() != 2 || (size_t)wi.shape[0] != s.N ||
+            (size_t)wi.shape[1] != s.K / 2) {
+            printf("%-44s  bad shape/dtype\n", s.base.c_str());
+            all_ok = false;
+            continue;
+        }
+        float scale2 = 0.0f;
+        std::memcpy(&scale2, nv.data_ptr(gn), sizeof(float));
+
+        const size_t u8_bytes = s.N * (s.K / 2);
+        const size_t sc_bytes = s.N * (s.K / 16);
+        std::vector<uint8_t> h_raw(u8_bytes), h_sc(sc_bytes);
+        std::memcpy(h_raw.data(), nv.data_ptr(wn), u8_bytes);
+        std::memcpy(h_sc.data(), nv.data_ptr(sn), sc_bytes);
+
+        uint8_t *d_raw = nullptr, *d_sc = nullptr, *d_pu8 = nullptr, *d_psc = nullptr;
+        float *d_ts2 = nullptr;
+        int32_t *d_flag = nullptr;
+        __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_raw, u8_bytes));
+        CUDA_CHECK(cudaMalloc(&d_sc, sc_bytes));
+        CUDA_CHECK(cudaMalloc(&d_pu8, u8_bytes));
+        CUDA_CHECK(cudaMalloc(&d_psc, sc_bytes));
+        CUDA_CHECK(cudaMalloc(&d_ts2, (s.N / 16) * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_flag, sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_x, (size_t)T * s.K * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)T * s.N * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(d_raw, h_raw.data(), u8_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), sc_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_flag, 0, sizeof(int32_t)));
+
+        qwen4_pack_nvfp4_u8_mma_launch(d_raw, d_pu8, (int)s.N, (int)s.K, nullptr);
+        qwen4_pack_nvfp4_scale_mma_launch(d_sc, d_psc, (int)s.N, (int)s.K, nullptr, d_flag);
+        std::vector<float> h_ts2(s.N / 16, scale2);
+        CUDA_CHECK(cudaMemcpy(d_ts2, h_ts2.data(), h_ts2.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Deterministic random activations in [-1.5, 1.5].
+        std::vector<uint16_t> h_x((size_t)T * s.K);
+        uint32_t rng = 0x1234567u;
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float u = (float)((rng >> 8) & 0xFFFFFFu) / 16777216.0f;
+            h_x[i] = float_to_bf16_bits((u * 2.0f - 1.0f) * 1.5f);
+        }
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_out, 0, (size_t)T * s.N * sizeof(__nv_bfloat16)));
+
+        int32_t h_flag = 1;
+        CUDA_CHECK(cudaMemcpy(&h_flag, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const bool all_normal = (h_flag == 0);
+        launch_muse_nvfp4_gemm(d_x, d_pu8, d_psc, d_ts2, d_out, T, (int)s.N, (int)s.K,
+                               /*all_normal_scales=*/all_normal, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> h_out((size_t)T * s.N);
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        // Oracle: host dequant (Phase-1 validated) + CPU fp32 matmul.
+        std::vector<uint16_t> w_bf(s.N * s.K);
+        nvfp4_dequant_rows(h_raw.data(), h_sc.data(), scale2, s.K, 0, s.N, w_bf.data());
+
+        double min_cos = 1.0;
+        bool ok = true;
+        for (int t = 0; t < T; ++t) {
+            double dot = 0, nq = 0, no = 0, d2 = 0;
+            for (size_t n = 0; n < s.N; ++n) {
+                const uint16_t* wr = &w_bf[n * s.K];
+                float acc = 0.0f;
+                for (size_t k = 0; k < s.K; ++k) {
+                    acc += bf16_bits_to_float(h_x[(size_t)t * s.K + k]) * bf16_bits_to_float(wr[k]);
+                }
+                const float o = bf16_bits_to_float(h_out[(size_t)t * s.N + n]);
+                dot += (double)acc * o;
+                nq += (double)acc * acc;
+                no += (double)o * o;
+                d2 += (double)(acc - o) * (double)(acc - o);
+            }
+            const double cos = dot / std::sqrt(nq * no);
+            const double ratio = std::sqrt(nq / no);
+            min_cos = std::min(min_cos, cos);
+            if (!(cos > 0.999 && ratio > 0.99 && ratio < 1.01)) ok = false;
+            if (t == 0) {
+                printf("%-44s %9.5f %10.5f %9.5f  %s (nrmse %.4f%s)\n", s.base.c_str(), cos, ratio, cos,
+                       ok ? "OK" : "FAIL", std::sqrt(d2 / no), all_normal ? "" : ", slow-scale path");
+            }
+        }
+        all_ok = all_ok && ok;
+
+        CUDA_CHECK(cudaFree(d_raw)); CUDA_CHECK(cudaFree(d_sc));
+        CUDA_CHECK(cudaFree(d_pu8)); CUDA_CHECK(cudaFree(d_psc));
+        CUDA_CHECK(cudaFree(d_ts2)); CUDA_CHECK(cudaFree(d_flag));
+        CUDA_CHECK(cudaFree(d_x));   CUDA_CHECK(cudaFree(d_out));
+    }
+
+    // ---- Embed gather: bit-exact vs host dequant of the same rows ----
+    {
+        const std::string wn = pfx + "embed_tokens.weight";
+        const std::string sn = wn + "_scale", gn = wn + "_scale_2";
+        const auto& wi = nv.info(wn);
+        const size_t V = (size_t)wi.shape[0], K = (size_t)wi.shape[1] * 2;
+        float scale2 = 0.0f;
+        std::memcpy(&scale2, nv.data_ptr(gn), sizeof(float));
+        const std::vector<int32_t> ids = {0, 5, 100000, (int32_t)V - 1};
+        const int T2 = (int)ids.size();
+
+        uint8_t *d_e = nullptr, *d_es = nullptr;
+        int32_t *d_ids = nullptr;
+        __nv_bfloat16 *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_e, V * (K / 2)));
+        CUDA_CHECK(cudaMalloc(&d_es, V * (K / 16)));
+        CUDA_CHECK(cudaMalloc(&d_ids, ids.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)T2 * K * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(d_e, nv.data_ptr(wn), V * (K / 2), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_es, nv.data_ptr(sn), V * (K / 16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_muse_nvfp4_embed_gather(d_ids, d_e, d_es, scale2, d_out, T2, (int)K, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> h_out((size_t)T2 * K);
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        const uint8_t* e_raw = static_cast<const uint8_t*>(nv.data_ptr(wn));
+        const uint8_t* e_sc = static_cast<const uint8_t*>(nv.data_ptr(sn));
+        size_t mismatches = 0;
+        int first_bad = -1;
+        for (int t = 0; t < T2; ++t) {
+            std::vector<uint16_t> row(K);
+            nvfp4_dequant_rows(e_raw + (size_t)ids[t] * (K / 2), e_sc + (size_t)ids[t] * (K / 16),
+                               scale2, K, 0, 1, row.data());
+            for (size_t i = 0; i < K; ++i) {
+                if (h_out[(size_t)t * K + i] != row[i]) {
+                    if (mismatches == 0) first_bad = (int)i;
+                    ++mismatches;
+                }
+            }
+        }
+        const bool ok = (mismatches == 0);
+        printf("%-44s %9s %10s %9s  %s (%zu/%zu bit mismatches%s)\n",
+               "embed_gather_bitexact", "-", "-", "-", ok ? "OK" : "FAIL", mismatches,
+               (size_t)T2 * K, first_bad >= 0 ? ", first at col " + std::to_string(first_bad) : "");
+        all_ok = all_ok && ok;
+
+        CUDA_CHECK(cudaFree(d_e)); CUDA_CHECK(cudaFree(d_es));
+        CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_out));
+    }
+
+    printf("%s: NVFP4 packed-kernel validation %s\n", model_dir.c_str(), all_ok ? "PASSED" : "FAILED");
+    return all_ok ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "stage1";
     std::string model_dir = "./models/Qwen3.8-27B-FP8";
@@ -3512,6 +3713,7 @@ int main(int argc, char** argv) {
         else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
         else if (a == "--test-muse-glimmer") mode = "test_muse_glimmer";
         else if (a == "--test-muse-nvfp4-dequant") mode = "test_muse_nvfp4_dequant";
+        else if (a == "--test-muse-nvfp4-gemm") mode = "test_muse_nvfp4_gemm";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
@@ -3550,6 +3752,8 @@ int main(int argc, char** argv) {
             return run_test_muse_glimmer(model_dir, ref_dir, max_new, use_graph);
         } else if (mode == "test_muse_nvfp4_dequant") {
             return run_test_muse_nvfp4_dequant(model_dir, ref_dir);
+        } else if (mode == "test_muse_nvfp4_gemm") {
+            return run_test_muse_nvfp4_gemm(model_dir);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

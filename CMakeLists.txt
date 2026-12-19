@@ -258,6 +258,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/inkling2_moe.cu
         cpp/kernels/inkling2_mtp.cu
         cpp/kernels/muse_glimmer.cu
+        cpp/kernels/muse_glimmer_nvfp4.cu
         cpp/kernels/qwen4_hc_ple.cu
         cpp/kernels/qwen4_gdn.cu
         cpp/kernels/qwen4_qsa.cu

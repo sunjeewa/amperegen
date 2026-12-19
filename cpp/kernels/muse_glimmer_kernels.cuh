@@ -205,4 +205,33 @@ void launch_muse_commit_swa_verify(
     int kv_dim,
     cudaStream_t stream);
 
+// ============================================================================
+// NVFP4 (modelopt g16) packed-weight dense path (see muse_glimmer_nvfp4.cu).
+// w_u8: uint4[N/16, K/64, 32], w_scale: uint2[N/16, K/64, 8] — the layout
+// produced by qwen4_pack_nvfp4_u8_mma_launch / qwen4_pack_nvfp4_scale_mma_launch.
+// tile_scale2: [N/16] per-n16-tile global scale (fused matrices carry one
+// scale2 per source matrix). Requires N % 64 == 0 and K % 64 == 0.
+// out[T,N] = x[T,K] @ W[N,K]^T (per-tile scaled).
+// ============================================================================
+void launch_muse_nvfp4_gemm(
+    const __nv_bfloat16* x,            // [T, K]
+    const uint8_t* w_u8,               // packed warp-MMA tiles
+    const uint8_t* w_scale,            // packed warp-MMA tiles
+    const float* tile_scale2,          // [N/16]
+    __nv_bfloat16* out,                // [T, N]
+    int T, int N, int K,
+    bool all_normal_scales,
+    cudaStream_t stream);
+
+// Row-major NVFP4 embedding gather (embedding is stored UNPACKED on purpose:
+// embed_u8 [V, K/2] + embed_scale [V, K/16] E4M3). Low nibble = even column.
+void launch_muse_nvfp4_embed_gather(
+    const int32_t* ids,                // [T]
+    const uint8_t* embed_u8,
+    const uint8_t* embed_scale,
+    float scale2,
+    __nv_bfloat16* out,                // [T, K]
+    int T, int K,
+    cudaStream_t stream);
+
 } // namespace amperegen
