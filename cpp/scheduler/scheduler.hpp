@@ -111,6 +111,7 @@ struct EngineConfig {
     std::string ple_offload = "auto";    // Qwen4 PLE table placement: "auto", "gpu", "cpu"
     std::string embed_offload = "auto";  // Qwen4 embed_tokens placement: "auto" (cpu on <28GB), "gpu", "cpu"
     std::string dense_fp8 = "auto";      // Qwen4 load-time FP8 dense linears: "auto" (on on <28GB), "on", "off"
+    bool muse_nvfp4_bf16_dequant = false; // MuseGlimmer NVFP4: host-dequant to BF16 at load (fallback; packed is default)
     int context_length = 200000;
     bool allow_auto_truncate = true;
     int max_running_requests = 16;
@@ -214,7 +215,9 @@ public:
     }
     int active_kv_block_size() const { return 16; }
     size_t active_weight_bytes() const {
-        if (is_muse_glimmer()) return muse_glimmer.weights.vram_bytes();
+        if (is_muse_glimmer()) {
+            return muse_glimmer.weights.vram_bytes() + (enable_muse_dflash_ ? draft.total_weight_bytes() : 0);
+        }
         if (is_qwen4()) {
             size_t spec_w = enable_qwen4_dflash_
                 ? draft.total_weight_bytes()
@@ -228,7 +231,8 @@ public:
     }
     size_t active_kv_cache_bytes() const {
         if (is_muse_glimmer()) {
-            return muse_glimmer.pools.kv_arena.used() + muse_glimmer.pools.state_arena.used();
+            return muse_glimmer.pools.kv_arena.used() + muse_glimmer.pools.state_arena.used() +
+                   (enable_muse_dflash_ ? draft.total_kv_bytes() : 0);
         }
         if (is_qwen4()) {
             size_t spec_kv = enable_qwen4_dflash_
@@ -243,13 +247,17 @@ public:
         return target.pools.kv_arena.used();
     }
     std::string weight_backend_id() const {
-        if (is_muse_glimmer()) return "muse_glimmer_bf16";
+        if (is_muse_glimmer()) return muse_glimmer.weights.nvfp4_packed ? "muse_glimmer_nvfp4" : "muse_glimmer_bf16";
         if (is_qwen4()) return qwen4.weights.ple.on_gpu ? "qwen4_nvfp4_ple_gpu" : "qwen4_nvfp4_ple_cpu";
         if (is_inkling2()) return "inkling2_nvfp4_mxfp8";
         return target.weights.backend ? target.weights.backend->id() : "unknown";
     }
     std::string weight_quant_desc() const {
-        if (is_muse_glimmer()) return "Muse-Glimmer-1.5-30B BF16 Dense (39 SWA-2048 + 13 Global NoPE, BF16 KV)";
+        if (is_muse_glimmer()) {
+            return muse_glimmer.weights.nvfp4_packed
+                ? "Muse-Glimmer-1.5-30B NVFP4 Packed (39 SWA-2048 + 13 Global NoPE, BF16 KV)"
+                : "Muse-Glimmer-1.5-30B BF16 Dense (39 SWA-2048 + 13 Global NoPE, BF16 KV)";
+        }
         if (is_qwen4()) {
             return qwen4.weights.ple.on_gpu
                 ? "Qwen4-35B-A3B NVFP4 MoE + BF16 GDN/QSA/HC + FP8 PLE (GPU VRAM)"
@@ -259,7 +267,7 @@ public:
         return target.weights.backend ? target.weights.backend->description() : "unknown";
     }
     std::string spec_algorithm_name() const {
-        if (is_muse_glimmer()) return "NONE";
+        if (is_muse_glimmer()) return enable_muse_dflash_ ? "DFLASH" : "NONE";
         if (is_qwen4()) {
             if (enable_qwen4_dflash_) return "DFLASH";
             return enable_qwen4_mtp_ ? "QWEN4_MTP" : "NONE";
@@ -280,6 +288,7 @@ private:
     bool qwen4_has_mtp_ = false;
     bool enable_qwen4_mtp_ = false;
     bool enable_qwen4_dflash_ = false;
+    bool enable_muse_dflash_ = false;
 
     cudaStream_t active_stream() const {
         if (is_muse_glimmer()) return muse_glimmer.ctx.stream;
@@ -317,6 +326,7 @@ private:
     void active_copy_state_slot(int dst, int src, cudaStream_t st) {
         if (is_muse_glimmer()) {
             muse_glimmer.copy_state_slot(dst, src, st);
+            if (enable_muse_dflash_) draft.copy_kv_slot(dst, src, st);
         } else if (is_qwen4()) {
             qwen4.copy_state_slot(dst, src, st);
             if (enable_qwen4_dflash_) draft.copy_kv_slot(dst, src, st);

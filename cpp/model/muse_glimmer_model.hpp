@@ -104,7 +104,7 @@ public:
     int capture_layer_ids[16] = {};
 
     void init_context();
-    void load_weights(const std::string& model_dir);
+    void load_weights(const std::string& model_dir, bool force_nvfp4_bf16_dequant = false);
     void init_workspace_and_pools(
         int max_prefill_chunk,
         int max_state_slots,
@@ -163,6 +163,18 @@ public:
         bool capture_aux_hidden = false);
 
     void destroy();
+
+private:
+    // Packed-NVFP4 GEMM helpers (no-op dispatch handled by call sites via
+    // weights.nvfp4_packed). `prefill` versions dequantize the packed sources
+    // into weights.nvfp4.scratch and reuse gemm_bf16_tn; non-prefill versions
+    // run launch_muse_nvfp4_gemm directly on the packed tiles (CUDA-graph safe).
+    void nvfp4_gemm_packed(
+        const MuseGlimmerNvfp4Fused& m,
+        const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t stream);
+    void nvfp4_gemm_prefill(
+        const MuseGlimmerNvfp4Fused& m,
+        const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t stream);
 };
 
 } // namespace amperegen

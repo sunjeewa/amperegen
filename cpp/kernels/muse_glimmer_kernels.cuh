@@ -213,6 +213,9 @@ void launch_muse_commit_swa_verify(
 // scale2 per source matrix). Requires N % 64 == 0 and K % 64 == 0.
 // out[T,N] = x[T,K] @ W[N,K]^T (per-tile scaled).
 // ============================================================================
+// Pre-allocate static Split-K scratch before CUDA graph capture (idempotent).
+void muse_nvfp4_ensure_scratch();
+
 void launch_muse_nvfp4_gemm(
     const __nv_bfloat16* x,            // [T, K]
     const uint8_t* w_u8,               // packed warp-MMA tiles
@@ -223,8 +226,22 @@ void launch_muse_nvfp4_gemm(
     bool all_normal_scales,
     cudaStream_t stream);
 
-// Row-major NVFP4 embedding gather (embedding is stored UNPACKED on purpose:
+// Row-major NVFP4 embedding lookup (embedding is stored UNPACKED:
 // embed_u8 [V, K/2] + embed_scale [V, K/16] E4M3). Low nibble = even column.
+// Bounds-checks token IDs to [0, vocab_size). When apply_rms_norm == true,
+// applies weightless RMSNorm (MuseGlimmerTextNormedEmbedding) in a single launch.
+void launch_muse_nvfp4_embed_lookup(
+    const int32_t* ids,                // [T]
+    const uint8_t* embed_u8,
+    const uint8_t* embed_scale,
+    float scale2,
+    __nv_bfloat16* out,                // [T, K]
+    int T, int K, int vocab_size,
+    bool apply_rms_norm,
+    float rms_eps,
+    cudaStream_t stream);
+
+// Convenience raw (un-normed) embed gather wrapper (used by tests & DFlash-2).
 void launch_muse_nvfp4_embed_gather(
     const int32_t* ids,                // [T]
     const uint8_t* embed_u8,
@@ -232,6 +249,7 @@ void launch_muse_nvfp4_embed_gather(
     float scale2,
     __nv_bfloat16* out,                // [T, K]
     int T, int K,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int vocab_size = 0);
 
 } // namespace amperegen

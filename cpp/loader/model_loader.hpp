@@ -1,5 +1,6 @@
 #pragma once
 #include "kernels/kernels.cuh"
+#include "loader/muse_glimmer_loader.hpp"
 #include "model/model_config.hpp"
 #include "runtime/cuda_utils.cuh"
 #include "weights/weight_backend.hpp"
@@ -69,14 +70,24 @@ struct DraftLayerWeights {
     __nv_bfloat16* o_bf16 = nullptr;
     __nv_bfloat16* gate_up_bf16 = nullptr;
     __nv_bfloat16* down_bf16 = nullptr;
+
+    // Native W4A16 NVFP4 packed weights (used by Muse-Glimmer-1.5-30B-NVFP4-assistant)
+    MuseGlimmerNvfp4Fused qkv_nvfp4;
+    MuseGlimmerNvfp4Fused kv_only_nvfp4; // zero-copy row-tile slice of qkv_nvfp4!
+    MuseGlimmerNvfp4Fused o_nvfp4;
+    MuseGlimmerNvfp4Fused gate_up_nvfp4;
+    MuseGlimmerNvfp4Fused down_nvfp4;
 };
 
 struct DraftWeights {
     GpuArena arena;
     DFlash2Spec spec;
     bool use_fp8 = true;
+    bool use_nvfp4 = false;
+    bool nvfp4_all_normal_scales = false;
     QuantLinearWeight fc_fp8;                    // [H, num_capture * H]
-    __nv_bfloat16* fc_bf16 = nullptr;            // [H, num_capture * H] (if !use_fp8)
+    __nv_bfloat16* fc_bf16 = nullptr;            // [H, num_capture * H] (if !use_fp8 && !use_nvfp4)
+    MuseGlimmerNvfp4Fused fc_nvfp4;              // [H, num_capture * H] (if use_nvfp4)
     __nv_bfloat16* hidden_norm = nullptr;        // [H]
     __nv_bfloat16* final_norm = nullptr;         // [H]
     __nv_bfloat16* pred_codebook = nullptr;      // [vocab, selector_rank]

@@ -1,10 +1,12 @@
 #include "model/muse_glimmer_model.hpp"
 #include "kernels/bf16_gemm.cuh"
 #include "kernels/kernels.cuh"
+#include "kernels/qwen4_kernels.cuh"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
+#include <vector>
 
 namespace amperegen {
 
@@ -41,10 +43,90 @@ void gemm_bf16_tn(
 void MuseGlimmerModel::init_context() {
     ctx.init();
     bf16_gemm_ensure_scratch();
+    muse_nvfp4_ensure_scratch();
 }
 
-void MuseGlimmerModel::load_weights(const std::string& model_dir) {
-    load_muse_glimmer_weights(model_dir, weights, ctx.stream);
+void MuseGlimmerModel::load_weights(const std::string& model_dir, bool force_nvfp4_bf16_dequant) {
+    load_muse_glimmer_weights(model_dir, weights, ctx.stream, force_nvfp4_bf16_dequant);
+}
+
+// Packed-NVFP4 decode/verify GEMM: uses fast warp-MMA Split-K + multi-M_TILES kernel
+// for M <= 32, and seamlessly switches to N-tiled dequant + cuBLAS for M > 32
+// (both paths are 100% CUDA-graph safe: zero syncs, zero allocations).
+void MuseGlimmerModel::nvfp4_gemm_packed(
+    const MuseGlimmerNvfp4Fused& m,
+    const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t stream)
+{
+    if (M > 32) {
+        nvfp4_gemm_prefill(m, x, out, M, stream);
+        return;
+    }
+    launch_muse_nvfp4_gemm(x, m.u8, m.scale, m.tile_s2, out,
+                           M, (int)m.N, (int)m.K,
+                           weights.nvfp4.all_normal_scales, stream);
+}
+
+// Packed-NVFP4 prefill GEMM: M <= 32 runs packed TC GEMM directly; M > 32
+// dequantizes into the 256 MiB BF16 tile scratch (single-shot when full matrix
+// fits, or N-tiled per source with ldc=N) and runs cuBLAS Tensor Cores.
+void MuseGlimmerModel::nvfp4_gemm_prefill(
+    const MuseGlimmerNvfp4Fused& m,
+    const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t stream)
+{
+    if (M <= 32) {
+        launch_muse_nvfp4_gemm(x, m.u8, m.scale, m.tile_s2, out,
+                               M, (int)m.N, (int)m.K,
+                               weights.nvfp4.all_normal_scales, stream);
+        return;
+    }
+    const size_t N = m.N;
+    const size_t K = m.K;
+    const size_t KT = K / 64;
+    __nv_bfloat16* scratch = weights.nvfp4.scratch;
+    const size_t scratch_elems = weights.nvfp4.scratch_bytes / sizeof(__nv_bfloat16);
+
+    if (N * K <= scratch_elems) {
+        size_t tile_begin = 0;
+        for (const auto& s : m.sources) {
+            qwen4_dequant_nvfp4_matrix_launch(m.u8 + tile_begin * 512,
+                                              m.scale + tile_begin * 64,
+                                              s.scale2,
+                                              scratch + s.row_begin * K,
+                                              (int)s.rows, (int)K, stream);
+            tile_begin += (s.rows / 16) * KT;
+        }
+        gemm_bf16_tn(ctx.cublas, x, scratch, out, M, (int)N, (int)K, stream);
+        return;
+    }
+
+    // N-tiled dequant + cuBLAS GEMM (writes each [M, chunk_rows] slice directly with ldc = N!)
+    const size_t max_rows = (scratch_elems / K) & ~15ULL;
+    CUBLAS_CHECK(cublasSetStream(ctx.cublas, stream));
+    const float alpha = 1.0f, beta = 0.0f;
+    size_t tile_begin = 0;
+    for (const auto& s : m.sources) {
+        size_t done = 0;
+        while (done < s.rows) {
+            const size_t chunk = std::min(max_rows, s.rows - done);
+            const size_t t_off = tile_begin + (done / 16) * KT;
+            qwen4_dequant_nvfp4_matrix_launch(m.u8 + t_off * 512,
+                                              m.scale + t_off * 64,
+                                              s.scale2,
+                                              scratch,
+                                              (int)chunk, (int)K, stream);
+            CUBLAS_CHECK(cublasGemmEx(
+                ctx.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                (int)chunk, M, (int)K,
+                &alpha,
+                scratch, CUDA_R_16BF, (int)K,
+                x, CUDA_R_16BF, (int)K,
+                &beta,
+                out + s.row_begin + done, CUDA_R_16BF, (int)N,
+                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+            done += chunk;
+        }
+        tile_begin += (s.rows / 16) * KT;
+    }
 }
 
 void MuseGlimmerModel::set_dflash_capture_layers(const int* layer_ids, int count) {
@@ -288,9 +370,16 @@ void MuseGlimmerModel::forward_prefill(
     const int gate_off = Q_DIM + 2 * KV_DIM;
 
     // 1) Weightless RMSNormed embedding lookup + layer 0 input_layernorm
-    launch_muse_normed_embed_lookup(
-        d_token_ids, weights.embed_tokens, ws.residual,
-        total_T, H, V, cfg.rms_norm_eps, stream);
+    if (weights.nvfp4_packed) {
+        launch_muse_nvfp4_embed_lookup(
+            d_token_ids, weights.nvfp4.embed_u8, weights.nvfp4.embed_scale,
+            weights.nvfp4.embed_scale2, ws.residual,
+            total_T, H, V, /*apply_rms_norm=*/true, cfg.rms_norm_eps, stream);
+    } else {
+        launch_muse_normed_embed_lookup(
+            d_token_ids, weights.embed_tokens, ws.residual,
+            total_T, H, V, cfg.rms_norm_eps, stream);
+    }
     launch_muse_rmsnorm(
         ws.residual, weights.layers[0].input_layernorm, ws.norm_out,
         total_T, H, cfg.rms_norm_eps, /*gemma_plus_one=*/true, stream);
@@ -306,7 +395,11 @@ void MuseGlimmerModel::forward_prefill(
         const int lidx = cfg.layer_local_idx[l];
 
         // 2a) Fused Q/K/V/Gate projection
-        gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_qkvg, ws.qkvg_buf, total_T, QKVG_DIM, H, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_prefill(lw.p_qkvg, ws.norm_out, ws.qkvg_buf, total_T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_qkvg, ws.qkvg_buf, total_T, QKVG_DIM, H, stream);
+        }
 
         // 2b) Weightless QK RMSNorm (* qk_scale on Q) + Optional NeoX RoPE + KV write (staged to k_tmp/v_tmp for SWA)
         launch_muse_qkv_prep_and_kv_write(
@@ -345,16 +438,28 @@ void MuseGlimmerModel::forward_prefill(
         }
 
         // 2d) O projection + Fused post_attn_norm + residual add + pre_ffn_norm
-        gemm_bf16_tn(ctx.cublas, ws.attn_out, lw.w_o, ws.sub_out, total_T, H, Q_DIM, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_prefill(lw.p_o, ws.attn_out, ws.sub_out, total_T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.attn_out, lw.w_o, ws.sub_out, total_T, H, Q_DIM, stream);
+        }
         launch_muse_post_norm_add_next_norm(
             ws.sub_out, ws.residual,
             lw.post_attention_layernorm, lw.pre_feedforward_layernorm, ws.norm_out,
             total_T, H, cfg.post_norm_eps, cfg.rms_norm_eps, /*next_gemma_plus_one=*/true, stream);
 
         // 2e) Fused Gate+Up MLP -> SiLU*Mul -> Down projection
-        gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_gate_up, ws.gate_up_buf, total_T, 2 * INTER, H, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_prefill(lw.p_gate_up, ws.norm_out, ws.gate_up_buf, total_T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_gate_up, ws.gate_up_buf, total_T, 2 * INTER, H, stream);
+        }
         launch_silu_mul(ws.gate_up_buf, ws.mlp_mid, total_T, INTER, stream);
-        gemm_bf16_tn(ctx.cublas, ws.mlp_mid, lw.w_down, ws.sub_out, total_T, H, INTER, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_prefill(lw.p_down, ws.mlp_mid, ws.sub_out, total_T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.mlp_mid, lw.w_down, ws.sub_out, total_T, H, INTER, stream);
+        }
 
         // 2f) Fused post_ffn_norm + residual add + next layer input_layernorm (or final plain RMSNorm)
         const bool has_next = (l + 1 < cfg.num_layers);
@@ -375,10 +480,18 @@ void MuseGlimmerModel::forward_prefill(
     if (d_logits_out != nullptr) {
         if (d_last_token_indices != nullptr) {
             launch_muse_gather_rows(ws.norm_out, d_last_token_indices, ws.gathered_h, B, H, stream);
-            gemm_bf16_tn(ctx.cublas, ws.gathered_h, weights.lm_head, d_logits_out, B, V, H, stream);
+            if (weights.nvfp4_packed) {
+                nvfp4_gemm_prefill(weights.nvfp4.lm_head, ws.gathered_h, d_logits_out, B, stream);
+            } else {
+                gemm_bf16_tn(ctx.cublas, ws.gathered_h, weights.lm_head, d_logits_out, B, V, H, stream);
+            }
             launch_muse_logit_softcap(d_logits_out, B, V, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
         } else {
-            gemm_bf16_tn(ctx.cublas, ws.norm_out, weights.lm_head, d_logits_out, total_T, V, H, stream);
+            if (weights.nvfp4_packed) {
+                nvfp4_gemm_prefill(weights.nvfp4.lm_head, ws.norm_out, d_logits_out, total_T, stream);
+            } else {
+                gemm_bf16_tn(ctx.cublas, ws.norm_out, weights.lm_head, d_logits_out, total_T, V, H, stream);
+            }
             launch_muse_logit_softcap(d_logits_out, total_T, V, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
         }
     }
@@ -412,9 +525,16 @@ void MuseGlimmerModel::forward_decode(
     const int V = cfg.vocab_size;
     const int gate_off = Q_DIM + 2 * KV_DIM;
 
-    launch_muse_normed_embed_lookup(
-        d_token_ids, weights.embed_tokens, ws.residual,
-        T, H, V, cfg.rms_norm_eps, stream);
+    if (weights.nvfp4_packed) {
+        launch_muse_nvfp4_embed_lookup(
+            d_token_ids, weights.nvfp4.embed_u8, weights.nvfp4.embed_scale,
+            weights.nvfp4.embed_scale2, ws.residual,
+            T, H, V, /*apply_rms_norm=*/true, cfg.rms_norm_eps, stream);
+    } else {
+        launch_muse_normed_embed_lookup(
+            d_token_ids, weights.embed_tokens, ws.residual,
+            T, H, V, cfg.rms_norm_eps, stream);
+    }
     launch_muse_rmsnorm(
         ws.residual, weights.layers[0].input_layernorm, ws.norm_out,
         T, H, cfg.rms_norm_eps, /*gemma_plus_one=*/true, stream);
@@ -433,7 +553,11 @@ void MuseGlimmerModel::forward_decode(
         __nv_bfloat16* ver_v = (is_swa && !commit_inplace && lidx < (int)ws.swa_verify_v.size())
             ? ws.swa_verify_v[lidx] : nullptr;
 
-        gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_qkvg, ws.qkvg_buf, T, QKVG_DIM, H, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_packed(lw.p_qkvg, ws.norm_out, ws.qkvg_buf, T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_qkvg, ws.qkvg_buf, T, QKVG_DIM, H, stream);
+        }
 
         launch_muse_qkv_prep_and_kv_write(
             ws.qkvg_buf, ws.rope_cos, ws.rope_sin,
@@ -461,15 +585,27 @@ void MuseGlimmerModel::forward_decode(
             cfg.num_q_heads, cfg.num_kv_heads, cfg.sliding_window,
             is_swa, commit_inplace, stream);
 
-        gemm_bf16_tn(ctx.cublas, ws.attn_out, lw.w_o, ws.sub_out, T, H, Q_DIM, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_packed(lw.p_o, ws.attn_out, ws.sub_out, T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.attn_out, lw.w_o, ws.sub_out, T, H, Q_DIM, stream);
+        }
         launch_muse_post_norm_add_next_norm(
             ws.sub_out, ws.residual,
             lw.post_attention_layernorm, lw.pre_feedforward_layernorm, ws.norm_out,
             T, H, cfg.post_norm_eps, cfg.rms_norm_eps, /*next_gemma_plus_one=*/true, stream);
 
-        gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_gate_up, ws.gate_up_buf, T, 2 * INTER, H, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_packed(lw.p_gate_up, ws.norm_out, ws.gate_up_buf, T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.norm_out, lw.w_gate_up, ws.gate_up_buf, T, 2 * INTER, H, stream);
+        }
         launch_silu_mul(ws.gate_up_buf, ws.mlp_mid, T, INTER, stream);
-        gemm_bf16_tn(ctx.cublas, ws.mlp_mid, lw.w_down, ws.sub_out, T, H, INTER, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_packed(lw.p_down, ws.mlp_mid, ws.sub_out, T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.mlp_mid, lw.w_down, ws.sub_out, T, H, INTER, stream);
+        }
 
         const bool has_next = (l + 1 < cfg.num_layers);
         const __nv_bfloat16* next_w = has_next ? weights.layers[l + 1].input_layernorm : weights.final_norm;
@@ -486,7 +622,11 @@ void MuseGlimmerModel::forward_decode(
     }
 
     if (d_logits_out != nullptr) {
-        gemm_bf16_tn(ctx.cublas, ws.norm_out, weights.lm_head, d_logits_out, T, V, H, stream);
+        if (weights.nvfp4_packed) {
+            nvfp4_gemm_packed(weights.nvfp4.lm_head, ws.norm_out, d_logits_out, T, stream);
+        } else {
+            gemm_bf16_tn(ctx.cublas, ws.norm_out, weights.lm_head, d_logits_out, T, V, H, stream);
+        }
         launch_muse_logit_softcap(d_logits_out, T, V, cfg.output_multiplier, cfg.final_logit_softcapping, stream);
     }
 }

@@ -8,6 +8,7 @@
 namespace amperegen {
 
 class Qwen4Model;
+class MuseGlimmerModel;
 
 struct DraftKVPool {
     GpuArena arena;
@@ -55,18 +56,31 @@ struct DraftWorkspace {
     float* rope_cos = nullptr;
     float* rope_sin = nullptr;
 
-    // Optional owned scratch for FP8/INT4 quantized linear GEMMs (used when target is Qwen4Model)
+    // Optional owned scratch for FP8/INT4/NVFP4 quantized linear GEMMs
     float* d_splitk_scratch = nullptr;
     __nv_bfloat16* d_bf16_w_scratch = nullptr;
+    size_t d_bf16_w_scratch_bytes = 0;
 };
 
 struct DFlash2TargetView {
     cublasHandle_t cublas = nullptr;
     const __nv_bfloat16* embed_tokens = nullptr;
+    const uint8_t* embed_u8 = nullptr;
+    const uint8_t* embed_scale = nullptr;
+    float embed_scale2 = 0.0f;
+    bool norm_embed = false;
+    float embed_rms_eps = 1e-5f;
+
     const __nv_bfloat16* lm_head_bf16 = nullptr;
     const QuantLinearWeight* lm_head_quant = nullptr;
+    const MuseGlimmerNvfp4Fused* lm_head_nvfp4 = nullptr;
+    bool lm_head_nvfp4_normal_scales = false;
+    float lm_output_multiplier = 1.0f;
+    float lm_logit_softcap = 0.0f;
+
     float* d_splitk_scratch = nullptr;
     __nv_bfloat16* d_bf16_w_scratch = nullptr;
+    size_t d_bf16_w_scratch_bytes = 0;
 };
 
 class DFlash2Model {
@@ -96,6 +110,16 @@ public:
         int max_rope_pos,
         cudaStream_t stream);
 
+    void init_for_muse_glimmer(
+        const std::string& draft_dir,
+        MuseGlimmerModel& target,
+        bool quantize_to_fp8,
+        int max_slots,
+        int max_bs,
+        int max_block_size,
+        int max_rope_pos,
+        cudaStream_t stream);
+
     // Materialize target aux_hidden [num_tokens, fc_in_dim] into draft KV ring buffer!
     // Used both after prompt prefill (d_commit_lens=nullptr) and after verify commit (skips col >= commit_lens[b]!).
     void materialize_context_kv(
@@ -110,6 +134,16 @@ public:
 
     void materialize_context_kv(
         Qwen4Model& target,
+        const __nv_bfloat16* d_aux_hidden,
+        const int32_t* d_positions,
+        const int32_t* d_draft_slots,
+        int num_tokens,
+        cudaStream_t stream,
+        const int32_t* d_commit_lens = nullptr,
+        int block_size = 0);
+
+    void materialize_context_kv(
+        MuseGlimmerModel& target,
         const __nv_bfloat16* d_aux_hidden,
         const int32_t* d_positions,
         const int32_t* d_draft_slots,
@@ -151,6 +185,21 @@ public:
         int block_size,
         cudaStream_t stream);
 
+    void propose_candidates(
+        MuseGlimmerModel& target,
+        const int32_t* d_anchor_ids,
+        const int32_t* d_prefix_lens,
+        const int32_t* d_draft_slots,
+        const float* d_temperatures,
+        const uint8_t* d_greedy_mask,
+        const float* d_uniforms,
+        int32_t* d_draft_block_ids_scratch,
+        int32_t* d_draft_positions_scratch,
+        int32_t* d_out_candidates,
+        int B,
+        int block_size,
+        cudaStream_t stream);
+
     void copy_kv_slot(int dst_slot, int src_slot, cudaStream_t stream);
 
     size_t total_weight_bytes() const { return weights.arena.used() + draft_lm_arena.used(); }
@@ -167,6 +216,7 @@ private:
         int max_block_size,
         int max_rope_pos,
         bool alloc_quant_scratch,
+        size_t nvfp4_tile_scratch_bytes,
         cudaStream_t stream);
 
     void materialize_context_kv_impl(

@@ -57,14 +57,22 @@ void Scheduler::init(const EngineConfig& config) {
             throw std::runtime_error("MuseGlimmer checkpoint qualification failed: " + muse_probe.reason);
         }
         model_family_ = ModelFamily::MUSE_GLIMMER;
-        if (cfg.explicit_draft_dir && !cfg.draft_dir.empty()) {
-            fprintf(stderr, "[scheduler] Note: MuseGlimmer DFlash-2 assistant draft support is not wired yet; running without speculative decoding.\n");
-        }
+        enable_muse_dflash_ = config.enable_dflash && cfg.explicit_draft_dir && !cfg.draft_dir.empty();
         cfg.enable_dflash = false;
-        cfg.block_size = 1;
+        DFlash2Spec dflash_spec = DFlash2Spec::muse_glimmer();
+        if (enable_muse_dflash_) {
+            dflash_spec = parse_dflash2_spec(cfg.draft_dir);
+            if (!cfg.explicit_block_size) {
+                cfg.block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, dflash_spec.block_size));
+            } else {
+                cfg.block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, cfg.block_size));
+            }
+        } else {
+            cfg.block_size = 1;
+        }
 
         muse_glimmer.init_context();
-        muse_glimmer.load_weights(cfg.model_dir);
+        muse_glimmer.load_weights(cfg.model_dir, cfg.muse_nvfp4_bf16_dequant);
 
         if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
@@ -72,26 +80,39 @@ void Scheduler::init(const EngineConfig& config) {
             const auto& mc = muse_glimmer.weights.cfg;
             size_t free_b = 0, total_b = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            bool compact_vram = (free_b < (14ULL * 1024 * 1024 * 1024));
             if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 4096) {
                 cfg.chunked_prefill_size = (free_b >= (18ULL * 1024 * 1024 * 1024)) ? 4096 : 2048;
+            }
+            if (compact_vram && !cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) {
+                cfg.chunked_prefill_size = 2048;
             }
             if (!cfg.explicit_max_running && cfg.max_running_requests > 8) {
                 cfg.max_running_requests = (free_b >= (16ULL * 1024 * 1024 * 1024)) ? 8 : 4;
             }
+            if (compact_vram && !cfg.explicit_max_running && cfg.max_running_requests > 4) {
+                cfg.max_running_requests = 4;
+            }
             if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 8) {
-                cfg.prefix_cache_slots = 8;
+                cfg.prefix_cache_slots = compact_vram ? 2 : 8;
             }
 
             int active_slots = cfg.max_running_requests + 2;
             size_t swa_per_slot = (size_t)mc.num_local_layers * 2 * (size_t)mc.sliding_window * (size_t)mc.kv_dim() * 2;
+            size_t draft_kv_per_slot = enable_muse_dflash_
+                ? ((size_t)dflash_spec.num_layers * 2 * (size_t)dflash_spec.sliding_window *
+                   (size_t)dflash_spec.num_kv_heads * (size_t)dflash_spec.head_dim * 2)
+                : 0;
             size_t logits_per_slot = (size_t)mc.vocab_size * 2;
-            size_t bytes_per_slot = swa_per_slot + logits_per_slot;
+            size_t bytes_per_slot = swa_per_slot + draft_kv_per_slot + logits_per_slot;
             int rope_max_pos_est = std::max(65536, cfg.context_length + 1024);
-            size_t ws_est = (size_t)cfg.chunked_prefill_size * 220000ULL +
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * (enable_muse_dflash_ ? 290000ULL : 220000ULL) +
+                            (size_t)cfg.max_running_requests * (size_t)std::max(1, cfg.block_size) * 2000000ULL +
                             (size_t)rope_max_pos_est * 512ULL +
                             (256ULL * 1024 * 1024);
-            size_t headroom_b = 1536ULL * 1024 * 1024;
-            size_t base_fixed = ws_est + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t draft_fixed = enable_muse_dflash_ ? (2600ULL * 1024 * 1024) : 0;
+            size_t headroom_b = compact_vram ? (768ULL * 1024 * 1024) : (1536ULL * 1024 * 1024);
+            size_t base_fixed = ws_est + draft_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
 
             if (!cfg.explicit_kv_pool || cfg.kv_pool_bytes == 0 || cfg.kv_pool_bytes > avail_pools) {
@@ -122,14 +143,27 @@ void Scheduler::init(const EngineConfig& config) {
         int max_slots = active_slots + cfg.prefix_cache_slots;
         int rope_max_pos = std::max(65536, cfg.context_length + 1024);
 
+        if (enable_muse_dflash_) {
+            muse_glimmer.set_dflash_capture_layers(
+                dflash_spec.target_layer_ids,
+                dflash_spec.num_capture_layers);
+        }
+
         muse_glimmer.init_workspace_and_pools(
             cfg.chunked_prefill_size,
             max_slots,
             cfg.max_running_requests,
-            /*max_block_size=*/1,
+            std::max(1, cfg.block_size),
             cfg.kv_pool_bytes,
             rope_max_pos,
-            /*alloc_aux_hidden=*/false);
+            /*alloc_aux_hidden=*/enable_muse_dflash_);
+
+        if (enable_muse_dflash_) {
+            draft.init_for_muse_glimmer(
+                cfg.draft_dir, muse_glimmer, cfg.draft_fp8,
+                max_slots, cfg.max_running_requests, cfg.block_size,
+                rope_max_pos, muse_glimmer.ctx.stream);
+        }
     } else if (q4_probe.is_qwen4) {
         if (!q4_probe.ok) {
             throw std::runtime_error("Qwen4 checkpoint qualification failed: " + q4_probe.reason);
@@ -573,6 +607,7 @@ void Scheduler::stop() {
     checkpoints_.clear();
 
     if (is_muse_glimmer()) {
+        if (enable_muse_dflash_) draft.destroy();
         muse_glimmer.destroy();
     } else if (is_qwen4()) {
         if (enable_qwen4_dflash_) draft.destroy();
@@ -1138,12 +1173,33 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
     if (is_muse_glimmer()) {
+        int aux_lo = chunk;
+        if (enable_muse_dflash_) {
+            int win = draft.weights.spec.sliding_window;
+            if (off + chunk > prompt_len - win) {
+                aux_lo = std::min(aux_lo, std::max(0, (prompt_len - win) - off));
+            }
+            if (want_sys_ckpt && off + chunk > req->sys_prefix_len - win) {
+                aux_lo = std::min(aux_lo, std::max(0, (req->sys_prefix_len - win) - off));
+            }
+        }
+        bool need_aux = enable_muse_dflash_ && (aux_lo < chunk);
         muse_glimmer.forward_prefill(
             d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
             1, chunk, chunk, max_blocks_per_seq_,
             is_last ? d_last_idx_ : nullptr,
             is_last ? muse_glimmer.ws.logits : nullptr,
-            st, /*capture_aux_hidden=*/false);
+            st, /*capture_aux_hidden=*/need_aux);
+        if (need_aux) {
+            int n_mat = chunk - aux_lo;
+            int32_t* h_cs = h_meta_ + chunk;
+            for (int i = 0; i < n_mat; ++i) h_cs[i] = sslot;
+            CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, h_cs, (size_t)n_mat * 4, cudaMemcpyHostToDevice, st));
+            draft.materialize_context_kv(
+                muse_glimmer,
+                muse_glimmer.ws.aux_hidden + (size_t)aux_lo * draft.weights.spec.fc_in_dim(),
+                d_pos_ + aux_lo, d_ctx_slots_, n_mat, st);
+        }
     } else if (is_qwen4()) {
         int aux_lo = chunk;
         if (enable_qwen4_dflash_) {
@@ -1319,9 +1375,9 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         if (!r->sampling.is_greedy()) { all_greedy = false; break; }
     }
 
-    // Use Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) speculative decoding when enabled!
+    // Use Muse Glimmer DFlash2, Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) when enabled!
     bool run_spec = is_muse_glimmer()
-        ? false
+        ? enable_muse_dflash_
         : (is_qwen4()
             ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
             : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash));
@@ -1417,7 +1473,37 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         }
 
         auto enqueue_spec = [&]() {
-            if (is_qwen4() && enable_qwen4_dflash_) {
+            if (is_muse_glimmer() && enable_muse_dflash_) {
+                draft.propose_candidates(
+                    muse_glimmer, d_anchor_, d_prefix_len_, d_sslots_,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_ids_, d_draft_pos_, d_candidates_,
+                    B, q_len, st);
+                muse_glimmer.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, q_len, max_blocks_per_seq_, 65536,
+                    /*commit_inplace=*/false, muse_glimmer.ws.logits, st,
+                    /*capture_aux_hidden=*/true);
+                const int mv = muse_glimmer.weights.cfg.vocab_size;
+                if (all_greedy) {
+                    launch_argmax(muse_glimmer.ws.logits, d_top1_, B * q_len, mv, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        B, q_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        muse_glimmer.ws.logits, d_candidates_, draft.ws.topk_ids, draft.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        B, q_len, mv, st);
+                }
+                muse_glimmer.commit_verify(d_sslots_, d_draft_pos_, d_commit_, B, q_len, st);
+                draft.materialize_context_kv(
+                    muse_glimmer, muse_glimmer.ws.aux_hidden, d_draft_pos_, d_ctx_slots_,
+                    B * q_len, st, d_commit_, q_len);
+            } else if (is_qwen4() && enable_qwen4_dflash_) {
                 draft.propose_candidates(
                     qwen4, d_anchor_, d_prefix_len_, d_sslots_,
                     all_greedy ? nullptr : d_temps_,

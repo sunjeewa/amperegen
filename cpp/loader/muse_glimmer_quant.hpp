@@ -30,7 +30,10 @@ inline bool muse_glimmer_hf_quant_qualifies_nvfp4(const Json& hf_root, std::stri
     const Json::Object& layers = q.at("quantized_layers").as_object();
     size_t lm_entries = 0;
     for (const auto& [key, val] : layers) {
-        const bool is_lm = key.rfind("model.language_model", 0) == 0 || key == "lm_head";
+        const bool is_lm = key.rfind("model.language_model", 0) == 0 ||
+                           key.rfind("model.layers.", 0) == 0 ||
+                           key == "model.embed_tokens" ||
+                           key == "lm_head";
         if (!is_lm) continue; // vision tower / adapter entries are not loaded
         if (!val.is_object()) {
             out_reason = "quant entry for '" + key + "' is not an object";
