@@ -2056,5 +2056,171 @@ TEST(MuseGlimmerVisionKernelTest, DequantMxfp8Nvfp4FlashAttn96PixelShuffleAndSca
     ctx.destroy();
 }
 
+TEST(Qwen4KernelTest, MoeOutlierFp16AndNanRouterSafety) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    // 1) Verify all Qwen4 MoE routers never emit expert_id >= 256 or OOB even on NaN / +Inf / -Inf logits
+    {
+        constexpr int T = 4;
+        constexpr int E = Qwen4Config::NUM_EXPERTS;
+        std::vector<uint16_t> h_logits_u16((size_t)T * E);
+        // Row 0: all NaN (0x7FC0 in BF16)
+        for (int e = 0; e < E; ++e) h_logits_u16[0 * E + e] = 0x7FC0u;
+        // Row 1: all +Inf (0x7F80 in BF16)
+        for (int e = 0; e < E; ++e) h_logits_u16[1 * E + e] = 0x7F80u;
+        // Row 2: all -Inf (0xFF80 in BF16)
+        for (int e = 0; e < E; ++e) h_logits_u16[2 * E + e] = 0xFF80u;
+        // Row 3: mix of finite + NaN + +Inf
+        for (int e = 0; e < E; ++e) {
+            if (e % 3 == 0) h_logits_u16[3 * E + e] = 0x7FC0u;
+            else if (e % 3 == 1) h_logits_u16[3 * E + e] = 0x7F80u;
+            else {
+                __nv_bfloat16 b = __float2bfloat16((float)e * 0.01f);
+                std::memcpy(&h_logits_u16[3 * E + e], &b, 2);
+            }
+        }
+
+        __nv_bfloat16* d_logits = nullptr;
+        int32_t *d_ids = nullptr, *d_grp = nullptr;
+        float* d_w = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_logits, h_logits_u16.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_ids, (size_t)T * 8 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_w, (size_t)T * 8 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_grp, (size_t)T * 8 * 6 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemcpy(d_logits, h_logits_u16.data(), h_logits_u16.size() * 2, cudaMemcpyHostToDevice));
+
+        qwen4_moe_route_topk8_launch(d_logits, d_ids, d_w, T, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<int32_t> h_ids((size_t)T * 8);
+        std::vector<float> h_w((size_t)T * 8);
+        CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_w.data(), d_w, h_w.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_ids.size(); ++i) {
+            EXPECT_GE(h_ids[i], 0) << "prefill router negative id at " << i;
+            EXPECT_LT(h_ids[i], E) << "prefill router OOB id at " << i;
+            EXPECT_TRUE(std::isfinite(h_w[i])) << "prefill router non-finite weight at " << i;
+        }
+
+        qwen4_moe_route_topk8_and_group_launch(d_logits, d_ids, d_w, d_grp, T, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        CUDA_CHECK(cudaMemcpy(h_ids.data(), d_ids, h_ids.size() * 4, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_w.data(), d_w, h_w.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_ids.size(); ++i) {
+            EXPECT_GE(h_ids[i], 0) << "decode router negative id at " << i;
+            EXPECT_LT(h_ids[i], E) << "decode router OOB id at " << i;
+            EXPECT_TRUE(std::isfinite(h_w[i])) << "decode router non-finite weight at " << i;
+        }
+
+        cudaFree(d_logits); cudaFree(d_ids); cudaFree(d_w); cudaFree(d_grp);
+    }
+
+    // 2) Verify Qwen4 NVFP4 MoE prefill + decode handle outlier activations (>8190 and >65504)
+    //    without FP16 +/-Inf -> Inf*0 = NaN corruption!
+    {
+        constexpr int T = 20;
+        constexpr int H = Qwen4Config::HIDDEN_SIZE;
+        constexpr int I = Qwen4Config::MOE_INTER;
+        constexpr int E = Qwen4Config::NUM_EXPERTS;
+        constexpr size_t W13_U8_SZ = (size_t)E * (2 * I) * (H / 2);
+        constexpr size_t W13_SC_SZ = (size_t)E * (2 * I) * (H / 16);
+        constexpr size_t W2_U8_SZ  = (size_t)E * H * (I / 2);
+        constexpr size_t W2_SC_SZ  = (size_t)E * H * (I / 16);
+
+        uint8_t *d_w13_u8 = nullptr, *d_w13_sc = nullptr, *d_w2_u8 = nullptr, *d_w2_sc = nullptr;
+        float *d_w13_s2 = nullptr, *d_w2_s2 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_w13_u8, W13_U8_SZ));
+        CUDA_CHECK(cudaMalloc(&d_w13_sc, W13_SC_SZ));
+        CUDA_CHECK(cudaMalloc(&d_w13_s2, (size_t)E * 2 * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_w2_u8, W2_U8_SZ));
+        CUDA_CHECK(cudaMalloc(&d_w2_sc, W2_SC_SZ));
+        CUDA_CHECK(cudaMalloc(&d_w2_s2, (size_t)E * sizeof(float)));
+        // Mix of E2M1 zero nibbles (0x0) and non-zero nibbles (0x2 -> 1.0) so +/-Inf * 0.0 would trigger NaN!
+        CUDA_CHECK(cudaMemsetAsync(d_w13_u8, 0x20, W13_U8_SZ, st));
+        CUDA_CHECK(cudaMemsetAsync(d_w13_sc, 0x38, W13_SC_SZ, st)); // FP8 1.0
+        CUDA_CHECK(cudaMemsetAsync(d_w2_u8, 0x20, W2_U8_SZ, st));
+        CUDA_CHECK(cudaMemsetAsync(d_w2_sc, 0x38, W2_SC_SZ, st));
+        std::vector<float> h_s2_13(E * 2, 0.01f), h_s2_2(E, 0.01f);
+        CUDA_CHECK(cudaMemcpyAsync(d_w13_s2, h_s2_13.data(), h_s2_13.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_w2_s2, h_s2_2.data(), h_s2_2.size() * 4, cudaMemcpyHostToDevice, st));
+
+        std::vector<__nv_bfloat16> h_x((size_t)T * H, __float2bfloat16(0.5f));
+        // Inject extreme outliers (>8190 and >65504) into token 0 and token 19
+        for (int c = 0; c < 16; ++c) {
+            h_x[0 * H + c] = __float2bfloat16(12000.0f);
+            h_x[(T - 1) * H + c] = __float2bfloat16(100000.0f);
+        }
+        std::vector<int32_t> h_ids((size_t)T * 8);
+        std::vector<float> h_w((size_t)T * 8, 0.125f);
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < 8; ++k) h_ids[t * 8 + k] = (t * 3 + k) % E;
+        }
+
+        __nv_bfloat16 *d_x = nullptr, *d_out_pf = nullptr, *d_out_dec = nullptr, *d_out_sorted = nullptr, *d_mid = nullptr;
+        uint2 *d_x_mma = nullptr, *d_mid_mma = nullptr;
+        float *d_w = nullptr, *d_w_sorted = nullptr, *d_partial = nullptr;
+        int32_t *d_ids = nullptr, *d_cur = nullptr, *d_num_tiles = nullptr, *d_tok_idx = nullptr, *d_src2dst = nullptr, *d_grp = nullptr;
+        int4* d_tile_meta = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_pf, h_x.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_dec, h_x.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_out_sorted, (size_t)T * 8 * H * 2));
+        CUDA_CHECK(cudaMalloc(&d_mid, (size_t)T * 8 * I * 2));
+        CUDA_CHECK(cudaMalloc(&d_x_mma, (size_t)T * (H / 4) * sizeof(uint2)));
+        CUDA_CHECK(cudaMalloc(&d_mid_mma, (size_t)T * 8 * (I / 4) * sizeof(uint2)));
+        CUDA_CHECK(cudaMalloc(&d_w, h_w.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_w_sorted, h_w.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_partial, (size_t)T * 8 * H * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_cur, E * 4));
+        CUDA_CHECK(cudaMalloc(&d_num_tiles, 4));
+        CUDA_CHECK(cudaMalloc(&d_tok_idx, (size_t)T * 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_src2dst, (size_t)T * 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_grp, (size_t)T * 8 * 6 * 4));
+        CUDA_CHECK(cudaMalloc(&d_tile_meta, ((size_t)T * 8 + E) * sizeof(int4)));
+
+        CUDA_CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_w, h_w.data(), h_w.size() * 4, cudaMemcpyHostToDevice, st));
+
+        qwen4_moe_nvfp4_prefill_launch(
+            d_x, d_ids, d_w, d_w13_u8, d_w13_sc, d_w13_s2, d_w2_u8, d_w2_sc, d_w2_s2,
+            d_cur, d_tile_meta, d_num_tiles, d_tok_idx, d_src2dst, d_w_sorted,
+            d_x_mma, d_mid_mma, d_out_sorted, d_out_pf, T, st, true);
+        qwen4_moe_nvfp4_decode_launch(
+            d_x, d_ids, d_w, d_w13_u8, d_w13_sc, d_w13_s2, d_w2_u8, d_w2_sc, d_w2_s2,
+            d_mid, d_partial, d_grp, d_out_dec, 4, st, false, true);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> h_pf(h_x.size()), h_dec((size_t)4 * H);
+        CUDA_CHECK(cudaMemcpy(h_pf.data(), d_out_pf, h_pf.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(h_dec.data(), d_out_dec, h_dec.size() * 2, cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < h_pf.size(); ++i) {
+            float v = __bfloat162float(h_pf[i]);
+            ASSERT_TRUE(std::isfinite(v)) << "Prefill MoE produced non-finite value at " << i;
+        }
+        for (size_t i = 0; i < h_dec.size(); ++i) {
+            float v = __bfloat162float(h_dec[i]);
+            ASSERT_TRUE(std::isfinite(v)) << "Decode MoE produced non-finite value at " << i;
+        }
+
+        cudaFree(d_w13_u8); cudaFree(d_w13_sc); cudaFree(d_w13_s2);
+        cudaFree(d_w2_u8); cudaFree(d_w2_sc); cudaFree(d_w2_s2);
+        cudaFree(d_x); cudaFree(d_out_pf); cudaFree(d_out_dec);
+        cudaFree(d_out_sorted); cudaFree(d_mid); cudaFree(d_x_mma); cudaFree(d_mid_mma);
+        cudaFree(d_w); cudaFree(d_w_sorted); cudaFree(d_partial);
+        cudaFree(d_ids); cudaFree(d_cur); cudaFree(d_num_tiles);
+        cudaFree(d_tok_idx); cudaFree(d_src2dst); cudaFree(d_grp); cudaFree(d_tile_meta);
+    }
+
+    ctx.destroy();
+}
+
 } // namespace
 } // namespace amperegen

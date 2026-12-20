@@ -32,18 +32,21 @@ __global__ void qwen4_moe_route_topk8_kernel(
     float mx = -FLT_MAX;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = __bfloat162float(lrow[lane + i * 32]);
+        float x = __bfloat162float(lrow[lane + i * 32]);
+        v[i] = isfinite(x) ? x : -FLT_MAX;
         if (v[i] > mx) mx = v[i];
     }
     mx = warp_max(mx);
+    if (!isfinite(mx)) mx = 0.0f;
 
     float sum_e = 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
-        v[i] = expf(v[i] - mx);
+        v[i] = (v[i] > -FLT_MAX * 0.5f) ? expf(v[i] - mx) : 0.0f;
         sum_e += v[i];
     }
-    float inv_s = 1.0f / warp_sum(sum_e);
+    float total_e = warp_sum(sum_e);
+    float inv_s = (total_e > 0.0f && isfinite(total_e)) ? (1.0f / total_e) : 0.0f;
     #pragma unroll
     for (int i = 0; i < 8; ++i) {
         s_probs[lane + i * 32] = v[i] * inv_s;
@@ -72,6 +75,10 @@ __global__ void qwen4_moe_route_topk8_kernel(
                 best_v = ov;
                 best_e = oe;
             }
+        }
+        if (best_e >= Qwen4Config::NUM_EXPERTS) {
+            best_e = k;
+            best_v = 0.0f;
         }
         if (lane == 0) {
             chosen_id[k] = best_e;
@@ -129,18 +136,21 @@ qwen4_moe_route_topk8_and_group_kernel(
         float mx = -FLT_MAX;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            v[i] = __bfloat162float(__ldg(&lrow[lane + i * 32]));
+            float x = __bfloat162float(__ldg(&lrow[lane + i * 32]));
+            v[i] = isfinite(x) ? x : -FLT_MAX;
             if (v[i] > mx) mx = v[i];
         }
         mx = warp_max(mx);
+        if (!isfinite(mx)) mx = 0.0f;
 
         float sum_e = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            v[i] = expf(v[i] - mx);
+            v[i] = (v[i] > -FLT_MAX * 0.5f) ? expf(v[i] - mx) : 0.0f;
             sum_e += v[i];
         }
-        float inv_s = 1.0f / warp_sum(sum_e);
+        float total_e = warp_sum(sum_e);
+        float inv_s = (total_e > 0.0f && isfinite(total_e)) ? (1.0f / total_e) : 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
             v[i] *= inv_s;
@@ -170,6 +180,10 @@ qwen4_moe_route_topk8_and_group_kernel(
                     best_v = ov;
                     best_e = oe;
                 }
+            }
+            if (best_e >= Qwen4Config::NUM_EXPERTS) {
+                best_e = k;
+                best_v = 0.0f;
             }
             chosen_id[k] = best_e;
             chosen_p[k] = best_v;
@@ -363,17 +377,20 @@ qwen4_moe_route_sh_tc_fused_kernel(
                 float mx = -FLT_MAX;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    v[i] = __bfloat162float(__ldcg(&lrow[lane + i * 32]));
+                    float x = __bfloat162float(__ldcg(&lrow[lane + i * 32]));
+                    v[i] = isfinite(x) ? x : -FLT_MAX;
                     if (v[i] > mx) mx = v[i];
                 }
                 mx = warp_max(mx);
+                if (!isfinite(mx)) mx = 0.0f;
                 float sum_e = 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    v[i] = expf(v[i] - mx);
+                    v[i] = (v[i] > -FLT_MAX * 0.5f) ? expf(v[i] - mx) : 0.0f;
                     sum_e += v[i];
                 }
-                float inv_s = 1.0f / warp_sum(sum_e);
+                float total_e = warp_sum(sum_e);
+                float inv_s = (total_e > 0.0f && isfinite(total_e)) ? (1.0f / total_e) : 0.0f;
                 #pragma unroll
                 for (int i = 0; i < 8; ++i) v[i] *= inv_s;
 
@@ -398,6 +415,10 @@ qwen4_moe_route_sh_tc_fused_kernel(
                         if (ov > best_v || (ov == best_v && oe < best_e)) {
                             best_v = ov; best_e = oe;
                         }
+                    }
+                    if (best_e >= E) {
+                        best_e = k;
+                        best_v = 0.0f;
                     }
                     chosen_id[k] = best_e;
                     chosen_p[k] = best_v;
@@ -823,12 +844,12 @@ qwen4_nvfp4_w13_tc_kernel(
         int w_n = nr >> 4;
         int jr = nr & 15;
         int j = nb_cta + nr;
-        float outer_g16 = w13_scale2[e * 2 + 0] * 16.0f;
-        float outer_u16 = w13_scale2[e * 2 + 1] * 16.0f;
+        float outer_g128 = w13_scale2[e * 2 + 0] * 128.0f;
+        float outer_u128 = w13_scale2[e * 2 + 1] * 128.0f;
         float sv_g = (sh.sRed[w_n][0][0][jr][c] + sh.sRed[w_n][1][0][jr][c] +
-                      sh.sRed[w_n][2][0][jr][c] + sh.sRed[w_n][3][0][jr][c]) * outer_g16;
+                      sh.sRed[w_n][2][0][jr][c] + sh.sRed[w_n][3][0][jr][c]) * outer_g128;
         float sv_u = (sh.sRed[w_n][0][1][jr][c] + sh.sRed[w_n][1][1][jr][c] +
-                      sh.sRed[w_n][2][1][jr][c] + sh.sRed[w_n][3][1][jr][c]) * outer_u16;
+                      sh.sRed[w_n][2][1][jr][c] + sh.sRed[w_n][3][1][jr][c]) * outer_u128;
         int sl = s_slots[c];
         mid_out[(size_t)sl * INTER + j] = __float2bfloat16(silu_f(sv_g) * sv_u * topk_weights[sl]);
     }
@@ -926,19 +947,19 @@ qwen4_nvfp4_w2_tc_kernel(
         }
     }
 
-    const float outer16 = w2_scale2[e] * 16.0f;
+    const float outer128 = w2_scale2[e] * 128.0f;
     const int m0 = 2 * t;
     const int m1 = m0 + 1;
     if (m0 < cnt) {
         int sl0 = s_slots[m0];
-        partial_out[(size_t)sl0 * N + nb + g]     = c0 * outer16;
-        partial_out[(size_t)sl0 * N + nb + g + 8] = c2 * outer16;
+        partial_out[(size_t)sl0 * N + nb + g]     = c0 * outer128;
+        partial_out[(size_t)sl0 * N + nb + g + 8] = c2 * outer128;
     }
     if constexpr (IS_GROUPED) {
         if (m1 < cnt) {
             int sl1 = s_slots[m1];
-            partial_out[(size_t)sl1 * N + nb + g]     = c1 * outer16;
-            partial_out[(size_t)sl1 * N + nb + g + 8] = c3 * outer16;
+            partial_out[(size_t)sl1 * N + nb + g]     = c1 * outer128;
+            partial_out[(size_t)sl1 * N + nb + g + 8] = c3 * outer128;
         }
     }
 }
@@ -1317,7 +1338,8 @@ qwen4_moe_prefill_hist_and_tiles_kernel(
     __syncthreads();
 
     for (int i = tid; i < total_pairs; i += 256) {
-        atomicAdd(&s_cnt[topk_ids[i]], 1);
+        int e = min(max(topk_ids[i], 0), Qwen4Config::NUM_EXPERTS - 1);
+        atomicAdd(&s_cnt[e], 1);
     }
     __syncthreads();
 
@@ -1350,7 +1372,7 @@ qwen4_moe_prefill_scatter_idx_kernel(
 ) {
     int i = blockIdx.x * 256 + threadIdx.x;
     if (i >= total_pairs) return;
-    int e = topk_ids[i];
+    int e = min(max(topk_ids[i], 0), Qwen4Config::NUM_EXPERTS - 1);
     int dst = atomicAdd(&d_cur[e], 1);
     moe_tok_idx[dst] = i >> 3; // TOP_K == 8
     moe_src2dst[i] = dst;
@@ -1373,8 +1395,9 @@ __device__ __forceinline__ void cp_async_wait_all() {
     asm volatile("cp.async.wait_group 0;\n" ::: "memory");
 }
 
-// Convert BF16 x [T, 2048] -> MMA-B FP16*8 uint2 [T, 512] ONCE per layer!
+// Convert BF16 x [T, 2048] -> MMA-B FP16 uint2 [T, 512] ONCE per layer!
 // Grid: (T), Block: 128 (1 thread per block16 -> 2x LDG.128 + 2x STG.128, 100% coalesced!)
+// Uses X_SCALE = 1.0f + finite FP16 clamping [-65504, 65504] to prevent outlier Inf*0 = NaN in HMMA!
 __global__ void __launch_bounds__(128)
 qwen4_moe_bf16_to_mma_u2_kernel(
     const __nv_bfloat16* __restrict__ x, // [T, 2048]
@@ -1384,7 +1407,6 @@ qwen4_moe_bf16_to_mma_u2_kernel(
     int t = blockIdx.x;
     if (t >= T) return;
     int blk = threadIdx.x; // 0..127 (128 * 16 = 2048 exact!)
-    constexpr float X_SCALE = 8.0f;
 
     const uint4* src4 = reinterpret_cast<const uint4*>(x + (size_t)t * Qwen4Config::HIDDEN_SIZE);
     uint4 v0 = __ldg(src4 + blk * 2 + 0);
@@ -1397,8 +1419,8 @@ qwen4_moe_bf16_to_mma_u2_kernel(
     for (int tt = 0; tt < 4; ++tt) {
         float2 f0 = __bfloat1622float2(p0[tt]);
         float2 f1 = __bfloat1622float2(p1[tt]);
-        __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
-        __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
+        __half2 h0 = __floats2half2_rn(clamp_fp16_f32(f0.x), clamp_fp16_f32(f0.y));
+        __half2 h1 = __floats2half2_rn(clamp_fp16_f32(f1.x), clamp_fp16_f32(f1.y));
         u[tt].x = *reinterpret_cast<const uint32_t*>(&h0);
         u[tt].y = *reinterpret_cast<const uint32_t*>(&h1);
     }
@@ -1673,22 +1695,21 @@ qwen4_moe_w13_swiglu_nvfp4_prefill_kernel(
     }
     __syncthreads();
 
-    // Epilogue: 100% in-register SwiGLU * w_sorted * 8.0f -> FP16 sh.sMidH[BM][128] -> coalesced MMA-B uint2!
-    const float outer_g16 = w13_scale2[e * 2 + 0] * 16.0f;
-    const float outer_u16 = w13_scale2[e * 2 + 1] * 16.0f;
+    // Epilogue: 100% in-register SwiGLU * w_sorted -> clamped FP16 sh.sMidH[BM][128] -> coalesced MMA-B uint2!
+    const float outer_g128 = w13_scale2[e * 2 + 0] * 128.0f;
+    const float outer_u128 = w13_scale2[e * 2 + 1] * 128.0f;
     const int col_lo = wid * 16 + g;
     const int col_hi = col_lo + 8;
-    constexpr float X_SCALE = 8.0f;
     #pragma unroll
     for (int ms = 0; ms < M_SUBS; ++ms) {
         int m0 = ms * 8 + 2 * t;
         int m1 = m0 + 1;
-        float rw0 = s_w[m0] * X_SCALE;
-        float rw1 = s_w[m1] * X_SCALE;
-        sh.sMidH[m0][col_lo] = __float2half_rn(silu_f(cg[ms][0] * outer_g16) * (cu[ms][0] * outer_u16) * rw0);
-        sh.sMidH[m1][col_lo] = __float2half_rn(silu_f(cg[ms][1] * outer_g16) * (cu[ms][1] * outer_u16) * rw1);
-        sh.sMidH[m0][col_hi] = __float2half_rn(silu_f(cg[ms][2] * outer_g16) * (cu[ms][2] * outer_u16) * rw0);
-        sh.sMidH[m1][col_hi] = __float2half_rn(silu_f(cg[ms][3] * outer_g16) * (cu[ms][3] * outer_u16) * rw1);
+        float rw0 = s_w[m0];
+        float rw1 = s_w[m1];
+        sh.sMidH[m0][col_lo] = __float2half_rn(clamp_fp16_f32(silu_f(cg[ms][0] * outer_g128) * (cu[ms][0] * outer_u128) * rw0));
+        sh.sMidH[m1][col_lo] = __float2half_rn(clamp_fp16_f32(silu_f(cg[ms][1] * outer_g128) * (cu[ms][1] * outer_u128) * rw1));
+        sh.sMidH[m0][col_hi] = __float2half_rn(clamp_fp16_f32(silu_f(cg[ms][2] * outer_g128) * (cu[ms][2] * outer_u128) * rw0));
+        sh.sMidH[m1][col_hi] = __float2half_rn(clamp_fp16_f32(silu_f(cg[ms][3] * outer_g128) * (cu[ms][3] * outer_u128) * rw1));
     }
     __syncthreads();
 
@@ -1903,7 +1924,7 @@ qwen4_moe_w2_nvfp4_prefill_kernel(
     __syncthreads();
 
     // Epilogue: stage BF16 through sh.sOut[BM][256] -> 100% coalesced uint4 global stores!
-    const float outer16 = w2_scale2[e] * 16.0f;
+    const float outer128 = w2_scale2[e] * 128.0f;
     const int col0_lo = wid * 32 + g;
     const int col0_hi = col0_lo + 8;
     const int col1_lo = col0_lo + 16;
@@ -1912,14 +1933,14 @@ qwen4_moe_w2_nvfp4_prefill_kernel(
     for (int ms = 0; ms < M_SUBS; ++ms) {
         int m0 = ms * 8 + 2 * t;
         int m1 = m0 + 1;
-        sh.sOut[m0][col0_lo] = __float2bfloat16(c0[ms][0] * outer16);
-        sh.sOut[m1][col0_lo] = __float2bfloat16(c0[ms][1] * outer16);
-        sh.sOut[m0][col0_hi] = __float2bfloat16(c0[ms][2] * outer16);
-        sh.sOut[m1][col0_hi] = __float2bfloat16(c0[ms][3] * outer16);
-        sh.sOut[m0][col1_lo] = __float2bfloat16(c1[ms][0] * outer16);
-        sh.sOut[m1][col1_lo] = __float2bfloat16(c1[ms][1] * outer16);
-        sh.sOut[m0][col1_hi] = __float2bfloat16(c1[ms][2] * outer16);
-        sh.sOut[m1][col1_hi] = __float2bfloat16(c1[ms][3] * outer16);
+        sh.sOut[m0][col0_lo] = __float2bfloat16(c0[ms][0] * outer128);
+        sh.sOut[m1][col0_lo] = __float2bfloat16(c0[ms][1] * outer128);
+        sh.sOut[m0][col0_hi] = __float2bfloat16(c0[ms][2] * outer128);
+        sh.sOut[m1][col0_hi] = __float2bfloat16(c0[ms][3] * outer128);
+        sh.sOut[m0][col1_lo] = __float2bfloat16(c1[ms][0] * outer128);
+        sh.sOut[m1][col1_lo] = __float2bfloat16(c1[ms][1] * outer128);
+        sh.sOut[m0][col1_hi] = __float2bfloat16(c1[ms][2] * outer128);
+        sh.sOut[m1][col1_hi] = __float2bfloat16(c1[ms][3] * outer128);
     }
     __syncthreads();
 

@@ -128,8 +128,10 @@ __device__ __forceinline__ void load_sx_stage(
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
             #pragma unroll
             for (int t = 0; t < 4; ++t) {
-                const __half2 h0 = __float22half2_rn(__bfloat1622float2(p0[t]));
-                const __half2 h1 = __float22half2_rn(__bfloat1622float2(p1[t]));
+                const float2 f0 = __bfloat1622float2(p0[t]);
+                const float2 f1 = __bfloat1622float2(p1[t]);
+                const __half2 h0 = __floats2half2_rn(clamp_fp16_f32(f0.x), clamp_fp16_f32(f0.y));
+                const __half2 h1 = __floats2half2_rn(clamp_fp16_f32(f1.x), clamp_fp16_f32(f1.y));
                 uint2 u;
                 u.x = *reinterpret_cast<const uint32_t*>(&h0);
                 u.y = *reinterpret_cast<const uint32_t*>(&h1);

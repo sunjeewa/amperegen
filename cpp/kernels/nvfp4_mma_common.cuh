@@ -2,8 +2,8 @@
 // Shared NVFP4/MXFP4 device helpers (E2M1 unpack, E4M3 scale decode, block-16 MMA).
 // Extracted from qwen4_moe.cu so dense (Muse Glimmer) and MoE (Qwen4/Inkling-2)
 // kernels share one bit-exact implementation of the power-of-2 folded NVFP4 math:
-//   raw_e2m1 (x2^-14) * sc_h2 (x2^7) * x_h2 (x2^3) = true_product * 2^-4
-//   epilogue applies scale2 * 16.0f to cancel the 2^-4 exactly.
+//   raw_e2m1 (x2^-14) * sc_h2 (x2^7) * x_h2 (x2^0) = true_product * 2^-7
+//   epilogue applies scale2 * 128.0f to cancel the 2^-7 exactly.
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -51,10 +51,15 @@ __device__ __forceinline__ void unpack_e2m1x8_to_h2x4_raw(
     h37 = *reinterpret_cast<const __half2*>(&u3);
 }
 
-// Convert BF16 [K] -> MMA-B-paired FP16 uint2[K/4] scaled by 8.0f (handles |x| up to 8188 with 0 syncs!):
+__device__ __forceinline__ float clamp_fp16_f32(float v) {
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+
+// Convert BF16 [K] -> MMA-B-paired FP16 uint2[K/4] with X_SCALE = 1.0f (handles full FP16 range |x| <= 65504!):
+// Clamps to finite FP16 [-65504, 65504] so extreme outlier channels never turn into +/-Inf -> Inf*0 = NaN in HMMA.
 // For each block16 `blk = 0 .. K/16 - 1` and lane sub-index `t = 0..3`:
-//   dst[blk * 4 + t].x = __half2(x[blk*16 + 2*t],     x[blk*16 + 2*t + 1]) * 8.0f
-//   dst[blk * 4 + t].y = __half2(x[blk*16 + 8 + 2*t], x[blk*16 + 8 + 2*t + 1]) * 8.0f
+//   dst[blk * 4 + t].x = __half2(x[blk*16 + 2*t],     x[blk*16 + 2*t + 1])
+//   dst[blk * 4 + t].y = __half2(x[blk*16 + 8 + 2*t], x[blk*16 + 8 + 2*t + 1])
 // Directly feeds `mma.m16n8k16` B operand `{xv.x, xv.y}` in 1 bank-conflict-free LDS.64!
 template <int K, int THREADS>
 __device__ __forceinline__ void load_bf16_to_mma_u2_smem_x16(
@@ -63,7 +68,6 @@ __device__ __forceinline__ void load_bf16_to_mma_u2_smem_x16(
     int tid
 ) {
     constexpr int N16 = K / 16; // 128 for K=2048, 32 for K=512
-    constexpr float X_SCALE = 8.0f;
     const uint4* src4 = reinterpret_cast<const uint4*>(src);
     #pragma unroll
     for (int blk = tid; blk < N16; blk += THREADS) {
@@ -75,8 +79,8 @@ __device__ __forceinline__ void load_bf16_to_mma_u2_smem_x16(
         for (int t = 0; t < 4; ++t) {
             float2 f0 = __bfloat1622float2(p0[t]);
             float2 f1 = __bfloat1622float2(p1[t]);
-            __half2 h0 = __floats2half2_rn(f0.x * X_SCALE, f0.y * X_SCALE);
-            __half2 h1 = __floats2half2_rn(f1.x * X_SCALE, f1.y * X_SCALE);
+            __half2 h0 = __floats2half2_rn(clamp_fp16_f32(f0.x), clamp_fp16_f32(f0.y));
+            __half2 h1 = __floats2half2_rn(clamp_fp16_f32(f1.x), clamp_fp16_f32(f1.y));
             uint2 u;
             u.x = *reinterpret_cast<const uint32_t*>(&h0);
             u.y = *reinterpret_cast<const uint32_t*>(&h1);
@@ -125,7 +129,7 @@ __device__ __forceinline__ void decode_fp8x4_to_h2x4_x128(
 
 // Warp-MMA Packed NVFP4 block16 MMA with direct FP32 accumulation (0 MOV 0, 0 FFMA, 0 HMMA stall!):
 //   - raw_e2m1 (2^-14) * sc_h2 (2^7) = true_w * 2^-7 (always normal FP16 for normal FP8 scale!)
-//   - xv_h2 = true_x * 2^3 -> MMA product factor = 2^-4 (final scale = scale2 * 16.0f!)
+//   - xv_h2 = true_x * 2^0 -> MMA product factor = 2^-7 (final scale = scale2 * 128.0f!)
 __device__ __forceinline__ void mma_nvfp4_block16_hmul2(
     uint32_t w32,
     uint2 xv,

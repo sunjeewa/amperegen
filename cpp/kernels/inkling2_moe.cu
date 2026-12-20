@@ -63,10 +63,11 @@ __device__ __forceinline__ void load_bf16_to_perm_h2_smem(
         float2 f23 = __bfloat1622float2(b2[1]);
         float2 f45 = __bfloat1622float2(b2[2]);
         float2 f67 = __bfloat1622float2(b2[3]);
-        dst[i * 4 + 0] = __floats2half2_rn(f01.x, f45.x);
-        dst[i * 4 + 1] = __floats2half2_rn(f01.y, f45.y);
-        dst[i * 4 + 2] = __floats2half2_rn(f23.x, f67.x);
-        dst[i * 4 + 3] = __floats2half2_rn(f23.y, f67.y);
+        auto cl = [](float v) { return fminf(fmaxf(v, -65504.0f), 65504.0f); };
+        dst[i * 4 + 0] = __floats2half2_rn(cl(f01.x), cl(f45.x));
+        dst[i * 4 + 1] = __floats2half2_rn(cl(f01.y), cl(f45.y));
+        dst[i * 4 + 2] = __floats2half2_rn(cl(f23.x), cl(f67.x));
+        dst[i * 4 + 3] = __floats2half2_rn(cl(f23.y), cl(f67.y));
     }
 }
 
@@ -152,8 +153,9 @@ __global__ void inkling2_moe_route_topk8_kernel(
     for (int i = 0; i < 4; ++i) {
         int e = lane + i * 32;
         float lg = lrow[e];
+        lg = isfinite(lg) ? lg : -FLT_MAX;
         s_logits[e] = lg;
-        s_sel[e] = (1.0f / (1.0f + expf(-lg))) + bias[e];
+        s_sel[e] = (lg > -FLT_MAX * 0.5f) ? ((1.0f / (1.0f + expf(-lg))) + bias[e]) : -FLT_MAX;
     }
     __syncwarp();
 
@@ -181,6 +183,9 @@ __global__ void inkling2_moe_route_topk8_kernel(
                 best_v = ov;
                 best_e = oe;
             }
+        }
+        if (best_e >= 128) {
+            best_e = k;
         }
         if (lane == 0) {
             chosen_id[k] = best_e;

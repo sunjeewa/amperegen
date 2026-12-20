@@ -24,6 +24,8 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
 }
 
 __device__ __forceinline__ uint32_t pack_fp16x2(float a, float b) {
+    a = fminf(fmaxf(a, -65504.0f), 65504.0f);
+    b = fminf(fmaxf(b, -65504.0f), 65504.0f);
     __half2 h = __floats2half2_rn(a, b);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
@@ -1723,7 +1725,9 @@ qwen4_qsa_prefill_dense_fp8_kernel(
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 float2 f = __bfloat1622float2(qp[k]);
-                hp[k] = __floats2half2_rn(f.x * Q_SCALE_X16, f.y * Q_SCALE_X16);
+                hp[k] = __floats2half2_rn(
+                    fminf(fmaxf(f.x * Q_SCALE_X16, -65504.0f), 65504.0f),
+                    fminf(fmaxf(f.y * Q_SCALE_X16, -65504.0f), 65504.0f));
             }
         }
         *reinterpret_cast<uint4*>(&sQ[gh][r][swz256(r, ch)]) = val;
@@ -1962,7 +1966,9 @@ qwen4_qsa_prefill_sparse_fp8_kernel(
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 float2 f = __bfloat1622float2(qp[k]);
-                hp[k] = __floats2half2_rn(f.x * Q_SCALE_X16, f.y * Q_SCALE_X16);
+                hp[k] = __floats2half2_rn(
+                    fminf(fmaxf(f.x * Q_SCALE_X16, -65504.0f), 65504.0f),
+                    fminf(fmaxf(f.y * Q_SCALE_X16, -65504.0f), 65504.0f));
             }
         }
         *reinterpret_cast<uint4*>(&sTile[wid][r][swz64(r, ch)]) = val;
@@ -2016,6 +2022,7 @@ qwen4_qsa_prefill_sparse_fp8_kernel(
                 int pblk, tok_in_blk;
                 if (tile < 64) {
                     int grp = __ldg(&tg_row[tile * 8 + (r >> 2)]);
+                    grp = min(max(grp, 0), comp_g - 1);
                     pblk = __ldg(&bt[grp >> 2]);
                     tok_in_blk = ((grp & 3) << 2) | (r & 3);
                 } else {
@@ -2263,7 +2270,9 @@ qwen4_qsa_prefill_sparse_union_fp8_kernel(
             #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 float2 f = __bfloat1622float2(qp[k]);
-                hp[k] = __floats2half2_rn(f.x * Q_SCALE_X16, f.y * Q_SCALE_X16);
+                hp[k] = __floats2half2_rn(
+                    fminf(fmaxf(f.x * Q_SCALE_X16, -65504.0f), 65504.0f),
+                    fminf(fmaxf(f.y * Q_SCALE_X16, -65504.0f), 65504.0f));
             }
         }
         *reinterpret_cast<uint4*>(&sQ[gh][r][swz256(r, ch)]) = val;
@@ -2277,7 +2286,9 @@ qwen4_qsa_prefill_sparse_union_fp8_kernel(
         int qp = prefix_len + q_row_start + r;
         if (qp > DENSE_MAX_POS) {
             int g_id = __ldg(&top_groups[(size_t)(q_bos + q_row_start + r) * 512 + k]);
-            atomicOr(&s_mask32[g_id >> 1], (1u << r) << ((g_id & 1) << 4));
+            if ((unsigned)g_id < (unsigned)max_comp_g) {
+                atomicOr(&s_mask32[g_id >> 1], (1u << r) << ((g_id & 1) << 4));
+            }
         }
     }
     __syncthreads();
