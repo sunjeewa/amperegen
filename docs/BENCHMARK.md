@@ -127,6 +127,35 @@ Official `RadixArk/Qwen4-35B-A3B-NVFP4` + `RadixArk/Qwen4-35B-A3B-Dflash2` (`b=8
 
 ---
 
+### 1g. Unlocked CMP 170HX 80 GB (126 SMs, 2.21 TB/s HBM2e, 250 W): Full-VRAM Qwen4 & Muse-Glimmer-1.5-30B
+
+Measured (`2026-12-17` & `2026-12-20`) on an unlocked **CMP 170HX 80 GB** (`sm_80`, 126 SMs, 2.21 TB/s HBM2e, 250 W) with `tools/bench_standard.py --preset standard --fixed-prompts --temperature 0.0`.
+
+- **Qwen4-35B-A3B-NVFP4 + DFlash2 (`b=8`, 100% in VRAM including 20.5 GB PLE):** `42.5 GiB` weights, `1.58M` FP8 KV pool, `22 s` cold boot:
+  - **Cold prefill:** **`17.8K tok/s`**
+  - **6-domain decode avg / peak:** **`410 tok/s`** avg / **`662 tok/s`** peak (`711 tok/s` standalone greedy `--test-qwen4-dflash`)
+  - **8K warm prefix TTFT:** **`63 ms`** | **`C=8` aggregate:** **`697 tok/s`**
+
+- **Muse-Glimmer-1.5-30B-NVFP4 + 50L Vision + DFlash2 (`b=16`, NVFP4 assistant):** `14.84 GiB` packed NVFP4 target + `1.87 GB` NVFP4 DFlash2 draft + `1.64 GiB` 50L MXFP8/NVFP4 ViT = **`18.35 GiB`** total weights, `8 GiB` BF16 global KV (`645K` tokens), `11 s` cold boot, running live alongside Qwen4 Vision on the same 80 GB GPU:
+
+| Muse-Glimmer-1.5-30B-NVFP4 (`DFlash2 b=16` + Vision) | Prompt / Out | TTFT (ms) | Prefill (tok/s) | Decode (tok/s) | TPOT (ms) | Mean τ |
+|---|---:|---:|---:|---:|---:|---:|
+| `pp512_tg128` (cold depth) | 498 / 128 | 225.9 | 2,204.5 | **632.3** | 1.59 | **14.11** |
+| `pp4K_tg128` (cold depth) | 4,131 / 128 | 1,385.0 | 2,983.0 | **142.9** | 7.00 | 3.84 |
+| `pp8K_tg128` (cold depth) | 8,161 / 128 | 2,650.8 | **3,078.7** | **137.8** | 7.26 | 3.80 |
+| `pp16K_tg128` (cold depth) | 16,398 / 128 | 5,509.8 | 2,976.2 | **142.8** | 7.01 | 4.21 |
+| `pp32K_tg128` (cold depth) | 32,678 / 128 | 11,727.2 | 2,786.5 | **116.3** | 8.60 | 4.08 |
+| 6-Domain (`code` / `math` / `json`) | ~245 / 256 | ~167 | — | **206.9 / 382.8 / 315.8** | 2.61 - 4.83 | 4.87 - 9.14 |
+| 6-Domain (`reasoning` / `prose` / `rag_qa_4k`) | 235..4,088 / 256 | 158..1,350 | — | **173.6 / 160.7 / 274.2** | 3.65 - 6.22 | 3.75 - 7.11 |
+| **6-Domain Mean / Geomean** | — | 361.9 | — | **252.3 / 240.1** | — | **6.04** |
+| **8K Cold / Warm Prefix Cache (`8,320` hit)** | 8,320 / 8,737 | 2,913 -> **258.3** (**11.28x**) | **33,829 eff.** | **279.8** | — | — |
+| **Concurrency `C=1 / C=2 / C=4 / C=8` agg** | 1K / 256 | 388..3,233 p50 | — | **314.8 / 338.2 / 328.2 / 321.7** (`602.3` C=1 user) | — | — |
+| **1080p Image Vision (`1932x1092`, 2,691 vis tok)** | 2,866 / 512 | **1,610** (`548 ms` ViT) | 1,778 (incl. ViT) | **330.1** | 3.03 | **8.52** |
+
+*Progression on Muse-Glimmer-1.5-30B base decode (`T=1`): `28.2 tok/s` (BF16, ~58 GiB) -> `42.8 tok/s` (unoptimized NVFP4, 17.1 GiB) -> `62.3 tok/s` (Split-K multi-tile NVFP4, `14.84 GiB`) -> `252.3` mean / `632.3` peak tok/s (`DFlash2 b=16`, `256/256` exact greedy parity in `--test-muse-glimmer-dflash`).*
+
+---
+
 ## 2. Qwen3.8-27B-FP8 + DFlash2 vs SGLang 0.5.20 (`sm_80`)
 
 Measured end-to-end on the same **CMP 170HX 64GB** serving `Qwen3.8-27B-FP8` + `Qwen3.8-27B-DFlash2` against a live **SGLang 0.5.20** server.
