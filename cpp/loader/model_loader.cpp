@@ -1,4 +1,5 @@
 #include "loader/model_loader.hpp"
+#include "kernels/qwen4_kernels.cuh"
 #include "loader/safetensors.hpp"
 #include "server/json_lite.hpp"
 #include "weights/staging_uploader.hpp"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -34,6 +36,101 @@ void load_fused_bf16_as_fp8(
             total_N, K, arena, out, stream)) {
         throw std::runtime_error("qwen_fp8 plugin failed to quantize draft BF16 tensor");
     }
+}
+
+struct DraftNvfp4SourceSpec {
+    std::string base;
+    size_t rows;
+};
+
+MuseGlimmerNvfp4Fused pack_draft_nvfp4_fused(
+    const SafetensorsFile& sf,
+    const std::vector<DraftNvfp4SourceSpec>& sources,
+    size_t N, size_t K,
+    GpuArena& arena,
+    StagingUploader& up,
+    uint8_t* raw_u8,
+    uint8_t* raw_scale,
+    int32_t* d_flag,
+    cudaStream_t stream
+) {
+    MuseGlimmerNvfp4Fused m;
+    m.N = N;
+    m.K = K;
+    m.u8 = arena.alloc_typed<uint8_t>(N * K / 2);
+    m.scale = arena.alloc_typed<uint8_t>(N * K / 16);
+    m.tile_s2 = arena.alloc_typed<float>(N / 16);
+
+    const size_t KT = K / 64;
+    std::vector<float> h_ts2(N / 16, 0.0f);
+    size_t tile_begin = 0;
+    size_t row_begin = 0;
+
+    for (const auto& s : sources) {
+        const std::string wn = s.base + ".weight";
+        const std::string sn = s.base + ".weight_scale";
+        const std::string gn = s.base + ".weight_scale_2";
+        const auto& wi = sf.info(wn);
+        const auto& si = sf.info(sn);
+        const auto& gi = sf.info(gn);
+        if (wi.dtype != DType::U8 || wi.nbytes() != s.rows * (K / 2)) {
+            throw std::runtime_error("Draft NVFP4 weight shape/dtype mismatch for " + wn);
+        }
+        if (si.dtype != DType::F8_E4M3 || si.nbytes() != s.rows * (K / 16)) {
+            throw std::runtime_error("Draft NVFP4 scale shape/dtype mismatch for " + sn);
+        }
+        if (gi.dtype != DType::FP32 || gi.numel() != 1) {
+            throw std::runtime_error("Draft NVFP4 scale2 mismatch for " + gn);
+        }
+        float s2 = 0.0f;
+        std::memcpy(&s2, sf.data_ptr(gn), sizeof(float));
+        m.sources.push_back(MuseGlimmerNvfp4Fused::Source{row_begin, s.rows, s2});
+        for (size_t t = 0; t < s.rows / 16; ++t) h_ts2[row_begin / 16 + t] = s2;
+
+        // Upload raw U8 & E4M3 via pinned staging -> GPU warp-MMA pack into fused arena
+        const size_t u8_bytes = s.rows * (K / 2);
+        const size_t sc_bytes = s.rows * (K / 16);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::memcpy(up.h_stage, sf.data_ptr(wn), u8_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(raw_u8, up.h_stage, u8_bytes, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::memcpy(up.h_stage, sf.data_ptr(sn), sc_bytes);
+        CUDA_CHECK(cudaMemcpyAsync(raw_scale, up.h_stage, sc_bytes, cudaMemcpyHostToDevice, stream));
+
+        qwen4_pack_nvfp4_u8_mma_launch(raw_u8, m.u8 + tile_begin * 512, (int)s.rows, (int)K, stream);
+        qwen4_pack_nvfp4_scale_mma_launch(raw_scale, m.scale + tile_begin * 64, (int)s.rows, (int)K, stream, d_flag);
+
+        tile_begin += (s.rows / 16) * KT;
+        row_begin += s.rows;
+    }
+    if (row_begin != N) {
+        throw std::runtime_error("Draft NVFP4 pack: source rows do not sum to fused N");
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    std::memcpy(up.h_stage, h_ts2.data(), (N / 16) * sizeof(float));
+    CUDA_CHECK(cudaMemcpyAsync(m.tile_s2, up.h_stage, (N / 16) * sizeof(float), cudaMemcpyHostToDevice, stream));
+    return m;
+}
+
+MuseGlimmerNvfp4Fused slice_nvfp4_rows(
+    const MuseGlimmerNvfp4Fused& src,
+    size_t row_start,
+    size_t row_count
+) {
+    MuseGlimmerNvfp4Fused out;
+    out.N = row_count;
+    out.K = src.K;
+    const size_t KT = src.K / 64;
+    const size_t tile_off = (row_start / 16) * KT;
+    out.u8 = src.u8 + tile_off * 512;
+    out.scale = src.scale + tile_off * 64;
+    out.tile_s2 = src.tile_s2 + (row_start / 16);
+    for (const auto& s : src.sources) {
+        if (s.row_begin >= row_start && s.row_begin + s.rows <= row_start + row_count) {
+            out.sources.push_back(MuseGlimmerNvfp4Fused::Source{s.row_begin - row_start, s.rows, s.scale2});
+        }
+    }
+    return out;
 }
 
 } // namespace
@@ -154,8 +251,14 @@ void load_draft_weights(
     dst.spec = parse_dflash2_spec(draft_dir);
     const auto& spec = dst.spec;
 
+    SafetensorsFile sf;
+    sf.open(draft_dir + "/model.safetensors");
+    const bool is_nvfp4 = sf.has("fc.weight_scale") && sf.has("fc.weight_scale_2");
+
     const WeightBackend* fp8_backend = nullptr;
-    if (quantize_to_fp8) {
+    if (is_nvfp4) {
+        quantize_to_fp8 = false;
+    } else if (quantize_to_fp8) {
         fp8_backend = WeightRegistry::find("qwen_fp8");
         if (!fp8_backend) {
             fprintf(stderr, "[loader] Note: qwen_fp8 plugin not compiled in; loading DFlash2 draft in BF16.\n");
@@ -164,6 +267,8 @@ void load_draft_weights(
     }
 
     dst.use_fp8 = quantize_to_fp8;
+    dst.use_nvfp4 = is_nvfp4;
+    dst.nvfp4_all_normal_scales = false;
 
     const size_t H = (size_t)spec.hidden_size;
     const size_t I = (size_t)spec.intermediate_size;
@@ -181,19 +286,34 @@ void load_draft_weights(
     bf16_fixed += L * ((2 * H + 2 * (size_t)spec.head_dim) + (2 * 4 * H) + (2 * CP * H)) * 2;
 
     size_t linear_elems = H * FC + L * (QKV * H + (quantize_to_fp8 ? (2 * KV * H) : 0) + H * Q + 2 * I * H + H * I);
-    size_t linear_bytes = quantize_to_fp8 ? (linear_elems + linear_elems / 6) : (linear_elems * 2);
+    size_t linear_bytes = is_nvfp4
+        ? (linear_elems / 2 + linear_elems / 16 + 16ULL * 1024 * 1024)
+        : (quantize_to_fp8 ? (linear_elems + linear_elems / 6) : (linear_elems * 2));
     size_t arena_bytes = bf16_fixed + linear_bytes + 128ULL * 1024 * 1024;
     dst.arena.init(arena_bytes);
 
-    size_t max_linear_bf16 = std::max({H * FC * 2, 2 * I * H * 2, QKV * H * 2, V * R * 2});
+    size_t max_linear_stage = is_nvfp4
+        ? std::max({H * FC / 2, I * H / 2, V * R * 2, Q * H / 2})
+        : std::max({H * FC * 2, 2 * I * H * 2, QKV * H * 2, V * R * 2});
     StagingUploader up;
-    up.init(std::max<size_t>(max_linear_bf16 + 32ULL * 1024 * 1024, 96ULL * 1024 * 1024));
+    up.init(std::max<size_t>(max_linear_stage + 32ULL * 1024 * 1024, 96ULL * 1024 * 1024));
+
+    uint8_t* raw_u8 = nullptr;
+    uint8_t* raw_scale = nullptr;
+    int32_t* d_flag = nullptr;
 
     try {
-        SafetensorsFile sf;
-        sf.open(draft_dir + "/model.safetensors");
+        if (is_nvfp4) {
+            size_t max_u8 = std::max({H * FC / 2, I * H / 2, H * I / 2, Q * H / 2});
+            size_t max_sc = std::max({H * FC / 16, I * H / 16, H * I / 16, Q * H / 16});
+            CUDA_CHECK(cudaMalloc(&raw_u8, max_u8));
+            CUDA_CHECK(cudaMalloc(&raw_scale, max_sc));
+            CUDA_CHECK(cudaMalloc(&d_flag, sizeof(int32_t)));
+            CUDA_CHECK(cudaMemset(d_flag, 0, sizeof(int32_t)));
 
-        if (quantize_to_fp8) {
+            dst.fc_nvfp4 = pack_draft_nvfp4_fused(
+                sf, {{"fc", H}}, H, FC, dst.arena, up, raw_u8, raw_scale, d_flag, stream);
+        } else if (quantize_to_fp8) {
             load_fused_bf16_as_fp8(
                 fp8_backend, up, sf, {"fc.weight"},
                 spec.hidden_size, spec.fc_in_dim(),
@@ -220,7 +340,23 @@ void load_draft_weights(
             lw.mlp_conv_base = up.load_bf16(sf, p + "mlp_conv.base_kernel", dst.arena, stream);
             lw.mlp_conv_proj = up.load_bf16(sf, p + "mlp_conv.kernel_projection.weight", dst.arena, stream);
 
-            if (quantize_to_fp8) {
+            if (is_nvfp4) {
+                lw.qkv_nvfp4 = pack_draft_nvfp4_fused(
+                    sf,
+                    {{p + "self_attn.q_proj", Q}, {p + "self_attn.k_proj", KV}, {p + "self_attn.v_proj", KV}},
+                    QKV, H, dst.arena, up, raw_u8, raw_scale, d_flag, stream);
+                lw.kv_only_nvfp4 = slice_nvfp4_rows(lw.qkv_nvfp4, Q, 2 * KV);
+                lw.o_nvfp4 = pack_draft_nvfp4_fused(
+                    sf, {{p + "self_attn.o_proj", H}},
+                    H, Q, dst.arena, up, raw_u8, raw_scale, d_flag, stream);
+                lw.gate_up_nvfp4 = pack_draft_nvfp4_fused(
+                    sf,
+                    {{p + "mlp.gate_proj", I}, {p + "mlp.up_proj", I}},
+                    2 * I, H, dst.arena, up, raw_u8, raw_scale, d_flag, stream);
+                lw.down_nvfp4 = pack_draft_nvfp4_fused(
+                    sf, {{p + "mlp.down_proj", H}},
+                    H, I, dst.arena, up, raw_u8, raw_scale, d_flag, stream);
+            } else if (quantize_to_fp8) {
                 load_fused_bf16_as_fp8(
                     fp8_backend, up, sf,
                     {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"},
@@ -256,16 +392,30 @@ void load_draft_weights(
                 lw.down_bf16 = up.load_bf16(sf, p + "mlp.down_proj.weight", dst.arena, stream);
             }
         }
+
+        if (is_nvfp4) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            int32_t flag = 1;
+            CUDA_CHECK(cudaMemcpy(&flag, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost));
+            dst.nvfp4_all_normal_scales = (flag == 0);
+        }
     } catch (...) {
+        if (raw_u8) cudaFree(raw_u8);
+        if (raw_scale) cudaFree(raw_scale);
+        if (d_flag) cudaFree(d_flag);
         up.destroy();
         throw;
     }
 
+    if (raw_u8) cudaFree(raw_u8);
+    if (raw_scale) cudaFree(raw_scale);
+    if (d_flag) cudaFree(d_flag);
     up.destroy();
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    fprintf(stderr, "[loader] DFlash2 draft loaded (%s, H=%d, %dL, %dQ/%dKV, causal=%d, mask=%d) in %.2f s (%.2f GB VRAM)\n",
-            quantize_to_fp8 ? "FP8" : "BF16", spec.hidden_size, spec.num_layers,
-            spec.num_q_heads, spec.num_kv_heads, spec.is_causal ? 1 : 0,
+    const char* fmt_str = is_nvfp4 ? "NVFP4" : (quantize_to_fp8 ? "FP8" : "BF16");
+    fprintf(stderr, "[loader] DFlash2 draft loaded (%s, H=%d, %dL, %dQ/%dKV, b=%d, causal=%d, mask=%d) in %.2f s (%.2f GB VRAM)\n",
+            fmt_str, spec.hidden_size, spec.num_layers,
+            spec.num_q_heads, spec.num_kv_heads, spec.block_size, spec.is_causal ? 1 : 0,
             spec.mask_token_id, elapsed, dst.arena.used() / 1e9);
 }
 

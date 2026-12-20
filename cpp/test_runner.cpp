@@ -1,13 +1,21 @@
 #include "kernels/kernels.cuh"
 #include "kernels/bf16_gemm.cuh"
+#include "kernels/muse_glimmer_kernels.cuh"
+#include "kernels/qwen4_kernels.cuh"
 #include "loader/inkling2_loader.hpp"
 #include "loader/model_loader.hpp"
+#include "loader/muse_glimmer_loader.hpp"
+#include "loader/nvfp4_dequant.hpp"
 #include "loader/qwen4_loader.hpp"
+#include "loader/safetensors.hpp"
 #include "model/dflash_model.hpp"
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
+#include "model/muse_glimmer_model.hpp"
+#include "model/muse_glimmer_vision.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
+#include "model/qwen4_vision.hpp"
 #include "model/qwen4_mtp.hpp"
 #include "runtime/cuda_utils.cuh"
 
@@ -3185,7 +3193,1424 @@ int run_profile_qwen4_prefill(
     return 0;
 }
 
+int run_test_muse_glimmer(const std::string& model_dir, const std::string& ref_dir, int max_new, bool use_graph) {
+    printf("=== MUSE-GLIMMER-1.5 BF16 VERIFICATION & BENCHMARK ===\n");
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_muse_glimmer || !probe.ok) {
+        printf("[FAIL] Probe failed: %s\n", probe.reason.c_str());
+        return 1;
+    }
+
+    MuseGlimmerModel model;
+    model.init_context();
+    model.load_weights(model_dir);
+
+    const auto& cfg = model.weights.cfg;
+    const int V = cfg.vocab_size;
+    constexpr int KV_BLK = MuseGlimmerConfig::KV_BLOCK_SIZE;
+
+    std::vector<int32_t> prompt;
+    std::string pids_path = ref_dir + "/prompt_ids.bin";
+    {
+        std::ifstream f(pids_path, std::ios::binary);
+        if (f.good()) {
+            prompt = read_i32_file(pids_path);
+            printf("[muse_glimmer] Loaded %zu prompt tokens from %s\n", prompt.size(), pids_path.c_str());
+        } else {
+            // Default short prompt: <|begin_of_text|><|start|>user<|message|>What is 2+2?<|eot|><|start|>assistant
+            prompt = {200000, 200022, 1344, 200023, 3668, 373, 220, 30, 23, 30, 43, 200008, 200022, 140680};
+            printf("[muse_glimmer] Using built-in %zu-token prompt\n", prompt.size());
+        }
+    }
+
+    int max_chunk = std::max(2048, (int)prompt.size());
+    int max_ctx = (int)prompt.size() + max_new + 64;
+    model.init_workspace_and_pools(max_chunk, 2, 1, 1, 2ULL * 1024 * 1024 * 1024, std::max(65536, max_ctx), false);
+    cudaStream_t st = model.ctx.stream;
+
+    int max_blks = (max_ctx + KV_BLK - 1) / KV_BLK + 4;
+    std::vector<int32_t> h_pos(prompt.size()), h_slots(prompt.size()), h_bt(max_blks);
+    for (int i = 0; i < max_blks; ++i) h_bt[i] = i;
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        h_pos[i] = (int)i;
+        h_slots[i] = (int)i;
+    }
+    int32_t h_cu[2] = {0, (int)prompt.size()};
+    int32_t h_kv = (int)prompt.size();
+    int32_t h_ss = 0;
+    int32_t h_last = (int)prompt.size() - 1;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kv = nullptr, *d_ss = nullptr, *d_last = nullptr, *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, std::max<size_t>(prompt.size(), 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, std::max<size_t>(prompt.size(), 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, std::max<size_t>(prompt.size(), 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 4));
+
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data(), prompt.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), prompt.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, h_slots.data(), prompt.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_kv, &h_kv, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_ss, &h_ss, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_last, &h_last, 4, cudaMemcpyHostToDevice, st));
+
+    auto t_pf0 = std::chrono::steady_clock::now();
+    model.forward_prefill(
+        d_tok, d_pos, d_slots, d_bt, d_cu, d_kv, d_ss,
+        1, (int)prompt.size(), (int)prompt.size(), max_blks,
+        d_last, model.ws.logits, st, false);
+    launch_argmax(model.ws.logits, d_top1, 1, V, st);
+    int32_t tok0 = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&tok0, d_top1, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    double pf_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pf0).count();
+    printf("[muse_glimmer] Prefill %zu tok in %.2f ms (%.1f tok/s), first_tok=%d\n",
+           prompt.size(), pf_ms, (double)prompt.size() * 1000.0 / pf_ms, tok0);
+
+    // Optional PyTorch logits parity check
+    std::string ref_logits_path = ref_dir + "/logits_bf16.bin";
+    {
+        std::ifstream f(ref_logits_path, std::ios::binary);
+        if (f.good()) {
+            std::vector<__nv_bfloat16> got(V);
+            CUDA_CHECK(cudaMemcpy(got.data(), model.ws.logits, (size_t)V * 2, cudaMemcpyDeviceToHost));
+            auto ref = read_bf16_file(ref_logits_path);
+            compare_bf16("muse_prefill_logits", got, ref);
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (int i = 0; i < V; ++i) {
+                double a = __bfloat162float(got[i]), b = __bfloat162float(ref[i]);
+                dot += a * b; na += a * a; nb += b * b;
+            }
+            double cos_sim = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+            printf("[muse_glimmer] Last-token logits cosine similarity vs PyTorch: %.6f\n", cos_sim);
+        }
+    }
+
+    // Greedy decode loop (with optional CUDA graph)
+    std::vector<int32_t> gen;
+    gen.push_back(tok0);
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+
+    auto t_dec0 = std::chrono::steady_clock::now();
+    int32_t cur_tok = tok0;
+    for (int step = 1; step < max_new; ++step) {
+        if (cur_tok == cfg.eos_token_0 || cur_tok == cfg.eos_token_1) break;
+        int pos = (int)prompt.size() + step - 1;
+        int kv_len = pos + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &cur_tok, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kv_len, 4, cudaMemcpyHostToDevice, st));
+
+        if (use_graph) {
+            if (step == 1) {
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+                launch_argmax(model.ws.logits, d_top1, 1, V, st);
+            } else if (step == 2) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+                launch_argmax(model.ws.logits, d_top1, 1, V, st);
+                CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(graph_exec, st));
+            } else {
+                CUDA_CHECK(cudaGraphLaunch(graph_exec, st));
+            }
+        } else {
+            model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+            launch_argmax(model.ws.logits, d_top1, 1, V, st);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(&cur_tok, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        gen.push_back(cur_tok);
+    }
+    double dec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dec0).count();
+    int dec_steps = std::max(0, (int)gen.size() - 1);
+    printf("[muse_glimmer] Decoded %d tokens in %.2f ms (%.2f tok/s, graph=%s)\n",
+           dec_steps, dec_ms, (dec_steps > 0 && dec_ms > 1e-6) ? ((double)dec_steps * 1000.0 / dec_ms) : 0.0,
+           use_graph ? "on" : "off");
+    printf("[muse_glimmer] Generated IDs (%zu):", gen.size());
+    for (size_t i = 0; i < std::min<size_t>(gen.size(), 32); ++i) printf(" %d", gen[i]);
+    printf("\n");
+
+    std::string ref_gen_path = ref_dir + "/gen_ids.bin";
+    {
+        std::ifstream f(ref_gen_path, std::ios::binary);
+        if (f.good()) {
+            auto ref_gen = read_i32_file(ref_gen_path);
+            size_t cmp_n = std::min(gen.size(), ref_gen.size());
+            size_t exact = 0;
+            for (size_t i = 0; i < cmp_n; ++i) {
+                if (gen[i] == ref_gen[i]) ++exact;
+                else break;
+            }
+            printf("[muse_glimmer] Greedy prefix parity vs PyTorch: %zu/%zu EXACT\n", exact, cmp_n);
+        }
+    }
+
+    if (graph_exec) cudaGraphExecDestroy(graph_exec);
+    if (graph) cudaGraphDestroy(graph);
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last); cudaFree(d_top1);
+    model.destroy();
+    return 0;
+}
+
 } // namespace
+
+// Verify host-side NVFP4 dequantization against a BF16 Muse Glimmer checkpoint.
+// model_dir = NVFP4 checkpoint, ref_dir = BF16 checkpoint of the same model.
+// Prints per-tensor cosine / NRMSE / norm-ratio plus a nibble-swapped negative
+// control, and exits non-zero if any tensor looks wrong.
+int run_test_muse_nvfp4_dequant(const std::string& model_dir, const std::string& ref_dir) {
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_muse_glimmer || !probe.ok || !probe.is_nvfp4) {
+        fprintf(stderr, "FATAL: %s is not a qualified NVFP4 MuseGlimmer checkpoint: %s\n",
+                model_dir.c_str(), probe.reason.c_str());
+        return 1;
+    }
+
+    SafetensorsShards nv, bf;
+    nv.open_dir(model_dir);
+    bf.open_dir(ref_dir);
+
+    const std::string pfx = nv.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+    const std::string bf_probe = bf.has(pfx + "layers.0.self_attn.q_proj.weight")
+                                     ? pfx + "layers.0.self_attn.q_proj.weight"
+                                     : "model.layers.0.self_attn.q_proj.weight";
+    if (!bf.has(bf_probe)) {
+        fprintf(stderr, "FATAL: %s does not look like a BF16 Muse Glimmer checkpoint\n", ref_dir.c_str());
+        return 1;
+    }
+    const std::string bf_pfx = bf_probe.substr(0, bf_probe.rfind("layers.0."));
+
+    const size_t H = (size_t)probe.cfg.hidden_size;
+    const size_t Q_DIM = (size_t)probe.cfg.q_dim();
+    const size_t INTER = (size_t)probe.cfg.intermediate_size;
+
+    auto bf16_bits_to_float = [](uint16_t bits) -> float {
+        uint32_t u = ((uint32_t)bits) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+
+    struct Sample {
+        std::string nv_base;  // NVFP4 base name (suffixes appended by the loader convention)
+        std::string ref_name; // BF16 tensor name
+        size_t in_dim;
+        size_t rows;
+    };
+    const std::vector<Sample> samples = {
+        {pfx + "layers.0.self_attn.q_proj",  bf_pfx + "layers.0.self_attn.q_proj.weight",  H,     512},
+        {pfx + "layers.26.self_attn.o_proj", bf_pfx + "layers.26.self_attn.o_proj.weight", Q_DIM, 512},
+        {pfx + "layers.51.mlp.gate_proj",    bf_pfx + "layers.51.mlp.gate_proj.weight",    H,     512},
+        {pfx + "layers.51.mlp.down_proj",    bf_pfx + "layers.51.mlp.down_proj.weight",    INTER, 512},
+        {pfx + "embed_tokens",               bf_pfx + "embed_tokens.weight",               H,     512},
+        {"lm_head",                          "lm_head.weight",                            H,     512},
+    };
+
+    bool all_ok = true;
+    printf("%-44s %9s %9s %10s %9s  %s\n",
+           "tensor", "cosine", "nrmse", "norm_ratio", "swap_cos", "verdict");
+    for (const auto& s : samples) {
+        const std::string wn = s.nv_base + ".weight";
+        const std::string sn = wn + "_scale";
+        const std::string gn = wn + "_scale_2";
+        if (!nv.has(wn) || !nv.has(sn) || !nv.has(gn) || !bf.has(s.ref_name)) {
+            printf("%-44s  MISSING tensor\n", s.nv_base.c_str());
+            all_ok = false;
+            continue;
+        }
+        const auto& wi = nv.info(wn);
+        if (wi.dtype != DType::U8 || wi.shape.size() != 2 || (size_t)wi.shape[1] != s.in_dim / 2) {
+            printf("%-44s  bad shape/dtype\n", s.nv_base.c_str());
+            all_ok = false;
+            continue;
+        }
+
+        float global_scale = 0.0f;
+        std::memcpy(&global_scale, nv.data_ptr(gn), sizeof(float));
+        const size_t rows = std::min(s.rows, (size_t)wi.shape[0]);
+
+        std::vector<uint16_t> q(rows * s.in_dim), q_swap(rows * s.in_dim);
+        nvfp4_dequant_rows(nv.data_ptr(wn), nv.data_ptr(sn), global_scale, s.in_dim, 0, rows, q.data());
+        {
+            // Negative control: swap nibbles within every packed byte of the sampled rows.
+            const size_t packed_bytes = rows * (s.in_dim / 2);
+            std::vector<uint8_t> swapped(packed_bytes);
+            const uint8_t* src = nv.data_ptr(wn);
+            for (size_t i = 0; i < packed_bytes; ++i) {
+                swapped[i] = static_cast<uint8_t>((src[i] >> 4) | ((src[i] & 0xFu) << 4));
+            }
+            nvfp4_dequant_rows(swapped.data(), nv.data_ptr(sn), global_scale, s.in_dim, 0, rows, q_swap.data());
+        }
+
+        const uint16_t* ref_bits = reinterpret_cast<const uint16_t*>(bf.data_ptr(s.ref_name));
+        double dot = 0, nq = 0, nr = 0, d2 = 0, dot_swap = 0;
+        for (size_t i = 0; i < rows * s.in_dim; ++i) {
+            const float wq = bf16_bits_to_float(q[i]);
+            const float ws = bf16_bits_to_float(q_swap[i]);
+            const float wr = bf16_bits_to_float(ref_bits[i]);
+            dot += (double)wq * wr;
+            nq += (double)wq * wq;
+            nr += (double)wr * wr;
+            d2 += (double)(wq - wr) * (wq - wr);
+            dot_swap += (double)ws * wr;
+        }
+        const double cosine = dot / std::sqrt(nq * nr);
+        const double cosine_swap = dot_swap / std::sqrt(nq * nr);
+        const double nrmse = std::sqrt(d2 / nr);
+        const double norm_ratio = std::sqrt(nq / nr);
+        const bool ok = cosine > 0.90 && norm_ratio > 0.90 && norm_ratio < 1.10 && cosine_swap < 0.5;
+        all_ok = all_ok && ok;
+        printf("%-44s %9.5f %9.5f %10.5f %9.5f  %s\n",
+               s.nv_base.c_str(), cosine, nrmse, norm_ratio, cosine_swap, ok ? "OK" : "FAIL");
+    }
+
+    printf("%s: NVFP4 dequant validation %s\n", model_dir.c_str(), all_ok ? "PASSED" : "FAILED");
+    return all_ok ? 0 : 1;
+}
+
+// Validate the packed NVFP4 dense kernels (muse_glimmer_nvfp4.cu) against the
+// Phase-1 host-dequant oracle on real checkpoint tensors:
+//  1. GEMM: GPU-pack each sampled matrix (qwen4 MMA packers), run
+//     launch_muse_nvfp4_gemm on deterministic random activations, compare vs
+//     host-dequantized weights x CPU fp32 matmul (cosine / norm-ratio).
+//  2. Embed gather: launch_muse_nvfp4_embed_gather must be BIT-EXACT vs
+//     nvfp4_dequant_rows (same op order: e2m1 * (e4m3 * scale2), RNE to bf16).
+int run_test_muse_nvfp4_gemm(const std::string& model_dir) {
+    auto bf16_bits_to_float = [](uint16_t bits) -> float {
+        uint32_t u = ((uint32_t)bits) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_nvfp4) {
+        printf("Not a qualified NVFP4 Muse Glimmer checkpoint: %s\n", probe.reason.c_str());
+        return 1;
+    }
+    printf("Muse Glimmer NVFP4 packed-kernel validation (group %d)\n", probe.nvfp4_group_size);
+
+    SafetensorsShards nv;
+    nv.open_dir(model_dir);
+
+    const std::string pfx = nv.has("model.language_model.layers.0.self_attn.q_proj.weight")
+                                ? "model.language_model."
+                                : "model.";
+    constexpr int T = 3;
+    bool all_ok = true;
+
+    struct Sample { const std::string base; size_t N; size_t K; };
+    const std::vector<Sample> samples = {
+        {pfx + "layers.0.self_attn.q_proj.weight", 4096, 6656},
+        {pfx + "layers.26.self_attn.o_proj.weight", 6656, 4096},
+        {pfx + "layers.51.mlp.gate_proj.weight", 19968, 6656},
+        {pfx + "layers.51.mlp.down_proj.weight", 6656, 19968},
+    };
+
+    printf("%-44s %9s %10s %9s  %s\n", "tensor", "cosine", "norm_ratio", "min_cos", "verdict");
+    for (const auto& s : samples) {
+        const std::string wn = s.base, sn = s.base + "_scale", gn = s.base + "_scale_2";
+        if (!nv.has(wn) || !nv.has(sn) || !nv.has(gn)) {
+            printf("%-44s  MISSING tensors\n", s.base.c_str());
+            all_ok = false;
+            continue;
+        }
+        const auto& wi = nv.info(wn);
+        if (wi.dtype != DType::U8 || wi.shape.size() != 2 || (size_t)wi.shape[0] != s.N ||
+            (size_t)wi.shape[1] != s.K / 2) {
+            printf("%-44s  bad shape/dtype\n", s.base.c_str());
+            all_ok = false;
+            continue;
+        }
+        float scale2 = 0.0f;
+        std::memcpy(&scale2, nv.data_ptr(gn), sizeof(float));
+
+        const size_t u8_bytes = s.N * (s.K / 2);
+        const size_t sc_bytes = s.N * (s.K / 16);
+        std::vector<uint8_t> h_raw(u8_bytes), h_sc(sc_bytes);
+        std::memcpy(h_raw.data(), nv.data_ptr(wn), u8_bytes);
+        std::memcpy(h_sc.data(), nv.data_ptr(sn), sc_bytes);
+
+        uint8_t *d_raw = nullptr, *d_sc = nullptr, *d_pu8 = nullptr, *d_psc = nullptr;
+        float *d_ts2 = nullptr;
+        int32_t *d_flag = nullptr;
+        __nv_bfloat16 *d_x = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_raw, u8_bytes));
+        CUDA_CHECK(cudaMalloc(&d_sc, sc_bytes));
+        CUDA_CHECK(cudaMalloc(&d_pu8, u8_bytes));
+        CUDA_CHECK(cudaMalloc(&d_psc, sc_bytes));
+        CUDA_CHECK(cudaMalloc(&d_ts2, (s.N / 16) * sizeof(float)));
+        CUDA_CHECK(cudaMalloc(&d_flag, sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_x, (size_t)T * s.K * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)T * s.N * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(d_raw, h_raw.data(), u8_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_sc, h_sc.data(), sc_bytes, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_flag, 0, sizeof(int32_t)));
+
+        qwen4_pack_nvfp4_u8_mma_launch(d_raw, d_pu8, (int)s.N, (int)s.K, nullptr);
+        qwen4_pack_nvfp4_scale_mma_launch(d_sc, d_psc, (int)s.N, (int)s.K, nullptr, d_flag);
+        std::vector<float> h_ts2(s.N / 16, scale2);
+        CUDA_CHECK(cudaMemcpy(d_ts2, h_ts2.data(), h_ts2.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+        // Deterministic random activations in [-1.5, 1.5].
+        std::vector<uint16_t> h_x((size_t)T * s.K);
+        uint32_t rng = 0x1234567u;
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float u = (float)((rng >> 8) & 0xFFFFFFu) / 16777216.0f;
+            h_x[i] = float_to_bf16_bits((u * 2.0f - 1.0f) * 1.5f);
+        }
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemset(d_out, 0, (size_t)T * s.N * sizeof(__nv_bfloat16)));
+
+        int32_t h_flag = 1;
+        CUDA_CHECK(cudaMemcpy(&h_flag, d_flag, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const bool all_normal = (h_flag == 0);
+        launch_muse_nvfp4_gemm(d_x, d_pu8, d_psc, d_ts2, d_out, T, (int)s.N, (int)s.K,
+                               /*all_normal_scales=*/all_normal, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> h_out((size_t)T * s.N);
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        // Oracle: host dequant (Phase-1 validated) + CPU fp32 matmul.
+        std::vector<uint16_t> w_bf(s.N * s.K);
+        nvfp4_dequant_rows(h_raw.data(), h_sc.data(), scale2, s.K, 0, s.N, w_bf.data());
+
+        double min_cos = 1.0;
+        bool ok = true;
+        for (int t = 0; t < T; ++t) {
+            double dot = 0, nq = 0, no = 0, d2 = 0;
+            for (size_t n = 0; n < s.N; ++n) {
+                const uint16_t* wr = &w_bf[n * s.K];
+                float acc = 0.0f;
+                for (size_t k = 0; k < s.K; ++k) {
+                    acc += bf16_bits_to_float(h_x[(size_t)t * s.K + k]) * bf16_bits_to_float(wr[k]);
+                }
+                const float o = bf16_bits_to_float(h_out[(size_t)t * s.N + n]);
+                dot += (double)acc * o;
+                nq += (double)acc * acc;
+                no += (double)o * o;
+                d2 += (double)(acc - o) * (double)(acc - o);
+            }
+            const double cos = dot / std::sqrt(nq * no);
+            const double ratio = std::sqrt(nq / no);
+            min_cos = std::min(min_cos, cos);
+            if (!(cos > 0.999 && ratio > 0.99 && ratio < 1.01)) ok = false;
+            if (t == 0) {
+                printf("%-44s %9.5f %10.5f %9.5f  %s (nrmse %.4f%s)\n", s.base.c_str(), cos, ratio, cos,
+                       ok ? "OK" : "FAIL", std::sqrt(d2 / no), all_normal ? "" : ", slow-scale path");
+            }
+        }
+        all_ok = all_ok && ok;
+
+        CUDA_CHECK(cudaFree(d_raw)); CUDA_CHECK(cudaFree(d_sc));
+        CUDA_CHECK(cudaFree(d_pu8)); CUDA_CHECK(cudaFree(d_psc));
+        CUDA_CHECK(cudaFree(d_ts2)); CUDA_CHECK(cudaFree(d_flag));
+        CUDA_CHECK(cudaFree(d_x));   CUDA_CHECK(cudaFree(d_out));
+    }
+
+    // ---- Embed gather: bit-exact vs host dequant of the same rows ----
+    {
+        const std::string wn = pfx + "embed_tokens.weight";
+        const std::string sn = wn + "_scale", gn = wn + "_scale_2";
+        const auto& wi = nv.info(wn);
+        const size_t V = (size_t)wi.shape[0], K = (size_t)wi.shape[1] * 2;
+        float scale2 = 0.0f;
+        std::memcpy(&scale2, nv.data_ptr(gn), sizeof(float));
+        const std::vector<int32_t> ids = {0, 5, 100000, (int32_t)V - 1};
+        const int T2 = (int)ids.size();
+
+        uint8_t *d_e = nullptr, *d_es = nullptr;
+        int32_t *d_ids = nullptr;
+        __nv_bfloat16 *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_e, V * (K / 2)));
+        CUDA_CHECK(cudaMalloc(&d_es, V * (K / 16)));
+        CUDA_CHECK(cudaMalloc(&d_ids, ids.size() * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)T2 * K * sizeof(__nv_bfloat16)));
+        CUDA_CHECK(cudaMemcpy(d_e, nv.data_ptr(wn), V * (K / 2), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_es, nv.data_ptr(sn), V * (K / 16), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ids, ids.data(), ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+
+        launch_muse_nvfp4_embed_gather(d_ids, d_e, d_es, scale2, d_out, T2, (int)K, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+
+        std::vector<uint16_t> h_out((size_t)T2 * K);
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, h_out.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost));
+
+        const uint8_t* e_raw = static_cast<const uint8_t*>(nv.data_ptr(wn));
+        const uint8_t* e_sc = static_cast<const uint8_t*>(nv.data_ptr(sn));
+        size_t mismatches = 0;
+        int first_bad = -1;
+        for (int t = 0; t < T2; ++t) {
+            std::vector<uint16_t> row(K);
+            nvfp4_dequant_rows(e_raw + (size_t)ids[t] * (K / 2), e_sc + (size_t)ids[t] * (K / 16),
+                               scale2, K, 0, 1, row.data());
+            for (size_t i = 0; i < K; ++i) {
+                if (h_out[(size_t)t * K + i] != row[i]) {
+                    if (mismatches == 0) first_bad = (int)i;
+                    ++mismatches;
+                }
+            }
+        }
+        const bool ok = (mismatches == 0);
+        printf("%-44s %9s %10s %9s  %s (%zu/%zu bit mismatches%s)\n",
+               "embed_gather_bitexact", "-", "-", "-", ok ? "OK" : "FAIL", mismatches,
+               (size_t)T2 * K, first_bad >= 0 ? (", first at col " + std::to_string(first_bad)).c_str() : "");
+        all_ok = all_ok && ok;
+
+        CUDA_CHECK(cudaFree(d_e)); CUDA_CHECK(cudaFree(d_es));
+        CUDA_CHECK(cudaFree(d_ids)); CUDA_CHECK(cudaFree(d_out));
+    }
+
+    printf("%s: NVFP4 packed-kernel validation %s\n", model_dir.c_str(), all_ok ? "PASSED" : "FAILED");
+    return all_ok ? 0 : 1;
+}
+
+// Validate the PACKED NVFP4 loader path end-to-end:
+//  1. Loads the checkpoint through load_muse_glimmer_weights (packed path).
+//  2. Per fused source: GPU tile-dequant of the loader-packed tiles vs host
+//     dequant of the raw checkpoint tensors (expect bit-exact: both compute
+//     e2m1 * (e4m3 * scale2) in fp32 with RNE to bf16).
+//  3. tile_s2 arrays match each source's scale2.
+//  4. Embedding raw U8/E4M3 bytes match the checkpoint.
+//  5. Fused packed-kernel GEMM vs a CPU fp32 oracle over host-dequantized
+//     weights (catches fused tile-offset / per-source scale2 bugs that the
+//     single-matrix --test-muse-nvfp4-gemm check cannot see).
+int run_test_muse_nvfp4_loader(const std::string& model_dir) {
+    printf("=== MuseGlimmer NVFP4 packed-loader validation ===\n");
+    auto bf16_bits_to_float = [](uint16_t bits) -> float {
+        uint32_t u = ((uint32_t)bits) << 16;
+        float f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_muse_glimmer || !probe.ok || !probe.is_nvfp4) {
+        printf("[FAIL] %s\n", probe.reason.c_str());
+        return 1;
+    }
+
+    MuseGlimmerModel model;
+    model.init_context();
+    model.load_weights(model_dir);
+    const auto& W = model.weights;
+    if (!W.nvfp4_packed) {
+        printf("[FAIL] loader did not take the packed path\n");
+        return 1;
+    }
+    const auto& P = W.nvfp4;
+    cudaStream_t st = model.ctx.stream;
+
+    SafetensorsShards sf;
+    sf.open_dir(model_dir);
+    const std::string pfx = sf.has("model.language_model.embed_tokens.weight") ? "model.language_model." : "model.";
+
+    bool all_ok = true;
+    printf("%-56s %9s %10s %10s  %s\n", "check", "exact%", "cosine", "nrmse", "verdict");
+
+    // GPU-dequant the 16-row tile containing each sampled row, copy back, and compare
+    // against host dequant of the same rows from the raw checkpoint tensors.
+    auto check_source = [&](const std::string& label,
+                            const MuseGlimmerNvfp4Fused& m,
+                            size_t src_idx,
+                            const std::string& base,
+                            const std::vector<size_t>& sample_rows) {
+        const auto& s = m.sources[src_idx];
+        const size_t K = m.K;
+        const size_t KT = K / 64;
+        size_t tile_begin = 0;
+        for (size_t i = 0; i < src_idx; ++i) tile_begin += (m.sources[i].rows / 16) * KT;
+
+        std::vector<uint8_t> h_raw(s.rows * (K / 2)), h_sc(s.rows * (K / 16));
+        std::memcpy(h_raw.data(), sf.data_ptr(base + ".weight"), h_raw.size());
+        std::memcpy(h_sc.data(), sf.data_ptr(base + ".weight_scale"), h_sc.size());
+
+        size_t exact = 0, total = 0;
+        double dot = 0, sq_g = 0, sq_h = 0, sq_d = 0;
+        std::vector<uint16_t> h_gpu(K), h_host(K);
+        for (size_t r : sample_rows) {
+            const size_t r_tile = r & ~15ULL;
+            const size_t t_off = tile_begin + (r_tile / 16) * KT;
+            qwen4_dequant_nvfp4_matrix_launch(m.u8 + t_off * 512,
+                                              m.scale + t_off * 64,
+                                              s.scale2, P.scratch, 16, (int)K, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            CUDA_CHECK(cudaMemcpy(h_gpu.data(), P.scratch + (r - r_tile) * K, K * 2, cudaMemcpyDeviceToHost));
+            nvfp4_dequant_rows(h_raw.data(), h_sc.data(), s.scale2, K, r, 1, h_host.data());
+            for (size_t i = 0; i < K; ++i) {
+                exact += (h_gpu[i] == h_host[i]);
+                ++total;
+                float a = bf16_bits_to_float(h_gpu[i]);
+                float b = bf16_bits_to_float(h_host[i]);
+                dot += (double)a * b;
+                sq_g += (double)a * a;
+                sq_h += (double)b * b;
+                float d = a - b;
+                sq_d += (double)d * d;
+            }
+        }
+        double cos = dot / (std::sqrt(sq_g) * std::sqrt(sq_h) + 1e-30);
+        double nrmse = std::sqrt(sq_d / (sq_h + 1e-30));
+        bool ok = (cos > 0.999999 && nrmse < 1e-4);
+        all_ok = all_ok && ok;
+        printf("%-56s %8.3f%% %10.7f %10.6f  %s\n", label.c_str(),
+               100.0 * (double)exact / (double)total, cos, nrmse, ok ? "OK" : "FAIL");
+    };
+
+    // tile_s2 must equal each source's scale2 over its n16-tile range.
+    auto check_tile_s2 = [&](const std::string& label, const MuseGlimmerNvfp4Fused& m) {
+        std::vector<float> h(m.N / 16);
+        CUDA_CHECK(cudaMemcpy(h.data(), m.tile_s2, (m.N / 16) * sizeof(float), cudaMemcpyDeviceToHost));
+        bool ok = true;
+        for (const auto& s : m.sources) {
+            for (size_t t = 0; t < s.rows / 16 && ok; ++t) {
+                if (h[s.row_begin / 16 + t] != s.scale2) ok = false;
+            }
+        }
+        all_ok = all_ok && ok;
+        printf("%-56s %9s %10s %10s  %s\n", label.c_str(), "-", "-", "-", ok ? "OK" : "FAIL");
+    };
+
+    const std::string lp0 = pfx + "layers.0.";
+    const std::string lp51 = pfx + "layers.51.";
+
+    // 1) Per-source dequant parity (layers 0 and 51 + lm_head).
+    check_source("L0 qkvg/q_proj", W.layers[0].p_qkvg, 0, lp0 + "self_attn.q_proj", {0, 2048, 4095});
+    check_source("L0 qkvg/k_proj", W.layers[0].p_qkvg, 1, lp0 + "self_attn.k_proj", {0, 255});
+    check_source("L0 qkvg/v_proj", W.layers[0].p_qkvg, 2, lp0 + "self_attn.v_proj", {0, 255});
+    check_source("L0 qkvg/gate_proj", W.layers[0].p_qkvg, 3, lp0 + "self_attn.gate_proj", {0, 4095});
+    check_source("L0 o_proj", W.layers[0].p_o, 0, lp0 + "self_attn.o_proj", {0, 6655});
+    check_source("L0 gate_up/gate_proj", W.layers[0].p_gate_up, 0, lp0 + "mlp.gate_proj", {0, 19967});
+    check_source("L0 gate_up/up_proj", W.layers[0].p_gate_up, 1, lp0 + "mlp.up_proj", {0, 19967});
+    check_source("L0 down_proj", W.layers[0].p_down, 0, lp0 + "mlp.down_proj", {0, 6655});
+    check_source("L51 gate_up/up_proj", W.layers[51].p_gate_up, 1, lp51 + "mlp.up_proj", {0, 19967});
+    check_source("L51 down_proj", W.layers[51].p_down, 0, lp51 + "mlp.down_proj", {0, 6655});
+    check_source("lm_head", P.lm_head, 0, "lm_head", {0, 100000, 202047});
+
+    // 2) tile_s2 arrays.
+    check_tile_s2("L0 qkvg tile_s2", W.layers[0].p_qkvg);
+    check_tile_s2("L51 gate_up tile_s2", W.layers[51].p_gate_up);
+    check_tile_s2("lm_head tile_s2", P.lm_head);
+
+    // 3) Embedding raw bytes must match the checkpoint exactly.
+    {
+        const size_t H = W.cfg.hidden_size;
+        const size_t V = W.cfg.vocab_size;
+        std::vector<int> rows = {0, 1, (int)(V / 2), (int)(V - 1)};
+        bool ok = true;
+        for (int r : rows) {
+            std::vector<uint8_t> h_u8(H / 2), h_sc(H / 16);
+            CUDA_CHECK(cudaMemcpy(h_u8.data(), P.embed_u8 + (size_t)r * (H / 2), H / 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_sc.data(), P.embed_scale + (size_t)r * (H / 16), H / 16, cudaMemcpyDeviceToHost));
+            const uint8_t* c_u8 = static_cast<const uint8_t*>(sf.data_ptr(pfx + "embed_tokens.weight")) + (size_t)r * (H / 2);
+            const uint8_t* c_sc = static_cast<const uint8_t*>(sf.data_ptr(pfx + "embed_tokens.weight_scale")) + (size_t)r * (H / 16);
+            ok = ok && std::memcmp(h_u8.data(), c_u8, H / 2) == 0 && std::memcmp(h_sc.data(), c_sc, H / 16) == 0;
+        }
+        all_ok = all_ok && ok;
+        printf("%-56s %9s %10s %10s  %s\n", "embed_tokens raw bytes", "-", "-", "-", ok ? "OK" : "FAIL");
+    }
+
+    // 4) Fused packed-kernel GEMM vs CPU fp32 oracle (L0 qkvg + L51 gate_up).
+    auto check_fused_gemm = [&](const std::string& label,
+                                const MuseGlimmerNvfp4Fused& m,
+                                const std::vector<std::string>& bases) {
+        const size_t N = m.N, K = m.K;
+        // Host-dequantize the full fused matrix from the checkpoint.
+        std::vector<uint16_t> h_w(N * K);
+        for (size_t i = 0; i < m.sources.size(); ++i) {
+            const auto& s = m.sources[i];
+            std::vector<uint8_t> h_raw(s.rows * (K / 2)), h_sc(s.rows * (K / 16));
+            std::memcpy(h_raw.data(), sf.data_ptr(bases[i] + ".weight"), h_raw.size());
+            std::memcpy(h_sc.data(), sf.data_ptr(bases[i] + ".weight_scale"), h_sc.size());
+            nvfp4_dequant_rows(h_raw.data(), h_sc.data(), s.scale2, K, 0, s.rows,
+                               h_w.data() + s.row_begin * K);
+        }
+        const int T = 4;
+        std::vector<uint16_t> h_x((size_t)T * K);
+        uint32_t rng = 0x9E3779B9u;
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            const float u = (float)((rng >> 8) & 0xFFFFFFu) / 16777216.0f;
+            h_x[i] = float_to_bf16_bits((u * 2.0f - 1.0f) * 1.5f);
+        }
+        uint8_t *d_x = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_x, (size_t)T * K * 2));
+        CUDA_CHECK(cudaMalloc(&d_out, (size_t)T * N * 2));
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), (size_t)T * K * 2, cudaMemcpyHostToDevice));
+        launch_muse_nvfp4_gemm(reinterpret_cast<const __nv_bfloat16*>(d_x), m.u8, m.scale,
+                               m.tile_s2, reinterpret_cast<__nv_bfloat16*>(d_out),
+                               T, (int)N, (int)K, P.all_normal_scales, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<uint16_t> h_out((size_t)T * N);
+        CUDA_CHECK(cudaMemcpy(h_out.data(), d_out, (size_t)T * N * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_x));
+        CUDA_CHECK(cudaFree(d_out));
+
+        double dot = 0, sq_g = 0, sq_h = 0, sq_d = 0;
+        for (int t = 0; t < T; ++t) {
+            for (size_t n = 0; n < N; ++n) {
+                float acc = 0.0f;
+                const uint16_t* xr = h_x.data() + (size_t)t * K;
+                const uint16_t* wr = h_w.data() + n * K;
+                for (size_t k = 0; k < K; ++k) {
+                    acc += bf16_bits_to_float(xr[k]) * bf16_bits_to_float(wr[k]);
+                }
+                float a = bf16_bits_to_float(h_out[(size_t)t * N + n]);
+                dot += (double)a * acc;
+                sq_g += (double)a * a;
+                sq_h += (double)acc * acc;
+                float d = a - acc;
+                sq_d += (double)d * d;
+            }
+        }
+        double cos = dot / (std::sqrt(sq_g) * std::sqrt(sq_h) + 1e-30);
+        double nrmse = std::sqrt(sq_d / (sq_h + 1e-30));
+        bool ok = (cos > 0.999 && nrmse < 0.05);
+        all_ok = all_ok && ok;
+        printf("%-56s %9s %10.6f %10.5f  %s\n", label.c_str(), "-", cos, nrmse, ok ? "OK" : "FAIL");
+    };
+    check_fused_gemm("L0 qkvg fused GEMM vs oracle", W.layers[0].p_qkvg,
+                     {lp0 + "self_attn.q_proj", lp0 + "self_attn.k_proj",
+                      lp0 + "self_attn.v_proj", lp0 + "self_attn.gate_proj"});
+    check_fused_gemm("L51 gate_up fused GEMM vs oracle", W.layers[51].p_gate_up,
+                     {lp51 + "mlp.gate_proj", lp51 + "mlp.up_proj"});
+
+    printf("%s: NVFP4 packed-loader validation %s\n", model_dir.c_str(), all_ok ? "PASSED" : "FAILED");
+    model.destroy();
+    return all_ok ? 0 : 1;
+}
+
+int run_test_muse_glimmer_dflash(
+    const std::string& model_dir,
+    const std::string& draft_dir,
+    const std::string& prompt_ids_path,
+    int block_size,
+    int max_new,
+    bool draft_fp8,
+    bool use_graph
+) {
+    printf("=== MuseGlimmer DFlash-2 Lossless Parity & Speed Test (block_size=%d, graph=%s) ===\n",
+           block_size, use_graph ? "on" : "off");
+
+    auto probe = probe_muse_glimmer_checkpoint(model_dir);
+    if (!probe.is_muse_glimmer || !probe.ok) {
+        fprintf(stderr, "FAIL: %s\n", probe.reason.c_str());
+        return 1;
+    }
+
+    DFlash2Spec dspec = parse_dflash2_spec(draft_dir);
+    if (block_size <= 0) block_size = dspec.block_size;
+    block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, block_size));
+
+    MuseGlimmerModel model;
+    model.init_context();
+    model.load_weights(model_dir);
+    model.set_dflash_capture_layers(dspec.target_layer_ids, dspec.num_capture_layers);
+
+    constexpr int MAX_SLOTS = 2;
+    constexpr int MAX_PREFILL = 2048;
+    constexpr int MAX_ROPE = 32768;
+    const size_t kv_bytes = 2ULL * 1024 * 1024 * 1024;
+    model.init_workspace_and_pools(MAX_PREFILL, MAX_SLOTS, 1, block_size, kv_bytes, MAX_ROPE, /*alloc_aux_hidden=*/true);
+
+    DFlash2Model draft;
+    draft.init_for_muse_glimmer(draft_dir, model, draft_fp8, MAX_SLOTS, 1, block_size, MAX_ROPE, model.ctx.stream);
+
+    const auto& cfg = model.weights.cfg;
+    const int V = cfg.vocab_size;
+    cudaStream_t st = model.ctx.stream;
+
+    // Load prompt IDs from file if present, else use a realistic Muse Glimmer prompt sequence.
+    std::vector<int32_t> prompt;
+    {
+        std::ifstream f(prompt_ids_path, std::ios::binary);
+        if (f.good()) {
+            prompt = read_i32_file(prompt_ids_path);
+        }
+    }
+    if (prompt.empty()) {
+        // Synthetic non-trivial coding/text prompt starting with BOS (200000)
+        prompt = {cfg.bos_token_id, 200005, 173781, 200006, 173, 7420, 261, 3158, 1739, 311, 2701, 279, 2612, 315, 220, 16, 16, 13, 200008, 200005, 173782, 200006};
+    }
+    const int P = (int)prompt.size();
+    const int max_blks = (P + max_new + block_size + 32) / 16 + 4;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kv = nullptr, *d_ss = nullptr, *d_last = nullptr;
+    int32_t *d_top1 = nullptr, *d_anchor = nullptr, *d_prefix = nullptr;
+    int32_t *d_draft_ids = nullptr, *d_draft_pos = nullptr, *d_cand = nullptr;
+    int32_t *d_accept = nullptr, *d_commit = nullptr, *d_bonus = nullptr, *d_out_toks = nullptr;
+    int32_t *d_ctx_slots = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_tok, (size_t)std::max(P, block_size) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, (size_t)std::max(P, block_size) * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, (size_t)std::max(P, block_size) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, (size_t)block_size * 4));
+    CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+    CUDA_CHECK(cudaMalloc(&d_prefix, 4));
+    CUDA_CHECK(cudaMalloc(&d_draft_ids, (size_t)block_size * 4));
+    CUDA_CHECK(cudaMalloc(&d_draft_pos, (size_t)block_size * 4));
+    CUDA_CHECK(cudaMalloc(&d_cand, (size_t)block_size * 4));
+    CUDA_CHECK(cudaMalloc(&d_accept, 4));
+    CUDA_CHECK(cudaMalloc(&d_commit, 4));
+    CUDA_CHECK(cudaMalloc(&d_bonus, 4));
+    CUDA_CHECK(cudaMalloc(&d_out_toks, (size_t)block_size * 4));
+    CUDA_CHECK(cudaMalloc(&d_ctx_slots, (size_t)std::max(P, block_size) * 4));
+
+    std::vector<int32_t> h_bt(max_blks);
+    std::iota(h_bt.begin(), h_bt.end(), 0);
+    std::vector<int32_t> h_pos(P), h_slots(P);
+    for (int i = 0; i < P; ++i) { h_pos[i] = i; h_slots[i] = i; }
+    int32_t h_cu[2] = {0, P};
+    int32_t h_kv_init = P;
+    int32_t h_last_i = P - 1;
+
+    auto run_prefill = [&](int slot_id, bool materialize_draft) -> int32_t {
+        std::vector<int32_t> h_cs(P, slot_id);
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &h_kv_init, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_ss, &slot_id, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_last, &h_last_i, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots, h_cs.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+
+        model.forward_prefill(
+            d_tok, d_pos, d_slots, d_bt, d_cu, d_kv, d_ss,
+            1, P, P, max_blks, d_last, model.ws.logits, st,
+            /*capture_aux_hidden=*/materialize_draft);
+        if (materialize_draft) {
+            draft.materialize_context_kv(model, model.ws.aux_hidden, d_pos, d_ctx_slots, P, st);
+        }
+        launch_argmax(model.ws.logits, d_top1, 1, V, st);
+        int32_t tok0 = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&tok0, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        return tok0;
+    };
+
+    // 1) Baseline non-speculative greedy decode (slot 0)
+    int32_t base_tok0 = run_prefill(0, /*materialize_draft=*/false);
+    std::vector<int32_t> base_gen;
+    base_gen.push_back(base_tok0);
+    cudaGraph_t base_g = nullptr;
+    cudaGraphExec_t base_ge = nullptr;
+
+    auto t_base0 = std::chrono::steady_clock::now();
+    int32_t cur_tok = base_tok0;
+    for (int step = 1; step < max_new; ++step) {
+        int pos = P + step - 1;
+        int kv_len = pos + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &cur_tok, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kv_len, 4, cudaMemcpyHostToDevice, st));
+
+        if (use_graph) {
+            if (step == 1) {
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+                launch_argmax(model.ws.logits, d_top1, 1, V, st);
+            } else if (step == 2) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+                launch_argmax(model.ws.logits, d_top1, 1, V, st);
+                CUDA_CHECK(cudaStreamEndCapture(st, &base_g));
+                CUDA_CHECK(cudaGraphInstantiate(&base_ge, base_g, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(base_ge, st));
+            } else {
+                CUDA_CHECK(cudaGraphLaunch(base_ge, st));
+            }
+        } else {
+            model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+            launch_argmax(model.ws.logits, d_top1, 1, V, st);
+        }
+        CUDA_CHECK(cudaMemcpyAsync(&cur_tok, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        base_gen.push_back(cur_tok);
+    }
+    double base_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_base0).count();
+    double base_tps = (max_new > 1) ? ((double)(max_new - 1) * 1000.0 / base_ms) : 0.0;
+    printf("[base]    %d tok in %.2f ms -> %.2f tok/s\n", max_new - 1, base_ms, base_tps);
+
+    // 2) DFlash-2 speculative greedy decode (slot 1)
+    int32_t spec_tok0 = run_prefill(1, /*materialize_draft=*/true);
+    std::vector<int32_t> spec_gen;
+    spec_gen.push_back(spec_tok0);
+    std::vector<int32_t> h_cs_spec(block_size, 1);
+    CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots, h_cs_spec.data(), (size_t)block_size * 4, cudaMemcpyHostToDevice, st));
+
+    cudaGraph_t spec_g = nullptr;
+    cudaGraphExec_t spec_ge = nullptr;
+    auto enqueue_dflash_step = [&]() {
+        draft.propose_candidates(
+            model, d_anchor, d_prefix, d_ss,
+            nullptr, nullptr, nullptr,
+            d_draft_ids, d_draft_pos, d_cand,
+            1, block_size, st);
+        model.forward_decode(
+            d_cand, d_draft_pos, d_slots, d_bt, d_kv, d_ss,
+            1, block_size, max_blks, 65536,
+            /*commit_inplace=*/false, model.ws.logits, st,
+            /*capture_aux_hidden=*/true);
+        launch_argmax(model.ws.logits, d_top1, block_size, V, st);
+        launch_dflash_accept_greedy(
+            d_cand, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr,
+            1, block_size, st);
+        model.commit_verify(d_ss, d_draft_pos, d_commit, 1, block_size, st);
+        draft.materialize_context_kv(
+            model, model.ws.aux_hidden, d_draft_pos, d_ctx_slots,
+            block_size, st, d_commit, block_size);
+    };
+
+    int seq_len = P;
+    int32_t anchor = spec_tok0;
+    int spec_steps = 0;
+    int total_committed = 0;
+    int total_correct = 0;
+    std::vector<int32_t> h_sl(block_size), h_out(block_size);
+
+    auto t_spec0 = std::chrono::steady_clock::now();
+    while ((int)spec_gen.size() < max_new) {
+        int kv_len = seq_len + block_size;
+        for (int k = 0; k < block_size; ++k) h_sl[k] = seq_len + k;
+        CUDA_CHECK(cudaMemcpyAsync(d_anchor, &anchor, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_prefix, &seq_len, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl.data(), (size_t)block_size * 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kv_len, 4, cudaMemcpyHostToDevice, st));
+
+        if (use_graph) {
+            if (spec_steps == 0) {
+                enqueue_dflash_step();
+            } else if (spec_steps == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                enqueue_dflash_step();
+                CUDA_CHECK(cudaStreamEndCapture(st, &spec_g));
+                CUDA_CHECK(cudaGraphInstantiate(&spec_ge, spec_g, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(spec_ge, st));
+            } else {
+                CUDA_CHECK(cudaGraphLaunch(spec_ge, st));
+            }
+        } else {
+            enqueue_dflash_step();
+        }
+
+        int32_t c_len = 0, bonus = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&c_len, d_commit, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaMemcpyAsync(&bonus, d_bonus, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaMemcpyAsync(h_out.data(), d_out_toks, (size_t)block_size * 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        ++spec_steps;
+        total_committed += c_len;
+        total_correct += std::max(0, c_len - 1);
+        seq_len += c_len;
+        anchor = bonus;
+        for (int k = 0; k < c_len && (int)spec_gen.size() < max_new; ++k) {
+            spec_gen.push_back(h_out[k]);
+        }
+    }
+    double spec_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_spec0).count();
+    double spec_tps = (max_new > 1) ? ((double)(max_new - 1) * 1000.0 / spec_ms) : 0.0;
+    double acc_len = (spec_steps > 0) ? ((double)total_committed / (double)spec_steps) : 1.0;
+    double acc_rate = (spec_steps > 0) ? ((double)total_correct / (double)(spec_steps * (block_size - 1))) : 0.0;
+    printf("[dflash]  %d tok in %.2f ms -> %.2f tok/s (%.2fx speedup) | steps=%d | accept_len=%.2f | accept_rate=%.1f%%\n",
+           max_new - 1, spec_ms, spec_tps, (base_tps > 0.0) ? (spec_tps / base_tps) : 0.0,
+           spec_steps, acc_len, acc_rate * 100.0);
+
+    int exact = 0;
+    int first_diff = -1;
+    for (int i = 0; i < max_new; ++i) {
+        if (base_gen[i] == spec_gen[i]) {
+            ++exact;
+        } else if (first_diff < 0) {
+            first_diff = i;
+        }
+    }
+    printf("[parity]  %d/%d EXACT%s\n", exact, max_new,
+           (exact == max_new) ? " (100% LOSSLESS!)" : " (MISMATCH!)");
+    if (first_diff >= 0) {
+        printf("  first diff at idx=%d: base=%d vs spec=%d\n", first_diff, base_gen[first_diff], spec_gen[first_diff]);
+    }
+
+    if (base_ge) cudaGraphExecDestroy(base_ge);
+    if (base_g) cudaGraphDestroy(base_g);
+    if (spec_ge) cudaGraphExecDestroy(spec_ge);
+    if (spec_g) cudaGraphDestroy(spec_g);
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last);
+    cudaFree(d_top1); cudaFree(d_anchor); cudaFree(d_prefix);
+    cudaFree(d_draft_ids); cudaFree(d_draft_pos); cudaFree(d_cand);
+    cudaFree(d_accept); cudaFree(d_commit); cudaFree(d_bonus); cudaFree(d_out_toks);
+    cudaFree(d_ctx_slots);
+    draft.destroy();
+    model.destroy();
+    return (exact == max_new) ? 0 : 1;
+}
+
+
+int run_test_qwen4_vision(
+    const std::string& model_dir,
+    const std::string& draft_dir,
+    const std::string& image_path,
+    const std::string& dump_vis_out,
+    const std::string& ple_offload,
+    int max_new,
+    bool has_draft
+) {
+    printf("=== QWEN4-35B-A3B-NVFP4 VISION TEST (image=%s, max_new=%d, ple=%s) ===\n",
+           image_path.c_str(), max_new, ple_offload.c_str());
+
+    Qwen4Model model;
+    model.init_context();
+
+    Qwen4VisionModel vis;
+    if (!vis.load_weights(model_dir, model.ctx.stream)) {
+        fprintf(stderr, "ERROR: Failed to load model.visual.* weights from %s\n", model_dir.c_str());
+        return 1;
+    }
+
+    ProcessedImage img = preprocess_image_file(image_path, vis.img_cfg);
+    printf("[vision] Image %dx%d -> resized %dx%d | grid=(%d,%d,%d) | patches=%d -> %d visual tokens\n",
+           img.orig_width, img.orig_height, img.resized_width, img.resized_height,
+           img.grid_t, img.grid_h, img.grid_w, img.num_patches, img.num_merged_tokens);
+
+    __nv_bfloat16* d_vis_emb = nullptr;
+    size_t emb_elems = (size_t)img.num_merged_tokens * vis.cfg.out_hidden_size;
+    CUDA_CHECK(cudaMalloc(&d_vis_emb, emb_elems * sizeof(__nv_bfloat16)));
+
+    // Warmup + timed ViT forward
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    auto tv0 = std::chrono::steady_clock::now();
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    double vis_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+    printf("[vision] ViT forward: %.2f ms (%d patches -> %d x %d)\n",
+           vis_ms, img.num_patches, img.num_merged_tokens, vis.cfg.out_hidden_size);
+
+    std::vector<__nv_bfloat16> h_emb(emb_elems);
+    CUDA_CHECK(cudaMemcpy(h_emb.data(), d_vis_emb, emb_elems * 2, cudaMemcpyDeviceToHost));
+    int nan_cnt = 0;
+    double l2 = 0.0;
+    for (size_t i = 0; i < emb_elems; ++i) {
+        float v = __bfloat162float(h_emb[i]);
+        if (std::isnan(v) || std::isinf(v)) ++nan_cnt;
+        l2 += (double)v * (double)v;
+    }
+    printf("[vision] Embeddings L2=%.4f | NaN/Inf=%d | first5=[%.4f, %.4f, %.4f, %.4f, %.4f]\n",
+           std::sqrt(l2), nan_cnt,
+           __bfloat162float(h_emb[0]), __bfloat162float(h_emb[1]), __bfloat162float(h_emb[2]),
+           __bfloat162float(h_emb[3]), __bfloat162float(h_emb[4]));
+    if (nan_cnt > 0) {
+        fprintf(stderr, "FAIL: NaN/Inf in vision embeddings!\n");
+        cudaFree(d_vis_emb);
+        return 1;
+    }
+
+    if (!dump_vis_out.empty()) {
+        std::vector<float> f32(emb_elems);
+        for (size_t i = 0; i < emb_elems; ++i) f32[i] = __bfloat162float(h_emb[i]);
+        std::ofstream ofs(dump_vis_out, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(f32.data()), (std::streamsize)(f32.size() * sizeof(float)));
+        printf("[vision] Dumped FP32 embeddings (%zu floats) to %s\n", f32.size(), dump_vis_out.c_str());
+    }
+
+    if (max_new <= 0) {
+        cudaFree(d_vis_emb);
+        model.destroy();
+        return 0;
+    }
+
+    // Load full Qwen4 text model + run greedy base q=1 vs optional DFlash2 b=8 parity on multimodal prompt!
+    model.load_weights(model_dir, ple_offload);
+    const int max_ctx = 16384;
+    model.init_workspace_and_pools(4096, 4, 1, 8, 2ULL * 1024 * 1024 * 1024, max_ctx, has_draft);
+
+    DFlash2Model draft;
+    if (has_draft) {
+        draft.init_for_qwen4(draft_dir, model, true, true, 4, 1, 8, max_ctx, model.ctx.stream);
+        model.set_dflash_capture_layers(draft.weights.spec.target_layer_ids, draft.weights.spec.num_capture_layers);
+    }
+
+    // Minimal valid Qwen4 multimodal prompt:
+    //   <|im_start|>user\n<|vision_start|><|image_pad|><|vision_end|>Describe this image.<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n
+    std::vector<int32_t> raw_prompt = {
+        248045, 846, 198,
+        vis.img_cfg.vision_start_token_id, vis.img_cfg.image_token_id, vis.img_cfg.vision_end_token_id,
+        74785, 419, 2168, 13, 248046, 198,
+        248045, 74455, 198
+    };
+    auto exp = expand_image_tokens_and_mrope(
+        raw_prompt, {img}, vis.img_cfg.image_token_id, vis.cfg.spatial_merge_size);
+    const int P = (int)exp.token_ids.size();
+    const int max_blks = (P + max_new + 64) / 16 + 4;
+    printf("[vision] Multimodal prompt: %d tokens (%d visual), mrope_delta=%d\n",
+           P, (int)exp.vision_token_positions.size(), exp.mrope_delta);
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_mrope = nullptr, *d_vidx = nullptr;
+    int32_t *d_slots = nullptr, *d_bt = nullptr, *d_cu = nullptr, *d_kv = nullptr;
+    int32_t *d_ss = nullptr, *d_last = nullptr, *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_mrope, (size_t)P * 3 * 4));
+    CUDA_CHECK(cudaMalloc(&d_vidx, (size_t)exp.vision_token_positions.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 16 * 4));
+
+    auto run_base_q1 = [&](int slot, int blk_base) -> std::vector<int32_t> {
+        model.reset_state_slot(slot, model.ctx.stream);
+        model.set_slot_mrope_delta(slot, exp.mrope_delta, model.ctx.stream);
+        std::vector<int32_t> h_pos(P), h_slots(P), h_bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) h_bt[i] = blk_base + i;
+        for (int i = 0; i < P; ++i) {
+            h_pos[i] = i;
+            h_slots[i] = (blk_base + i / 16) * 16 + (i % 16);
+        }
+        int32_t h_cu[2] = {0, P}, h_kv = P, h_ss = slot, h_last = P - 1;
+        CUDA_CHECK(cudaMemcpy(d_tok, exp.token_ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mrope, exp.mrope_pos.data(), (size_t)P * 3 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vidx, exp.vision_token_positions.data(), exp.vision_token_positions.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cu, h_cu, 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kv, &h_kv, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ss, &h_ss, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_last, &h_last, 4, cudaMemcpyHostToDevice));
+
+        __nv_bfloat16* logits = model.forward_prefill(
+            d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+            1, P, P, P, max_blks, model.ctx.stream, true, nullptr, false, nullptr,
+            d_vis_emb, d_vidx, (int)exp.vision_token_positions.size(), d_mrope);
+        launch_argmax(logits, d_top1, 1, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+        int32_t cur = 0;
+        CUDA_CHECK(cudaMemcpy(&cur, d_top1, 4, cudaMemcpyDeviceToHost));
+        std::vector<int32_t> gen = {cur};
+        for (int step = 1; step < max_new; ++step) {
+            int pos = P + step - 1;
+            int32_t sl = (blk_base + pos / 16) * 16 + (pos % 16);
+            int32_t kv_now = pos + 1;
+            CUDA_CHECK(cudaMemcpy(d_tok, &cur, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pos, &pos, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_slots, &sl, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kv, &kv_now, 4, cudaMemcpyHostToDevice));
+            __nv_bfloat16* dl = model.forward_decode(
+                d_tok, d_pos, d_slots, d_bt, d_ss, d_kv,
+                1, 1, max_blks, std::max(2051, kv_now), true, model.ctx.stream);
+            launch_argmax(dl, d_top1, 1, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+            CUDA_CHECK(cudaMemcpy(&cur, d_top1, 4, cudaMemcpyDeviceToHost));
+            gen.push_back(cur);
+        }
+        return gen;
+    };
+
+    auto base_toks = run_base_q1(0, 0);
+    printf("[vision] Base q=1 generated %zu tokens | first16:", base_toks.size());
+    for (int i = 0; i < std::min<int>(16, (int)base_toks.size()); ++i) printf(" %d", base_toks[i]);
+    printf("\n");
+
+    int ret = 0;
+    if (has_draft) {
+        // Verify bit-exact DFlash2 b=8 speculative parity on the multimodal prompt!
+        int slot = 1, blk_base = max_blks;
+        model.reset_state_slot(slot, model.ctx.stream);
+        model.set_slot_mrope_delta(slot, exp.mrope_delta, model.ctx.stream);
+        std::vector<int32_t> h_pos(P), h_slots(P), h_bt(max_blks);
+        for (int i = 0; i < max_blks; ++i) h_bt[i] = blk_base + i;
+        for (int i = 0; i < P; ++i) {
+            h_pos[i] = i;
+            h_slots[i] = (blk_base + i / 16) * 16 + (i % 16);
+        }
+        int32_t h_cu[2] = {0, P}, h_kv = P, h_ss = slot, h_last = P - 1;
+        CUDA_CHECK(cudaMemcpy(d_tok, exp.token_ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_mrope, exp.mrope_pos.data(), (size_t)P * 3 * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vidx, exp.vision_token_positions.data(), exp.vision_token_positions.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cu, h_cu, 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_kv, &h_kv, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_ss, &h_ss, 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_last, &h_last, 4, cudaMemcpyHostToDevice));
+
+        __nv_bfloat16* logits = model.forward_prefill(
+            d_tok, d_pos, d_slots, d_bt, d_ss, d_cu, d_kv, d_last, nullptr,
+            1, P, P, P, max_blks, model.ctx.stream, true, nullptr, true, nullptr,
+            d_vis_emb, d_vidx, (int)exp.vision_token_positions.size(), d_mrope);
+        int32_t* d_ctx_sl = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_ctx_sl, (size_t)std::max(P, 16) * 4));
+        std::vector<int32_t> h_csl(P, slot);
+        CUDA_CHECK(cudaMemcpy(d_ctx_sl, h_csl.data(), (size_t)P * 4, cudaMemcpyHostToDevice));
+        draft.materialize_context_kv(model, model.ws.aux_hidden, d_pos, d_ctx_sl, P, model.ctx.stream);
+        launch_argmax(logits, d_top1, 1, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+        int32_t anchor = 0;
+        CUDA_CHECK(cudaMemcpy(&anchor, d_top1, 4, cudaMemcpyDeviceToHost));
+
+        std::vector<int32_t> spec_toks = {anchor};
+        int32_t *d_anchor = nullptr, *d_pref = nullptr, *d_dids = nullptr, *d_dpos = nullptr, *d_cands = nullptr;
+        int32_t *d_acc = nullptr, *d_comm = nullptr, *d_bonus = nullptr, *d_out = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+        CUDA_CHECK(cudaMalloc(&d_pref, 4));
+        CUDA_CHECK(cudaMalloc(&d_dids, 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_dpos, 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_cands, 8 * 4));
+        CUDA_CHECK(cudaMalloc(&d_acc, 4));
+        CUDA_CHECK(cudaMalloc(&d_comm, 4));
+        CUDA_CHECK(cudaMalloc(&d_bonus, 4));
+        CUDA_CHECK(cudaMalloc(&d_out, 8 * 4));
+        int32_t h_csl8[8] = {slot, slot, slot, slot, slot, slot, slot, slot};
+        CUDA_CHECK(cudaMemcpy(d_ctx_sl, h_csl8, 8 * 4, cudaMemcpyHostToDevice));
+
+        int cur_len = P;
+        int steps = 0, total_comm = 0;
+        while ((int)spec_toks.size() < max_new) {
+            int32_t h_sl8[8];
+            for (int k = 0; k < 8; ++k) h_sl8[k] = (blk_base + (cur_len + k) / 16) * 16 + ((cur_len + k) % 16);
+            int32_t kv_now = cur_len + 8;
+            CUDA_CHECK(cudaMemcpy(d_anchor, &anchor, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_pref, &cur_len, 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_slots, h_sl8, 8 * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_kv, &kv_now, 4, cudaMemcpyHostToDevice));
+
+            draft.propose_candidates(model, d_anchor, d_pref, d_ss, nullptr, nullptr, nullptr,
+                                     d_dids, d_dpos, d_cands, 1, 8, model.ctx.stream);
+            model.forward_decode(d_cands, d_dpos, d_slots, d_bt, d_ss, d_kv,
+                                 1, 8, max_blks, std::max(2051, kv_now), false, model.ctx.stream, nullptr, true);
+            launch_argmax(model.ws.logits, d_top1, 8, Qwen4Config::VOCAB_SIZE, model.ctx.stream);
+            launch_dflash_accept_greedy(d_cands, d_top1, d_acc, d_comm, d_bonus, d_out, nullptr, 1, 8, model.ctx.stream);
+            model.commit_verify(d_ss, d_pref, d_comm, 1, 8, model.ctx.stream);
+            draft.materialize_context_kv(model, model.ws.aux_hidden, d_dpos, d_ctx_sl, 8, model.ctx.stream, d_comm, 8);
+
+            int32_t comm = 0, h_out8[8] = {};
+            CUDA_CHECK(cudaMemcpy(&comm, d_comm, 4, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_out8, d_out, 8 * 4, cudaMemcpyDeviceToHost));
+            for (int k = 0; k < comm && (int)spec_toks.size() < max_new; ++k) {
+                spec_toks.push_back(h_out8[k]);
+            }
+            anchor = h_out8[comm - 1];
+            cur_len += comm;
+            ++steps;
+            total_comm += comm;
+        }
+        int match = 0;
+        for (int i = 0; i < max_new; ++i) {
+            if (base_toks[i] == spec_toks[i]) ++match;
+            else {
+                printf("[vision] MISMATCH at idx=%d: base=%d vs dflash=%d\n", i, base_toks[i], spec_toks[i]);
+                break;
+            }
+        }
+        printf("[vision] Multimodal DFlash2 Parity: %d/%d %s | mean_tau=%.2f\n",
+               match, max_new, (match == max_new) ? "EXACT" : "FAIL",
+               steps > 0 ? (double)total_comm / steps : 1.0);
+        if (match != max_new) ret = 1;
+
+        cudaFree(d_ctx_sl); cudaFree(d_anchor); cudaFree(d_pref); cudaFree(d_dids);
+        cudaFree(d_dpos); cudaFree(d_cands); cudaFree(d_acc); cudaFree(d_comm);
+        cudaFree(d_bonus); cudaFree(d_out);
+        draft.destroy();
+    }
+
+    cudaFree(d_vis_emb); cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_mrope);
+    cudaFree(d_vidx); cudaFree(d_slots); cudaFree(d_bt); cudaFree(d_cu);
+    cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last); cudaFree(d_top1);
+    model.destroy();
+    return ret;
+}
+
+int run_test_muse_glimmer_vision(
+    const std::string& model_dir,
+    const std::string& draft_dir,
+    const std::string& image_path,
+    const std::string& dump_vis_out,
+    int max_new,
+    bool has_draft
+) {
+    printf("=== MUSE-GLIMMER-1.5 VISION TEST (image=%s, max_new=%d, draft=%s) ===\n",
+           image_path.c_str(), max_new, has_draft ? "dflash2" : "none");
+
+    MuseGlimmerModel model;
+    model.init_context();
+
+    MuseGlimmerVisionModel vis;
+    if (!vis.load_weights(model_dir, model.ctx.stream)) {
+        fprintf(stderr, "ERROR: Failed to load Muse-Glimmer vision weights from %s\n", model_dir.c_str());
+        return 1;
+    }
+
+    ProcessedImage img = preprocess_muse_glimmer_image_file(image_path, vis.img_cfg);
+    printf("[muse_vision] Image %dx%d -> resized %dx%d | grid=(%d,%d,%d) | patches=%d -> %d visual tokens\n",
+           img.orig_width, img.orig_height, img.resized_width, img.resized_height,
+           img.grid_t, img.grid_h, img.grid_w, img.num_patches, img.num_merged_tokens);
+
+    __nv_bfloat16* d_vis_emb = nullptr;
+    size_t emb_elems = (size_t)img.num_merged_tokens * vis.cfg.text_hidden_size;
+    CUDA_CHECK(cudaMalloc(&d_vis_emb, emb_elems * sizeof(__nv_bfloat16)));
+
+    // Warmup + timed 50-layer ViT forward
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    auto tv0 = std::chrono::steady_clock::now();
+    vis.encode_images(model.ctx.cublas, {img}, d_vis_emb, model.ctx.stream);
+    double vis_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tv0).count();
+    printf("[muse_vision] ViT + Adapter + Proj forward: %.2f ms (%d patches -> %d x %d)\n",
+           vis_ms, img.num_patches, img.num_merged_tokens, vis.cfg.text_hidden_size);
+
+    std::vector<__nv_bfloat16> h_emb(emb_elems);
+    CUDA_CHECK(cudaMemcpy(h_emb.data(), d_vis_emb, emb_elems * 2, cudaMemcpyDeviceToHost));
+    int nan_cnt = 0;
+    double l2 = 0.0;
+    for (size_t i = 0; i < emb_elems; ++i) {
+        float v = __bfloat162float(h_emb[i]);
+        if (std::isnan(v) || std::isinf(v)) ++nan_cnt;
+        l2 += (double)v * (double)v;
+    }
+    printf("[muse_vision] Embeddings L2=%.4f | RMS=%.4f | NaN/Inf=%d | first5=[%.4f, %.4f, %.4f, %.4f, %.4f]\n",
+           std::sqrt(l2), std::sqrt(l2 / (double)emb_elems), nan_cnt,
+           __bfloat162float(h_emb[0]), __bfloat162float(h_emb[1]), __bfloat162float(h_emb[2]),
+           __bfloat162float(h_emb[3]), __bfloat162float(h_emb[4]));
+    if (nan_cnt > 0) {
+        fprintf(stderr, "FAIL: NaN/Inf in Muse-Glimmer vision embeddings!\n");
+        cudaFree(d_vis_emb);
+        vis.destroy();
+        model.destroy();
+        return 1;
+    }
+
+    if (!dump_vis_out.empty()) {
+        std::vector<float> f32(emb_elems);
+        for (size_t i = 0; i < emb_elems; ++i) f32[i] = __bfloat162float(h_emb[i]);
+        std::ofstream ofs(dump_vis_out, std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(f32.data()), (std::streamsize)(f32.size() * sizeof(float)));
+        printf("[muse_vision] Dumped FP32 embeddings (%zu floats) to %s\n", f32.size(), dump_vis_out.c_str());
+    }
+
+    if (max_new <= 0) {
+        cudaFree(d_vis_emb);
+        vis.destroy();
+        model.destroy();
+        return 0;
+    }
+
+    model.load_weights(model_dir);
+    DFlash2Spec dspec = has_draft ? parse_dflash2_spec(draft_dir) : DFlash2Spec::muse_glimmer();
+    const int bs = has_draft ? dspec.block_size : 1;
+    if (has_draft) model.set_dflash_capture_layers(dspec.target_layer_ids, dspec.num_capture_layers);
+    const int max_ctx = 16384;
+    model.init_workspace_and_pools(4096, 2, 1, bs, 2ULL * 1024 * 1024 * 1024, max_ctx, has_draft);
+
+    DFlash2Model draft;
+    if (has_draft) {
+        draft.init_for_muse_glimmer(draft_dir, model, false, 2, 1, bs, max_ctx, model.ctx.stream);
+    }
+
+    // Minimal Muse-Glimmer multimodal prompt: <|begin_of_text|><|start|>user<|message|><|patch|>Describe this image.<|eot|><|start|>assistant
+    std::vector<int32_t> raw_prompt = {
+        200000, 200022, 1344, 200023,
+        vis.img_cfg.image_token_id,
+        74785, 419, 2168, 13, 200008, 200022, 140680
+    };
+    auto exp = expand_muse_glimmer_image_tokens(
+        raw_prompt, {img},
+        vis.img_cfg.image_token_id,
+        vis.img_cfg.image_start_token_id,
+        vis.img_cfg.image_end_token_id);
+    const int P = (int)exp.token_ids.size();
+    const int V = model.weights.cfg.vocab_size;
+    const int max_blks = (P + max_new + 64) / 16 + 4;
+    cudaStream_t st = model.ctx.stream;
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_vidx = nullptr, *d_slots = nullptr;
+    int32_t *d_bt = nullptr, *d_cu = nullptr, *d_kv = nullptr, *d_ss = nullptr, *d_last = nullptr, *d_top1 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_tok, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_vidx, (size_t)exp.vision_token_positions.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, (size_t)std::max(P, 16) * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, (size_t)max_blks * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kv, 4));
+    CUDA_CHECK(cudaMalloc(&d_ss, 4));
+    CUDA_CHECK(cudaMalloc(&d_last, 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 4));
+
+    std::vector<int32_t> h_bt(max_blks), h_pos(P), h_slots(P);
+    std::iota(h_bt.begin(), h_bt.end(), 0);
+    for (int i = 0; i < P; ++i) { h_pos[i] = i; h_slots[i] = i; }
+    int32_t h_cu[2] = {0, P};
+    int32_t h_kv = P, h_ss = 0, h_last = P - 1;
+
+    CUDA_CHECK(cudaMemcpyAsync(d_tok, exp.token_ids.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pos, h_pos.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_vidx, exp.vision_token_positions.data(), exp.vision_token_positions.size() * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_slots, h_slots.data(), (size_t)P * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), (size_t)max_blks * 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_kv, &h_kv, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_ss, &h_ss, 4, cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_last, &h_last, 4, cudaMemcpyHostToDevice, st));
+
+    model.forward_prefill(
+        d_tok, d_pos, d_slots, d_bt, d_cu, d_kv, d_ss,
+        1, P, P, max_blks, d_last, model.ws.logits, st, false,
+        d_vis_emb, d_vidx, (int)exp.vision_token_positions.size());
+    launch_argmax(model.ws.logits, d_top1, 1, V, st);
+    int32_t cur = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&cur, d_top1, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    printf("[muse_vision] Prefill %d tokens (%zu visual) OK, first_tok=%d\n",
+           P, exp.vision_token_positions.size(), cur);
+
+    std::vector<int32_t> gen = {cur};
+    for (int step = 1; step < max_new; ++step) {
+        int pos = P + step - 1;
+        int kvl = pos + 1;
+        CUDA_CHECK(cudaMemcpyAsync(d_tok, &cur, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_kv, &kvl, 4, cudaMemcpyHostToDevice, st));
+        model.forward_decode(d_tok, d_pos, d_slots, d_bt, d_kv, d_ss, 1, 1, max_blks, 65536, true, model.ws.logits, st, false);
+        launch_argmax(model.ws.logits, d_top1, 1, V, st);
+        CUDA_CHECK(cudaMemcpyAsync(&cur, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        gen.push_back(cur);
+    }
+    printf("[muse_vision] Generated %zu tokens:", gen.size());
+    for (size_t i = 0; i < std::min<size_t>(gen.size(), 24); ++i) printf(" %d", gen[i]);
+    printf("\n");
+
+    cudaFree(d_tok); cudaFree(d_pos); cudaFree(d_vidx); cudaFree(d_slots);
+    cudaFree(d_bt); cudaFree(d_cu); cudaFree(d_kv); cudaFree(d_ss); cudaFree(d_last); cudaFree(d_top1);
+    cudaFree(d_vis_emb);
+    if (has_draft) draft.destroy();
+    vis.destroy();
+    model.destroy();
+    return 0;
+}
 
 int main(int argc, char** argv) {
     std::string mode = "stage1";
@@ -3197,9 +4622,12 @@ int main(int argc, char** argv) {
     std::string out_ids;
     std::string weight_backend = "auto";
     std::string ple_offload = "auto";
+    std::string image_path;
+    std::string dump_vis_out;
     int max_new = 256;
     int block_size = 8;
     bool explicit_bs = false;
+    bool explicit_draft_dir = false;
     bool use_dflash = false;
     bool draft_fp8 = true;
     bool fp8_lm_draft = true;
@@ -3219,9 +4647,18 @@ int main(int argc, char** argv) {
         else if (a == "--test-qwen4") mode = "test_qwen4";
         else if (a == "--test-qwen4-mtp") mode = "test_qwen4_mtp";
         else if (a == "--test-qwen4-dflash") mode = "test_qwen4_dflash";
+        else if (a == "--test-qwen4-vision") mode = "test_qwen4_vision";
+        else if (a == "--image" && i + 1 < argc) image_path = argv[++i];
+        else if (a == "--dump-vis-out" && i + 1 < argc) dump_vis_out = argv[++i];
         else if (a == "--profile-qwen4-prefill") mode = "profile_qwen4_prefill";
+        else if (a == "--test-muse-glimmer") mode = "test_muse_glimmer";
+        else if (a == "--test-muse-glimmer-dflash") mode = "test_muse_glimmer_dflash";
+        else if (a == "--test-muse-glimmer-vision") mode = "test_muse_glimmer_vision";
+        else if (a == "--test-muse-nvfp4-dequant") mode = "test_muse_nvfp4_dequant";
+        else if (a == "--test-muse-nvfp4-gemm") mode = "test_muse_nvfp4_gemm";
+        else if (a == "--test-muse-nvfp4-loader") mode = "test_muse_nvfp4_loader";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
-        else if (a == "--draft-dir" && i + 1 < argc) draft_dir = argv[++i];
+        else if (a == "--draft-dir" && i + 1 < argc) { draft_dir = argv[++i]; explicit_draft_dir = true; }
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
         else if (a == "--ple-offload" && i + 1 < argc) ple_offload = argv[++i];
         else if (a == "--ref-dir" && i + 1 < argc) ref_dir = argv[++i];
@@ -3249,11 +4686,26 @@ int main(int argc, char** argv) {
         } else if (mode == "test_qwen4_mtp") {
             int q4_bs = explicit_bs ? block_size : Qwen4Config::MTP_DEFAULT_BLOCK_SIZE;
             return run_test_qwen4_mtp(model_dir, ref_dir, ple_offload, q4_bs, max_new, use_graph);
+        } else if (mode == "test_qwen4_vision") {
+            return run_test_qwen4_vision(model_dir, draft_dir, image_path, dump_vis_out, ple_offload, max_new, explicit_draft_dir);
         } else if (mode == "test_qwen4_dflash") {
             int q4_bs = explicit_bs ? block_size : DFlash2Config::DEFAULT_BLOCK_SIZE;
             return run_test_qwen4_dflash(model_dir, draft_dir, ref_dir, ple_offload, q4_bs, max_new, draft_fp8, fp8_lm_draft, use_graph);
         } else if (mode == "profile_qwen4_prefill") {
             return run_profile_qwen4_prefill(model_dir, ple_offload);
+        } else if (mode == "test_muse_glimmer") {
+            return run_test_muse_glimmer(model_dir, ref_dir, max_new, use_graph);
+        } else if (mode == "test_muse_glimmer_dflash") {
+            int mg_bs = explicit_bs ? block_size : 0;
+            return run_test_muse_glimmer_dflash(model_dir, draft_dir, prompt_ids, mg_bs, max_new, draft_fp8, use_graph);
+        } else if (mode == "test_muse_glimmer_vision") {
+            return run_test_muse_glimmer_vision(model_dir, draft_dir, image_path, dump_vis_out, max_new, explicit_draft_dir);
+        } else if (mode == "test_muse_nvfp4_dequant") {
+            return run_test_muse_nvfp4_dequant(model_dir, ref_dir);
+        } else if (mode == "test_muse_nvfp4_gemm") {
+            return run_test_muse_nvfp4_gemm(model_dir);
+        } else if (mode == "test_muse_nvfp4_loader") {
+            return run_test_muse_nvfp4_loader(model_dir);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

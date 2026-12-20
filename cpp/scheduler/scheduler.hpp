@@ -2,9 +2,14 @@
 #include "model/dflash_model.hpp"
 #include "model/inkling2_model.hpp"
 #include "model/inkling2_mtp.hpp"
+#include "model/muse_glimmer_model.hpp"
+#include "model/muse_glimmer_vision.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_mtp.hpp"
+#include "model/qwen4_vision.hpp"
+#include "vision/muse_glimmer_image_processor.hpp"
+#include "vision/qwen4_image_processor.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -44,6 +49,15 @@ struct Request {
     std::vector<int32_t> committed_tokens; // exact tokens [0..seq_len-1] committed into KV/GDN/DFlash2
     int sys_prefix_len = 0;                // optional system-prompt+tools boundary for shared-system caching
     SamplingParams sampling;
+
+    // Optional Qwen4 multimodal vision inputs (empty for text-only requests)
+    std::vector<ProcessedImage> images;
+    std::vector<int32_t> mrope_pos;              // [prompt_ids.size() * 3] = (t, h, w) per prompt token
+    std::vector<int32_t> vision_token_positions; // sorted prompt indices matching ViT embeddings 1-to-1
+    int32_t mrope_delta = 0;
+    __nv_bfloat16* d_vis_embeds = nullptr;       // GPU [num_vis_embeds, 2048], freed once prefill finishes
+    int num_vis_embeds = 0;
+    bool has_vision() const { return !vision_token_positions.empty(); }
 
     // Runtime state (owned by scheduler thread once admitted)
     int state_slot = -1;
@@ -110,6 +124,9 @@ struct EngineConfig {
     std::string ple_offload = "auto";    // Qwen4 PLE table placement: "auto", "gpu", "cpu"
     std::string embed_offload = "auto";  // Qwen4 embed_tokens placement: "auto" (cpu on <28GB), "gpu", "cpu"
     std::string dense_fp8 = "auto";      // Qwen4 load-time FP8 dense linears: "auto" (on on <28GB), "on", "off"
+    bool muse_nvfp4_bf16_dequant = false; // MuseGlimmer NVFP4: host-dequant to BF16 at load (fallback; packed is default)
+    std::string vision_mode = "auto";    // ViT vision encoder (Qwen4 / MuseGlimmer): "auto" (on if >=26 GiB GPU), "on", "off"
+    int vision_max_pixels = 4194304;     // Max pixels per image (default 2048x2048)
     int context_length = 200000;
     bool allow_auto_truncate = true;
     int max_running_requests = 16;
@@ -170,6 +187,7 @@ enum class ModelFamily {
     QWEN35,
     INKLING2_LOOP,
     QWEN4_MOE,
+    MUSE_GLIMMER,
 };
 
 class Scheduler {
@@ -182,6 +200,9 @@ public:
     Inkling2MTPModel inkling2_mtp;
     Qwen4Model qwen4;
     Qwen4MTPModel qwen4_mtp;
+    MuseGlimmerModel muse_glimmer;
+    MuseGlimmerVisionModel muse_vision;
+    Qwen4VisionModel qwen4_vision;
 
     void init(const EngineConfig& config);
     void start();
@@ -190,28 +211,41 @@ public:
     ModelFamily model_family() const { return model_family_; }
     bool is_inkling2() const { return model_family_ == ModelFamily::INKLING2_LOOP; }
     bool is_qwen4() const { return model_family_ == ModelFamily::QWEN4_MOE; }
+    bool is_muse_glimmer() const { return model_family_ == ModelFamily::MUSE_GLIMMER; }
+    bool vision_enabled() const {
+        return (is_qwen4() && qwen4_vision.loaded()) ||
+               (is_muse_glimmer() && muse_vision.loaded());
+    }
     const char* model_family_name() const {
+        if (is_muse_glimmer()) return "muse_glimmer";
         if (is_qwen4()) return "qwen4_moe";
         if (is_inkling2()) return "inkling2_loop";
         return "qwen3_5";
     }
     int active_vocab_size() const {
+        if (is_muse_glimmer()) return muse_glimmer.weights.cfg.vocab_size;
         if (is_qwen4()) return Qwen4Config::VOCAB_SIZE;
         if (is_inkling2()) return Inkling2Config::UNPADDED_VOCAB_SIZE;
         return Qwen35Config::VOCAB_SIZE;
     }
     int active_num_kv_blocks() const {
+        if (is_muse_glimmer()) return muse_glimmer.pools.num_kv_blocks;
         if (is_qwen4()) return qwen4.pools.num_kv_blocks;
         if (is_inkling2()) return inkling2.pools.num_kv_blocks;
         return target.pools.num_kv_blocks;
     }
     int active_kv_block_size() const { return 16; }
     size_t active_weight_bytes() const {
+        if (is_muse_glimmer()) {
+            return muse_glimmer.weights.vram_bytes() +
+                   (enable_muse_dflash_ ? draft.total_weight_bytes() : 0) +
+                   muse_vision.vram_bytes();
+        }
         if (is_qwen4()) {
             size_t spec_w = enable_qwen4_dflash_
                 ? draft.total_weight_bytes()
                 : (enable_qwen4_mtp_ ? (qwen4_mtp.weights.arena.used() + qwen4_mtp.draft_lm_arena.used()) : 0);
-            return qwen4.weights.vram_bytes() + spec_w;
+            return qwen4.weights.vram_bytes() + spec_w + qwen4_vision.vram_bytes();
         }
         if (is_inkling2()) {
             return inkling2.weights.arena.used() + (enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0);
@@ -219,6 +253,10 @@ public:
         return target.weights.arena.used() + (cfg.enable_dflash ? draft.weights.arena.used() : 0);
     }
     size_t active_kv_cache_bytes() const {
+        if (is_muse_glimmer()) {
+            return muse_glimmer.pools.kv_arena.used() + muse_glimmer.pools.state_arena.used() +
+                   (enable_muse_dflash_ ? draft.total_kv_bytes() : 0);
+        }
         if (is_qwen4()) {
             size_t spec_kv = enable_qwen4_dflash_
                 ? draft.total_kv_bytes()
@@ -232,11 +270,17 @@ public:
         return target.pools.kv_arena.used();
     }
     std::string weight_backend_id() const {
+        if (is_muse_glimmer()) return muse_glimmer.weights.nvfp4_packed ? "muse_glimmer_nvfp4" : "muse_glimmer_bf16";
         if (is_qwen4()) return qwen4.weights.ple.on_gpu ? "qwen4_nvfp4_ple_gpu" : "qwen4_nvfp4_ple_cpu";
         if (is_inkling2()) return "inkling2_nvfp4_mxfp8";
         return target.weights.backend ? target.weights.backend->id() : "unknown";
     }
     std::string weight_quant_desc() const {
+        if (is_muse_glimmer()) {
+            return muse_glimmer.weights.nvfp4_packed
+                ? "Muse-Glimmer-1.5-30B NVFP4 Packed (39 SWA-2048 + 13 Global NoPE, BF16 KV)"
+                : "Muse-Glimmer-1.5-30B BF16 Dense (39 SWA-2048 + 13 Global NoPE, BF16 KV)";
+        }
         if (is_qwen4()) {
             return qwen4.weights.ple.on_gpu
                 ? "Qwen4-35B-A3B NVFP4 MoE + BF16 GDN/QSA/HC + FP8 PLE (GPU VRAM)"
@@ -246,6 +290,7 @@ public:
         return target.weights.backend ? target.weights.backend->description() : "unknown";
     }
     std::string spec_algorithm_name() const {
+        if (is_muse_glimmer()) return enable_muse_dflash_ ? "DFLASH" : "NONE";
         if (is_qwen4()) {
             if (enable_qwen4_dflash_) return "DFLASH";
             return enable_qwen4_mtp_ ? "QWEN4_MTP" : "NONE";
@@ -255,8 +300,15 @@ public:
     }
     const std::vector<GpuDeviceInfo>& detected_gpus() const { return detected_gpus_; }
 
-    // Submit a new request
-    std::shared_ptr<Request> submit(std::vector<int32_t> prompt_ids, const SamplingParams& sp, int sys_prefix_len = 0);
+    // Submit a new request (optional multimodal vision fields for Qwen4)
+    std::shared_ptr<Request> submit(
+        std::vector<int32_t> prompt_ids,
+        const SamplingParams& sp,
+        int sys_prefix_len = 0,
+        std::vector<ProcessedImage> images = {},
+        std::vector<int32_t> mrope_pos = {},
+        std::vector<int32_t> vision_token_positions = {},
+        int32_t mrope_delta = 0);
 
 private:
     ModelFamily model_family_ = ModelFamily::QWEN35;
@@ -266,24 +318,33 @@ private:
     bool qwen4_has_mtp_ = false;
     bool enable_qwen4_mtp_ = false;
     bool enable_qwen4_dflash_ = false;
+    bool enable_muse_dflash_ = false;
 
     cudaStream_t active_stream() const {
+        if (is_muse_glimmer()) return muse_glimmer.ctx.stream;
         if (is_qwen4()) return qwen4.ctx.stream;
         if (is_inkling2()) return inkling2.ctx.stream;
         return target.ctx.stream;
     }
     __nv_bfloat16* active_logits_buf() const {
+        if (is_muse_glimmer()) return muse_glimmer.ws.logits;
         if (is_qwen4()) return qwen4.ws.logits;
         if (is_inkling2()) return inkling2.ws.logits;
         return target.ws.logits;
     }
     bool is_eos_token(int32_t tok) const {
+        if (is_muse_glimmer()) {
+            return tok == muse_glimmer.weights.cfg.eos_token_0 ||
+                   tok == muse_glimmer.weights.cfg.eos_token_1;
+        }
         if (is_qwen4()) return tok == Qwen4Config::EOS_TOKEN_0 || tok == Qwen4Config::EOS_TOKEN_1;
         if (is_inkling2()) return tok == Inkling2Config::EOS_TOKEN_ID || tok == 200000;
         return tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1;
     }
     void active_reset_state_slot(int slot, cudaStream_t st) {
-        if (is_qwen4()) {
+        if (is_muse_glimmer()) {
+            muse_glimmer.reset_state_slot(slot, st);
+        } else if (is_qwen4()) {
             qwen4.reset_state_slot(slot, st);
             if (enable_qwen4_mtp_) qwen4_mtp.reset_state_slot(slot, st);
         } else if (is_inkling2()) {
@@ -293,7 +354,10 @@ private:
         }
     }
     void active_copy_state_slot(int dst, int src, cudaStream_t st) {
-        if (is_qwen4()) {
+        if (is_muse_glimmer()) {
+            muse_glimmer.copy_state_slot(dst, src, st);
+            if (enable_muse_dflash_) draft.copy_kv_slot(dst, src, st);
+        } else if (is_qwen4()) {
             qwen4.copy_state_slot(dst, src, st);
             if (enable_qwen4_dflash_) draft.copy_kv_slot(dst, src, st);
             else if (enable_qwen4_mtp_) qwen4_mtp.copy_state_slot(dst, src, st);
@@ -306,7 +370,9 @@ private:
         }
     }
     void active_copy_kv_block(int dst, int src, cudaStream_t st) {
-        if (is_qwen4()) {
+        if (is_muse_glimmer()) {
+            muse_glimmer.copy_kv_block(dst, src, st);
+        } else if (is_qwen4()) {
             qwen4.copy_kv_block(dst, src, st);
             if (enable_qwen4_mtp_) qwen4_mtp.copy_kv_block(dst, src, st);
         } else if (is_inkling2()) {
@@ -342,6 +408,8 @@ private:
 
     int32_t* d_tok_ = nullptr;
     int32_t* d_pos_ = nullptr;
+    int32_t* d_mrope_pos_ = nullptr;
+    int32_t* d_vis_idx_ = nullptr;
     int32_t* d_slots_ = nullptr;
     int32_t* d_bt_ = nullptr;
     int32_t* d_cu_ = nullptr;

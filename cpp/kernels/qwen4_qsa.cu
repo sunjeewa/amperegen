@@ -77,6 +77,30 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float f) {
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
+// Helper: resolve RoPE position for rotary pair p in 0..31 under Qwen4 interleaved M-RoPE [11, 11, 10].
+// For p in 0..31: p % 3 == 0 -> T (11 freqs), p % 3 == 1 -> H (11 freqs), p % 3 == 2 -> W (10 freqs).
+__device__ __forceinline__ int qsa_resolve_rope_pos(
+    int t,
+    int pair_idx,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ mrope_pos,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ slot_mrope_delta,
+    int q_len_for_slot
+) {
+    int pos;
+    if (mrope_pos != nullptr) {
+        pos = mrope_pos[(size_t)t * 3 + (pair_idx % 3)];
+    } else {
+        pos = positions[t];
+        if (state_slots != nullptr && slot_mrope_delta != nullptr) {
+            int b = (q_len_for_slot > 1) ? (t / q_len_for_slot) : t;
+            pos += slot_mrope_delta[state_slots[b]];
+        }
+    }
+    return (pos < 0) ? 0 : pos;
+}
+
 // ============================================================================
 // 1. Fused Q/Gate Split + QK GemmaRMSNorm(+1) + Partial NeoX RoPE(64/256) + FP8 KV Write
 //    qkv: [T, 9216] = [q_gate(16*512=8192) | k(2*256=512) | v(2*256=512)]
@@ -97,7 +121,11 @@ __global__ void qwen4_qsa_qkv_prep_and_kv_write_kernel(
     int T,
     float eps,
     const int32_t* __restrict__ commit_lens_minus1,
-    int q_len_for_mask
+    int q_len_for_mask,
+    const int32_t* __restrict__ mrope_pos,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ slot_mrope_delta,
+    int q_len_for_slot
 ) {
     int t = blockIdx.y;
     if (t >= T) return;
@@ -115,8 +143,6 @@ __global__ void qwen4_qsa_qkv_prep_and_kv_write_kernel(
     int head_id = kv_only ? (16 + h_blk) : h_blk;
 
     const __nv_bfloat16* row = qkv + (size_t)t * Qwen4Config::ATTN_QKV_DIM;
-    int pos = positions[t];
-    if (pos < 0) pos = 0;
 
     __shared__ float s_red[8];
     __shared__ float s_rot[64];
@@ -145,12 +171,15 @@ __global__ void qwen4_qsa_qkv_prep_and_kv_write_kernel(
 
         float out_v = xn;
         if (d < 32) {
+            int pos = qsa_resolve_rope_pos(t, d, positions, mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
             float c = rope_cos[(size_t)pos * 32 + d];
             float s = rope_sin[(size_t)pos * 32 + d];
             out_v = s_rot[d] * c - s_rot[d + 32] * s;
         } else if (d < 64) {
-            float c = rope_cos[(size_t)pos * 32 + (d - 32)];
-            float s = rope_sin[(size_t)pos * 32 + (d - 32)];
+            int p = d - 32;
+            int pos = qsa_resolve_rope_pos(t, p, positions, mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
+            float c = rope_cos[(size_t)pos * 32 + p];
+            float s = rope_sin[(size_t)pos * 32 + p];
             out_v = s_rot[d] * c + s_rot[d - 32] * s;
         }
         size_t out_off = ((size_t)t * Qwen4Config::ATTN_Q_HEADS + head_id) * 256 + d;
@@ -182,12 +211,15 @@ __global__ void qwen4_qsa_qkv_prep_and_kv_write_kernel(
 
         float k_rot = kn;
         if (d < 32) {
+            int pos = qsa_resolve_rope_pos(t, d, positions, mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
             float c = rope_cos[(size_t)pos * 32 + d];
             float s = rope_sin[(size_t)pos * 32 + d];
             k_rot = s_rot[d] * c - s_rot[d + 32] * s;
         } else if (d < 64) {
-            float c = rope_cos[(size_t)pos * 32 + (d - 32)];
-            float s = rope_sin[(size_t)pos * 32 + (d - 32)];
+            int p = d - 32;
+            int pos = qsa_resolve_rope_pos(t, p, positions, mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
+            float c = rope_cos[(size_t)pos * 32 + p];
+            float s = rope_sin[(size_t)pos * 32 + p];
             k_rot = s_rot[d] * c + s_rot[d - 32] * s;
         }
 
@@ -212,7 +244,11 @@ __global__ void qwen4_qsa_indexer_q_prep_kernel(
     const int32_t* __restrict__ positions,
     __nv_bfloat16* __restrict__ iq_out,
     int T,
-    float eps
+    float eps,
+    const int32_t* __restrict__ mrope_pos,
+    const int32_t* __restrict__ state_slots,
+    const int32_t* __restrict__ slot_mrope_delta,
+    int q_len_for_slot
 ) {
     int h = blockIdx.x; // 0..3
     int t = blockIdx.y;
@@ -240,30 +276,33 @@ __global__ void qwen4_qsa_indexer_q_prep_kernel(
     if (d < 64) s_rot[d] = xn;
     __syncthreads();
 
-    int pos = positions[t];
-    if (pos < 0) pos = 0;
     float out_v = xn;
     if (d < 32) {
+        int pos = qsa_resolve_rope_pos(t, d, positions, mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
         float c = rope_cos[(size_t)pos * 32 + d];
         float s = rope_sin[(size_t)pos * 32 + d];
         out_v = s_rot[d] * c - s_rot[d + 32] * s;
     } else if (d < 64) {
-        float c = rope_cos[(size_t)pos * 32 + (d - 32)];
-        float s = rope_sin[(size_t)pos * 32 + (d - 32)];
+        int p = d - 32;
+        int pos = qsa_resolve_rope_pos(t, p, positions, mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
+        float c = rope_cos[(size_t)pos * 32 + p];
+        float s = rope_sin[(size_t)pos * 32 + p];
         out_v = s_rot[d] * c + s_rot[d - 32] * s;
     }
     iq_out[((size_t)t * Qwen4Config::INDEX_Q_HEADS + h) * 128 + d] = __float2bfloat16(out_v);
 }
 
 // ============================================================================
-// 3. QSA Indexer K Update (Group-4 mean -> BF16 -> GemmaRMSNorm(+1) -> RoPE @ 4*g)
+// 3. QSA Indexer K Update (Group-4 mean -> BF16 -> GemmaRMSNorm(+1) -> RoPE @ group_start)
 // ============================================================================
 __device__ __forceinline__ __nv_bfloat16 compress_group4_norm_rope(
     float m_bf16,
     const __nv_bfloat16* __restrict__ ik_norm_w,
     const float* __restrict__ rope_cos,
     const float* __restrict__ rope_sin,
-    int group_start_pos,
+    int pos_t,
+    int pos_h,
+    int pos_w,
     float eps,
     float* s_red,
     float* s_rot,
@@ -288,12 +327,19 @@ __device__ __forceinline__ __nv_bfloat16 compress_group4_norm_rope(
 
     float out_v = kn;
     if (d < 32) {
-        float c = rope_cos[(size_t)group_start_pos * 32 + d];
-        float s = rope_sin[(size_t)group_start_pos * 32 + d];
+        int r3 = d % 3;
+        int gp = (r3 == 1) ? pos_h : ((r3 == 2) ? pos_w : pos_t);
+        if (gp < 0) gp = 0;
+        float c = rope_cos[(size_t)gp * 32 + d];
+        float s = rope_sin[(size_t)gp * 32 + d];
         out_v = s_rot[d] * c - s_rot[d + 32] * s;
     } else if (d < 64) {
-        float c = rope_cos[(size_t)group_start_pos * 32 + (d - 32)];
-        float s = rope_sin[(size_t)group_start_pos * 32 + (d - 32)];
+        int p = d - 32;
+        int r3 = p % 3;
+        int gp = (r3 == 1) ? pos_h : ((r3 == 2) ? pos_w : pos_t);
+        if (gp < 0) gp = 0;
+        float c = rope_cos[(size_t)gp * 32 + p];
+        float s = rope_sin[(size_t)gp * 32 + p];
         out_v = s_rot[d] * c + s_rot[d - 32] * s;
     }
     return __float2bfloat16(out_v);
@@ -314,7 +360,9 @@ __global__ void qwen4_qsa_indexer_k_prefill_groups_kernel(
     __nv_bfloat16* __restrict__ index_k_cache,
     int B,
     int max_blocks_per_seq,
-    float eps
+    float eps,
+    const int32_t* __restrict__ mrope_pos,
+    const int32_t* __restrict__ qsa_tail_mrope_pos
 ) {
     int b = blockIdx.y;
     if (b >= B) return;
@@ -350,16 +398,30 @@ __global__ void qwen4_qsa_indexer_k_prefill_groups_kernel(
     }
     float mean_bf16 = __bfloat162float(__float2bfloat16(sum * 0.25f));
 
+    int pt = base_pos, ph = base_pos, pw = base_pos;
+    if (mrope_pos != nullptr) {
+        if (base_pos < prefix_len && qsa_tail_mrope_pos != nullptr && qsa_tail_mrope_pos[(size_t)slot * 3] >= 0) {
+            pt = qsa_tail_mrope_pos[(size_t)slot * 3 + 0];
+            ph = qsa_tail_mrope_pos[(size_t)slot * 3 + 1];
+            pw = qsa_tail_mrope_pos[(size_t)slot * 3 + 2];
+        } else if (base_pos >= prefix_len) {
+            int tok0 = bos + (base_pos - prefix_len);
+            pt = mrope_pos[(size_t)tok0 * 3 + 0];
+            ph = mrope_pos[(size_t)tok0 * 3 + 1];
+            pw = mrope_pos[(size_t)tok0 * 3 + 2];
+        }
+    }
+
     __shared__ float s_red[4];
     __shared__ float s_rot[64];
     __nv_bfloat16 out_val = compress_group4_norm_rope(
-        mean_bf16, ik_norm_w, rope_cos, rope_sin, base_pos, eps, s_red, s_rot, d);
+        mean_bf16, ik_norm_w, rope_cos, rope_sin, pt, ph, pw, eps, s_red, s_rot, d);
 
     int pblk = block_tables[(size_t)b * max_blocks_per_seq + (g >> 2)];
     index_k_cache[((size_t)pblk * 4 + (g & 3)) * 128 + d] = out_val;
 }
 
-// Prefill step B: race-free update of index_k_tail[slot]
+// Prefill step B: race-free update of index_k_tail[slot] (and qsa_tail_mrope_pos[slot])
 // Grid: (B), Block: 128
 __global__ void qwen4_qsa_indexer_k_prefill_tail_kernel(
     const __nv_bfloat16* __restrict__ iqk,
@@ -367,7 +429,9 @@ __global__ void qwen4_qsa_indexer_k_prefill_tail_kernel(
     const int32_t* __restrict__ cu_seqlens_q,
     const int32_t* __restrict__ kv_lens,
     __nv_bfloat16* __restrict__ index_k_tail,
-    int B
+    int B,
+    const int32_t* __restrict__ mrope_pos,
+    int32_t* __restrict__ qsa_tail_mrope_pos
 ) {
     int b = blockIdx.x;
     if (b >= B) return;
@@ -380,9 +444,17 @@ __global__ void qwen4_qsa_indexer_k_prefill_tail_kernel(
     int old_comp_g = prefix_len >> 2;
     int new_comp_g = kv_len >> 2;
     int new_tail_cnt = kv_len & 3;
-    if (new_tail_cnt == 0) return;
-
     int slot = state_slots[b];
+
+    if (new_tail_cnt == 0) {
+        if (d == 0 && qsa_tail_mrope_pos != nullptr) {
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 0] = -1;
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 1] = -1;
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 2] = -1;
+        }
+        return;
+    }
+
     __nv_bfloat16* tail_base = index_k_tail + (size_t)slot * 3 * 128;
 
     __nv_bfloat16 vals[3];
@@ -398,6 +470,18 @@ __global__ void qwen4_qsa_indexer_k_prefill_tail_kernel(
     }
     for (int k = 0; k < new_tail_cnt; ++k) {
         tail_base[k * 128 + d] = vals[k];
+    }
+    if (d == 0 && qsa_tail_mrope_pos != nullptr && tail_start >= prefix_len) {
+        if (mrope_pos != nullptr) {
+            int tok0 = bos + (tail_start - prefix_len);
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 0] = mrope_pos[(size_t)tok0 * 3 + 0];
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 1] = mrope_pos[(size_t)tok0 * 3 + 1];
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 2] = mrope_pos[(size_t)tok0 * 3 + 2];
+        } else {
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 0] = -1;
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 1] = -1;
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 2] = -1;
+        }
     }
 }
 
@@ -420,7 +504,9 @@ __global__ void qwen4_qsa_indexer_k_decode_verify_kernel(
     bool commit_inplace,
     float eps,
     const int32_t* __restrict__ active_lens,
-    const int32_t* __restrict__ prefix_lens_before
+    const int32_t* __restrict__ prefix_lens_before,
+    const int32_t* __restrict__ slot_mrope_delta,
+    int32_t* __restrict__ qsa_tail_mrope_pos
 ) {
     int b = blockIdx.x;
     if (b >= B) return;
@@ -440,12 +526,17 @@ __global__ void qwen4_qsa_indexer_k_decode_verify_kernel(
 
     __nv_bfloat16* tail_base = index_k_tail + (size_t)slot * 3 * 128;
     const int32_t* bt = block_tables + (size_t)b * max_blocks_per_seq;
+    const int mrope_delta = (slot_mrope_delta != nullptr) ? slot_mrope_delta[slot] : 0;
 
     int tail_cnt = prefix_len & 3;
     float tail_f[3] = {0.0f, 0.0f, 0.0f};
     for (int k = 0; k < tail_cnt; ++k) {
         tail_f[k] = __bfloat162float(tail_base[k * 128 + d]);
     }
+    bool has_saved_tail_mrope = (tail_cnt > 0 && qsa_tail_mrope_pos != nullptr && qsa_tail_mrope_pos[(size_t)slot * 3] >= 0);
+    int tail_pt = has_saved_tail_mrope ? qsa_tail_mrope_pos[(size_t)slot * 3 + 0] : -1;
+    int tail_ph = has_saved_tail_mrope ? qsa_tail_mrope_pos[(size_t)slot * 3 + 1] : -1;
+    int tail_pw = has_saved_tail_mrope ? qsa_tail_mrope_pos[(size_t)slot * 3 + 2] : -1;
 
     __shared__ float s_red[4];
     __shared__ float s_rot[64];
@@ -464,8 +555,16 @@ __global__ void qwen4_qsa_indexer_k_decode_verify_kernel(
             float mean_bf16 = __bfloat162float(__float2bfloat16((tail_f[0] + tail_f[1] + tail_f[2] + raw_v) * 0.25f));
             int g = pos >> 2;
             int g_start = g * 4;
+            int pt, ph, pw;
+            if (has_saved_tail_mrope) {
+                pt = tail_pt; ph = tail_ph; pw = tail_pw;
+                has_saved_tail_mrope = false;
+            } else {
+                int gp = max(0, g_start + mrope_delta);
+                pt = gp; ph = gp; pw = gp;
+            }
             __nv_bfloat16 out_val = compress_group4_norm_rope(
-                mean_bf16, ik_norm_w, rope_cos, rope_sin, g_start, eps, s_red, s_rot, d);
+                mean_bf16, ik_norm_w, rope_cos, rope_sin, pt, ph, pw, eps, s_red, s_rot, d);
             int pblk = bt[g >> 2];
             index_k_cache[((size_t)pblk * 4 + (g & 3)) * 128 + d] = out_val;
             tail_cnt = 0;
@@ -476,6 +575,11 @@ __global__ void qwen4_qsa_indexer_k_decode_verify_kernel(
     if (commit_inplace) {
         for (int k = 0; k < tail_cnt; ++k) {
             tail_base[k * 128 + d] = __float2bfloat16(tail_f[k]);
+        }
+        if (d == 0 && qsa_tail_mrope_pos != nullptr && !has_saved_tail_mrope) {
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 0] = -1;
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 1] = -1;
+            qsa_tail_mrope_pos[(size_t)slot * 3 + 2] = -1;
         }
     }
 }
@@ -488,7 +592,8 @@ __global__ void qwen4_qsa_indexer_commit_tail_kernel(
     const int32_t* __restrict__ seq_lens_before,
     const int32_t* __restrict__ commit_lens,
     int B,
-    int q_len
+    int q_len,
+    int32_t* const* __restrict__ qsa_tail_mrope_pos_ptrs
 ) {
     int ql = blockIdx.x; // 0..9
     int b = blockIdx.y;
@@ -501,9 +606,16 @@ __global__ void qwen4_qsa_indexer_commit_tail_kernel(
     if (cl > q_len) cl = q_len;
     int new_len = seq_before + cl;
     int new_tail_cnt = new_len & 3;
+    int slot = state_slots[b];
+
+    if (d == 0 && qsa_tail_mrope_pos_ptrs != nullptr && ((new_len >> 2) > (seq_before >> 2))) {
+        int32_t* tm = qsa_tail_mrope_pos_ptrs[ql];
+        tm[(size_t)slot * 3 + 0] = -1;
+        tm[(size_t)slot * 3 + 1] = -1;
+        tm[(size_t)slot * 3 + 2] = -1;
+    }
     if (new_tail_cnt == 0) return;
 
-    int slot = state_slots[b];
     __nv_bfloat16* tail_base = index_k_tail_ptrs[ql] + (size_t)slot * 3 * 128;
     const __nv_bfloat16* verify_ik = verify_ik_ptrs[ql];
 
@@ -2551,7 +2663,11 @@ void qwen4_qsa_qkv_prep_and_kv_write_launch(
     float eps,
     cudaStream_t stream,
     const int32_t* commit_lens_minus1,
-    int q_len_for_mask
+    int q_len_for_mask,
+    const int32_t* mrope_pos,
+    const int32_t* state_slots,
+    const int32_t* slot_mrope_delta,
+    int q_len_for_slot
 ) {
     if (T <= 0) return;
     int n_heads = (q_out == nullptr) ? Qwen4Config::ATTN_KV_HEADS : (Qwen4Config::ATTN_Q_HEADS + Qwen4Config::ATTN_KV_HEADS);
@@ -2559,7 +2675,8 @@ void qwen4_qsa_qkv_prep_and_kv_write_launch(
     qwen4_qsa_qkv_prep_and_kv_write_kernel<<<grid, 256, 0, stream>>>(
         qkv, q_norm_w, k_norm_w, rope_cos, rope_sin, positions,
         q_out, gate_out, k_cache, v_cache, slot_mapping, T, eps,
-        commit_lens_minus1, q_len_for_mask);
+        commit_lens_minus1, q_len_for_mask,
+        mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
 }
 
 void qwen4_qsa_indexer_q_prep_launch(
@@ -2571,12 +2688,17 @@ void qwen4_qsa_indexer_q_prep_launch(
     __nv_bfloat16* iq_out,
     int T,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* mrope_pos,
+    const int32_t* state_slots,
+    const int32_t* slot_mrope_delta,
+    int q_len_for_slot
 ) {
     if (T <= 0) return;
     dim3 grid(Qwen4Config::INDEX_Q_HEADS, T);
     qwen4_qsa_indexer_q_prep_kernel<<<grid, 128, 0, stream>>>(
-        iqk, iq_norm_w, rope_cos, rope_sin, positions, iq_out, T, eps);
+        iqk, iq_norm_w, rope_cos, rope_sin, positions, iq_out, T, eps,
+        mrope_pos, state_slots, slot_mrope_delta, q_len_for_slot);
 }
 
 void qwen4_qsa_indexer_k_prefill_launch(
@@ -2594,7 +2716,9 @@ void qwen4_qsa_indexer_k_prefill_launch(
     int max_q_len,
     int max_blocks_per_seq,
     float eps,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const int32_t* mrope_pos,
+    int32_t* qsa_tail_mrope_pos
 ) {
     if (B <= 0 || max_q_len <= 0) return;
     int max_new_groups = (max_q_len + 3) / 4;
@@ -2602,10 +2726,11 @@ void qwen4_qsa_indexer_k_prefill_launch(
         dim3 gg(max_new_groups, B);
         qwen4_qsa_indexer_k_prefill_groups_kernel<<<gg, 128, 0, stream>>>(
             iqk, ik_norm_w, rope_cos, rope_sin, block_tables, state_slots,
-            cu_seqlens_q, kv_lens, index_k_tail, index_k_cache, B, max_blocks_per_seq, eps);
+            cu_seqlens_q, kv_lens, index_k_tail, index_k_cache, B, max_blocks_per_seq, eps,
+            mrope_pos, qsa_tail_mrope_pos);
     }
     qwen4_qsa_indexer_k_prefill_tail_kernel<<<B, 128, 0, stream>>>(
-        iqk, state_slots, cu_seqlens_q, kv_lens, index_k_tail, B);
+        iqk, state_slots, cu_seqlens_q, kv_lens, index_k_tail, B, mrope_pos, qsa_tail_mrope_pos);
 }
 
 void qwen4_qsa_indexer_k_decode_verify_launch(
@@ -2626,13 +2751,16 @@ void qwen4_qsa_indexer_k_decode_verify_launch(
     float eps,
     cudaStream_t stream,
     const int32_t* active_lens,
-    const int32_t* prefix_lens_before
+    const int32_t* prefix_lens_before,
+    const int32_t* slot_mrope_delta,
+    int32_t* qsa_tail_mrope_pos
 ) {
     if (B <= 0 || q_len <= 0) return;
     qwen4_qsa_indexer_k_decode_verify_kernel<<<B, 128, 0, stream>>>(
         iqk, ik_norm_w, rope_cos, rope_sin, block_tables, state_slots, seq_lens,
         index_k_cache, index_k_tail, verify_ik_raw, B, q_len, max_blocks_per_seq,
-        commit_inplace, eps, active_lens, prefix_lens_before);
+        commit_inplace, eps, active_lens, prefix_lens_before,
+        slot_mrope_delta, qsa_tail_mrope_pos);
 }
 
 void qwen4_qsa_indexer_commit_tail_launch(
@@ -2643,12 +2771,14 @@ void qwen4_qsa_indexer_commit_tail_launch(
     const int32_t* commit_lens,
     int B,
     int q_len,
-    cudaStream_t stream
+    cudaStream_t stream,
+    int32_t* const* qsa_tail_mrope_pos_ptrs
 ) {
     if (B <= 0 || q_len <= 0) return;
     dim3 grid(Qwen4Config::NUM_QSA_LAYERS, B);
     qwen4_qsa_indexer_commit_tail_kernel<<<grid, 128, 0, stream>>>(
-        index_k_tail_ptrs, verify_ik_ptrs, state_slots, seq_lens_before, commit_lens, B, q_len);
+        index_k_tail_ptrs, verify_ik_ptrs, state_slots, seq_lens_before, commit_lens, B, q_len,
+        qsa_tail_mrope_pos_ptrs);
 }
 
 void qwen4_qsa_select_topk_groups_launch(

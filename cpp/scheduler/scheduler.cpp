@@ -48,9 +48,143 @@ void Scheduler::init(const EngineConfig& config) {
     cfg = config;
     detected_gpus_ = enumerate_gpus(/*query_free_vram=*/false);
 
-    auto q4_probe = probe_qwen4_checkpoint(cfg.model_dir);
-    auto ink_probe = q4_probe.is_qwen4 ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);
-    if (q4_probe.is_qwen4) {
+    auto muse_probe = probe_muse_glimmer_checkpoint(cfg.model_dir);
+    auto q4_probe = muse_probe.is_muse_glimmer ? Qwen4ProbeResult{} : probe_qwen4_checkpoint(cfg.model_dir);
+    auto ink_probe = (muse_probe.is_muse_glimmer || q4_probe.is_qwen4)
+        ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);
+    if (muse_probe.is_muse_glimmer) {
+        if (!muse_probe.ok) {
+            throw std::runtime_error("MuseGlimmer checkpoint qualification failed: " + muse_probe.reason);
+        }
+        model_family_ = ModelFamily::MUSE_GLIMMER;
+        enable_muse_dflash_ = config.enable_dflash && cfg.explicit_draft_dir && !cfg.draft_dir.empty();
+        cfg.enable_dflash = false;
+        DFlash2Spec dflash_spec = DFlash2Spec::muse_glimmer();
+        if (enable_muse_dflash_) {
+            dflash_spec = parse_dflash2_spec(cfg.draft_dir);
+            if (!cfg.explicit_block_size) {
+                cfg.block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, dflash_spec.block_size));
+            } else {
+                cfg.block_size = std::max(2, std::min(DFlash2Config::MAX_BLOCK_SIZE, cfg.block_size));
+            }
+        } else {
+            cfg.block_size = 1;
+        }
+
+        muse_glimmer.init_context();
+        muse_glimmer.load_weights(cfg.model_dir, cfg.muse_nvfp4_bf16_dequant);
+
+        // Optional Muse-Glimmer 50-layer ViT vision encoder (~1.75 GiB MXFP8+NVFP4 / ~3.75 GiB BF16)
+        {
+            size_t vf = 0, vt = 0;
+            CUDA_CHECK(cudaMemGetInfo(&vf, &vt));
+            bool want_vision = false;
+            if (cfg.vision_mode == "on" || cfg.vision_mode == "1" || cfg.vision_mode == "true") {
+                want_vision = true;
+            } else if (cfg.vision_mode == "off" || cfg.vision_mode == "0" || cfg.vision_mode == "false") {
+                want_vision = false;
+            } else {
+                want_vision = (vt >= (26ULL * 1024 * 1024 * 1024)) && (vf >= (6ULL * 1024 * 1024 * 1024));
+            }
+            if (want_vision) {
+                bool ok = muse_vision.load_weights(cfg.model_dir, muse_glimmer.ctx.stream, cfg.vision_max_pixels);
+                if (!ok && (cfg.vision_mode == "on" || cfg.vision_mode == "1" || cfg.vision_mode == "true")) {
+                    throw std::runtime_error("--vision on requested, but checkpoint has no model.vision_tower.* weights");
+                }
+            }
+        }
+
+        if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
+
+        {
+            const auto& mc = muse_glimmer.weights.cfg;
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            bool compact_vram = (free_b < (14ULL * 1024 * 1024 * 1024));
+            if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 4096) {
+                cfg.chunked_prefill_size = (free_b >= (18ULL * 1024 * 1024 * 1024)) ? 4096 : 2048;
+            }
+            if (compact_vram && !cfg.explicit_chunk_size && cfg.chunked_prefill_size > 2048) {
+                cfg.chunked_prefill_size = 2048;
+            }
+            if (!cfg.explicit_max_running && cfg.max_running_requests > 8) {
+                cfg.max_running_requests = (free_b >= (16ULL * 1024 * 1024 * 1024)) ? 8 : 4;
+            }
+            if (compact_vram && !cfg.explicit_max_running && cfg.max_running_requests > 4) {
+                cfg.max_running_requests = 4;
+            }
+            if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 8) {
+                cfg.prefix_cache_slots = compact_vram ? 2 : 8;
+            }
+
+            int active_slots = cfg.max_running_requests + 2;
+            size_t swa_per_slot = (size_t)mc.num_local_layers * 2 * (size_t)mc.sliding_window * (size_t)mc.kv_dim() * 2;
+            size_t draft_kv_per_slot = enable_muse_dflash_
+                ? ((size_t)dflash_spec.num_layers * 2 * (size_t)dflash_spec.sliding_window *
+                   (size_t)dflash_spec.num_kv_heads * (size_t)dflash_spec.head_dim * 2)
+                : 0;
+            size_t logits_per_slot = (size_t)mc.vocab_size * 2;
+            size_t bytes_per_slot = swa_per_slot + draft_kv_per_slot + logits_per_slot;
+            int rope_max_pos_est = std::max(65536, cfg.context_length + 1024);
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * (enable_muse_dflash_ ? 290000ULL : 220000ULL) +
+                            (size_t)cfg.max_running_requests * (size_t)std::max(1, cfg.block_size) * 2000000ULL +
+                            (size_t)rope_max_pos_est * 512ULL +
+                            (256ULL * 1024 * 1024);
+            size_t draft_fixed = enable_muse_dflash_ ? (2600ULL * 1024 * 1024) : 0;
+            size_t headroom_b = compact_vram ? (768ULL * 1024 * 1024) : (1536ULL * 1024 * 1024);
+            size_t base_fixed = ws_est + draft_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
+
+            if (!cfg.explicit_kv_pool || cfg.kv_pool_bytes == 0 || cfg.kv_pool_bytes > avail_pools) {
+                size_t max_cache_b = avail_pools / 4;
+                int fit_cache = (bytes_per_slot > 0) ? (int)(max_cache_b / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > fit_cache) cfg.prefix_cache_slots = fit_cache;
+                size_t kv_avail = (avail_pools > (size_t)cfg.prefix_cache_slots * bytes_per_slot)
+                    ? (avail_pools - (size_t)cfg.prefix_cache_slots * bytes_per_slot) : 0;
+                size_t kv_target = cfg.explicit_kv_pool ? std::min(cfg.kv_pool_bytes, kv_avail) : kv_avail;
+                kv_target = (kv_target / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                cfg.kv_pool_bytes = std::max<size_t>(kv_target, 256ULL * 1024 * 1024);
+                fprintf(stderr,
+                        "[scheduler] Auto-sized MuseGlimmer for %.1f GiB GPU: kv_pool=%.2f GiB, prefix_cache=%d, max_running=%d, chunk=%d (free=%.2f GiB)\n",
+                        total_b / 1073741824.0, cfg.kv_pool_bytes / 1073741824.0,
+                        cfg.prefix_cache_slots, cfg.max_running_requests, cfg.chunked_prefill_size, free_b / 1073741824.0);
+            } else {
+                int max_safe_cache = (avail_pools > cfg.kv_pool_bytes && bytes_per_slot > 0)
+                    ? (int)((avail_pools - cfg.kv_pool_bytes) / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > max_safe_cache) {
+                    fprintf(stderr, "[scheduler] Clamping MuseGlimmer prefix_cache_slots %d -> %d (free=%.2f GiB)\n",
+                            cfg.prefix_cache_slots, max_safe_cache, free_b / 1073741824.0);
+                    cfg.prefix_cache_slots = max_safe_cache;
+                }
+            }
+        }
+
+        int active_slots = cfg.max_running_requests + 2;
+        int max_slots = active_slots + cfg.prefix_cache_slots;
+        int rope_max_pos = std::max(65536, cfg.context_length + 1024);
+
+        if (enable_muse_dflash_) {
+            muse_glimmer.set_dflash_capture_layers(
+                dflash_spec.target_layer_ids,
+                dflash_spec.num_capture_layers);
+        }
+
+        muse_glimmer.init_workspace_and_pools(
+            cfg.chunked_prefill_size,
+            max_slots,
+            cfg.max_running_requests,
+            std::max(1, cfg.block_size),
+            cfg.kv_pool_bytes,
+            rope_max_pos,
+            /*alloc_aux_hidden=*/enable_muse_dflash_);
+
+        if (enable_muse_dflash_) {
+            draft.init_for_muse_glimmer(
+                cfg.draft_dir, muse_glimmer, cfg.draft_fp8,
+                max_slots, cfg.max_running_requests, cfg.block_size,
+                rope_max_pos, muse_glimmer.ctx.stream);
+        }
+    } else if (q4_probe.is_qwen4) {
         if (!q4_probe.ok) {
             throw std::runtime_error("Qwen4 checkpoint qualification failed: " + q4_probe.reason);
         }
@@ -78,6 +212,26 @@ void Scheduler::init(const EngineConfig& config) {
         }
         qwen4.init_context();
         qwen4.load_weights(cfg.model_dir, cfg.ple_offload, cfg.embed_offload, cfg.dense_fp8);
+
+        // Optional Qwen4 ViT vision encoder (~0.89 GB BF16): auto-enabled on >= 26 GiB GPUs if model.visual.* exists.
+        {
+            size_t vf = 0, vt = 0;
+            CUDA_CHECK(cudaMemGetInfo(&vf, &vt));
+            bool want_vision = false;
+            if (cfg.vision_mode == "on" || cfg.vision_mode == "1" || cfg.vision_mode == "true") {
+                want_vision = true;
+            } else if (cfg.vision_mode == "off" || cfg.vision_mode == "0" || cfg.vision_mode == "false") {
+                want_vision = false;
+            } else {
+                want_vision = (vt >= (26ULL * 1024 * 1024 * 1024));
+            }
+            if (want_vision) {
+                bool ok = qwen4_vision.load_weights(cfg.model_dir, qwen4.ctx.stream, cfg.vision_max_pixels);
+                if (!ok && (cfg.vision_mode == "on" || cfg.vision_mode == "1" || cfg.vision_mode == "true")) {
+                    throw std::runtime_error("--vision on requested, but checkpoint has no model.visual.* weights");
+                }
+            }
+        }
 
         if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
 
@@ -415,6 +569,8 @@ void Scheduler::init(const EngineConfig& config) {
     int max_tok = std::max(cfg.chunked_prefill_size, MAX_BS * cfg.block_size);
     CUDA_CHECK(cudaMalloc(&d_tok_, (size_t)max_tok * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_pos_, (size_t)max_tok * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_mrope_pos_, (size_t)max_tok * 3 * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_vis_idx_, (size_t)max_tok * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_slots_, (size_t)max_tok * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_bt_, (size_t)MAX_BS * max_blocks_per_seq_ * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_cu_, (size_t)(MAX_BS + 1) * sizeof(int32_t)));
@@ -483,7 +639,7 @@ void Scheduler::stop() {
     if (h_bt_) { cudaFreeHost(h_bt_); h_bt_ = nullptr; }
 
     auto dfree = [](auto*& p) { if (p) { cudaFree(p); p = nullptr; } };
-    dfree(d_tok_); dfree(d_pos_); dfree(d_slots_); dfree(d_bt_); dfree(d_cu_);
+    dfree(d_tok_); dfree(d_pos_); dfree(d_mrope_pos_); dfree(d_vis_idx_); dfree(d_slots_); dfree(d_bt_); dfree(d_cu_);
     dfree(d_kvlen_); dfree(d_sslots_); dfree(d_last_idx_); dfree(d_anchor_);
     dfree(d_prefix_len_); dfree(d_draft_ids_); dfree(d_draft_pos_); dfree(d_candidates_);
     dfree(d_top1_); dfree(d_accept_); dfree(d_commit_); dfree(d_bonus_);
@@ -492,7 +648,11 @@ void Scheduler::stop() {
     dfree(d_cached_logits_);
     checkpoints_.clear();
 
-    if (is_qwen4()) {
+    if (is_muse_glimmer()) {
+        muse_vision.destroy();
+        if (enable_muse_dflash_) draft.destroy();
+        muse_glimmer.destroy();
+    } else if (is_qwen4()) {
         if (enable_qwen4_dflash_) draft.destroy();
         if (enable_qwen4_mtp_) qwen4_mtp.destroy();
         qwen4.destroy();
@@ -505,12 +665,25 @@ void Scheduler::stop() {
     }
 }
 
-std::shared_ptr<Request> Scheduler::submit(std::vector<int32_t> prompt_ids, const SamplingParams& sp, int sys_prefix_len) {
+std::shared_ptr<Request> Scheduler::submit(
+    std::vector<int32_t> prompt_ids,
+    const SamplingParams& sp,
+    int sys_prefix_len,
+    std::vector<ProcessedImage> images,
+    std::vector<int32_t> mrope_pos,
+    std::vector<int32_t> vision_token_positions,
+    int32_t mrope_delta
+) {
     auto req = std::make_shared<Request>();
     req->id = next_req_id_.fetch_add(1);
     req->prompt_ids = std::move(prompt_ids);
     req->sys_prefix_len = sys_prefix_len;
     req->sampling = sp;
+    req->images = std::move(images);
+    req->mrope_pos = std::move(mrope_pos);
+    req->vision_token_positions = std::move(vision_token_positions);
+    req->mrope_delta = mrope_delta;
+    req->num_vis_embeds = (int)req->vision_token_positions.size();
     req->t_submit = std::chrono::steady_clock::now();
     req->rng_state = sp.has_seed ? sp.seed : (req->id * 0x9e3779b97f4a7c15ULL ^ (uint64_t)req->t_submit.time_since_epoch().count());
     {
@@ -784,6 +957,7 @@ void Scheduler::complete_exact_cache_hit(const std::shared_ptr<Request>& req, in
 void Scheduler::finish_request(const std::shared_ptr<Request>& req, const std::string& reason) {
     // Save end-of-decode hybrid checkpoint (zero-copy state transfer!) if committed tokens are clean
     if ((reason == "stop" || reason == "length") &&
+        !req->has_vision() &&
         req->prefill_done && req->clean_commit_for_cache &&
         req->state_slot >= 0 &&
         req->seq_len > (int)req->prompt_ids.size() &&
@@ -848,6 +1022,13 @@ void Scheduler::finish_request(const std::shared_ptr<Request>& req, const std::s
 }
 
 void Scheduler::release_request(const std::shared_ptr<Request>& req) {
+    if (req->d_vis_embeds) {
+        cudaFree(req->d_vis_embeds);
+        req->d_vis_embeds = nullptr;
+    }
+    req->images.clear();
+    req->mrope_pos.clear();
+    req->vision_token_positions.clear();
     for (int32_t blk : req->kv_blocks) decref_kv_block(blk);
     req->kv_blocks.clear();
     if (req->state_slot >= 0) {
@@ -888,7 +1069,8 @@ void Scheduler::admit_waiting() {
         }
 
         // Lookup longest matching hybrid prefix checkpoint BEFORE reserving resources
-        PrefixCheckpoint* cp = match_prefix(req->prompt_ids);
+        // (Multimodal prompts share identical <|image_pad|> IDs for different images, so skip prefix cache.)
+        PrefixCheckpoint* cp = req->has_vision() ? nullptr : match_prefix(req->prompt_ids);
         uint64_t cp_id = cp ? cp->id : 0;
         int matched_len = cp ? (int)cp->tokens.size() : 0;
         const int kv_blk_sz = active_kv_block_size();
@@ -1012,7 +1194,8 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     }
 
     // Check if we should snapshot the shared system-prompt (+ tools) boundary along the way
-    bool want_sys_ckpt = (cfg.prefix_cache_slots > 0 &&
+    bool want_sys_ckpt = (!req->has_vision() &&
+                          cfg.prefix_cache_slots > 0 &&
                           req->sys_prefix_len >= 256 &&
                           req->sys_prefix_len < prompt_len &&
                           off < req->sys_prefix_len &&
@@ -1055,7 +1238,111 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, &sslot, 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
-    if (is_qwen4()) {
+    if (is_muse_glimmer()) {
+        const __nv_bfloat16* chunk_vis_embeds = nullptr;
+        const int32_t* chunk_vis_indices = nullptr;
+        int chunk_vis_count = 0;
+
+        if (req->has_vision()) {
+            const int MH = muse_glimmer.weights.cfg.hidden_size;
+            if (off == 0 && !req->images.empty()) {
+                size_t emb_bytes = (size_t)req->num_vis_embeds * MH * sizeof(__nv_bfloat16);
+                CUDA_CHECK(cudaMalloc(&req->d_vis_embeds, emb_bytes));
+                muse_vision.encode_images(muse_glimmer.ctx.cublas, req->images, req->d_vis_embeds, st);
+                req->images.clear();
+                req->images.shrink_to_fit();
+            }
+            auto it_lo = std::lower_bound(
+                req->vision_token_positions.begin(), req->vision_token_positions.end(), off);
+            auto it_hi = std::lower_bound(
+                it_lo, req->vision_token_positions.end(), off + chunk);
+            int v_lo = (int)(it_lo - req->vision_token_positions.begin());
+            int v_cnt = (int)(it_hi - it_lo);
+            if (v_cnt > 0 && req->d_vis_embeds != nullptr) {
+                int32_t* h_vidx = h_meta_ + (size_t)chunk * 2;
+                for (int i = 0; i < v_cnt; ++i) {
+                    h_vidx[i] = req->vision_token_positions[v_lo + i] - off;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_vis_idx_, h_vidx, (size_t)v_cnt * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st));
+                chunk_vis_embeds = req->d_vis_embeds + (size_t)v_lo * MH;
+                chunk_vis_indices = d_vis_idx_;
+                chunk_vis_count = v_cnt;
+            }
+        }
+
+        int aux_lo = chunk;
+        if (enable_muse_dflash_) {
+            int win = draft.weights.spec.sliding_window;
+            if (off + chunk > prompt_len - win) {
+                aux_lo = std::min(aux_lo, std::max(0, (prompt_len - win) - off));
+            }
+            if (want_sys_ckpt && off + chunk > req->sys_prefix_len - win) {
+                aux_lo = std::min(aux_lo, std::max(0, (req->sys_prefix_len - win) - off));
+            }
+        }
+        bool need_aux = enable_muse_dflash_ && (aux_lo < chunk);
+        muse_glimmer.forward_prefill(
+            d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
+            1, chunk, chunk, max_blocks_per_seq_,
+            is_last ? d_last_idx_ : nullptr,
+            is_last ? muse_glimmer.ws.logits : nullptr,
+            st, /*capture_aux_hidden=*/need_aux,
+            chunk_vis_embeds, chunk_vis_indices, chunk_vis_count);
+        if (need_aux) {
+            int n_mat = chunk - aux_lo;
+            int32_t* h_cs = h_meta_ + chunk;
+            for (int i = 0; i < n_mat; ++i) h_cs[i] = sslot;
+            CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, h_cs, (size_t)n_mat * 4, cudaMemcpyHostToDevice, st));
+            draft.materialize_context_kv(
+                muse_glimmer,
+                muse_glimmer.ws.aux_hidden + (size_t)aux_lo * draft.weights.spec.fc_in_dim(),
+                d_pos_ + aux_lo, d_ctx_slots_, n_mat, st);
+        }
+    } else if (is_qwen4()) {
+        // Encode images once on the first prefill chunk and configure per-slot M-RoPE delta
+        const __nv_bfloat16* chunk_vis_embeds = nullptr;
+        const int32_t* chunk_vis_indices = nullptr;
+        int chunk_vis_count = 0;
+        const int32_t* chunk_mrope_pos = nullptr;
+
+        if (req->has_vision()) {
+            if (off == 0) {
+                if (!req->images.empty()) {
+                    size_t emb_bytes = (size_t)req->num_vis_embeds * Qwen4Config::HIDDEN_SIZE * sizeof(__nv_bfloat16);
+                    CUDA_CHECK(cudaMalloc(&req->d_vis_embeds, emb_bytes));
+                    qwen4_vision.encode_images(qwen4.ctx.cublas, req->images, req->d_vis_embeds, st);
+                    req->images.clear();
+                    req->images.shrink_to_fit();
+                }
+                qwen4.set_slot_mrope_delta(req->state_slot, req->mrope_delta, st);
+            }
+            if ((int)req->mrope_pos.size() == prompt_len * 3) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_mrope_pos_,
+                    req->mrope_pos.data() + (size_t)off * 3,
+                    (size_t)chunk * 3 * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, st));
+                chunk_mrope_pos = d_mrope_pos_;
+            }
+            auto it_lo = std::lower_bound(
+                req->vision_token_positions.begin(), req->vision_token_positions.end(), off);
+            auto it_hi = std::lower_bound(
+                it_lo, req->vision_token_positions.end(), off + chunk);
+            int v_lo = (int)(it_lo - req->vision_token_positions.begin());
+            int v_cnt = (int)(it_hi - it_lo);
+            if (v_cnt > 0 && req->d_vis_embeds != nullptr) {
+                int32_t* h_vidx = h_meta_ + (size_t)chunk * 2;
+                for (int i = 0; i < v_cnt; ++i) {
+                    h_vidx[i] = req->vision_token_positions[v_lo + i] - off;
+                }
+                CUDA_CHECK(cudaMemcpyAsync(d_vis_idx_, h_vidx, (size_t)v_cnt * sizeof(int32_t),
+                                           cudaMemcpyHostToDevice, st));
+                chunk_vis_embeds = req->d_vis_embeds + (size_t)v_lo * Qwen4Config::HIDDEN_SIZE;
+                chunk_vis_indices = d_vis_idx_;
+                chunk_vis_count = v_cnt;
+            }
+        }
         int aux_lo = chunk;
         if (enable_qwen4_dflash_) {
             int win = draft.weights.spec.sliding_window;
@@ -1071,7 +1358,8 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
             d_tok_, d_pos_, d_slots_, d_bt_, d_sslots_, d_cu_, d_kvlen_,
             d_last_idx_, nullptr,
             1, chunk, chunk, off + chunk, max_blocks_per_seq_, st,
-            /*compute_logits=*/is_last, nullptr, /*capture_aux_hidden=*/need_aux);
+            /*compute_logits=*/is_last, nullptr, /*capture_aux_hidden=*/need_aux, nullptr,
+            chunk_vis_embeds, chunk_vis_indices, chunk_vis_count, chunk_mrope_pos);
         if (need_aux) {
             int n_mat = chunk - aux_lo;
             int32_t* h_cs = h_meta_ + chunk;
@@ -1144,7 +1432,9 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
 
     if (is_last) {
         // Save end-of-prefill checkpoint WITH exact last-token logits before decode starts (~0.15 ms!)
-        save_prefix_checkpoint(req, prompt_len, /*save_logits=*/true, /*transfer_slot_on_finish=*/false);
+        if (!req->has_vision()) {
+            save_prefix_checkpoint(req, prompt_len, /*save_logits=*/true, /*transfer_slot_on_finish=*/false);
+        }
 
         const int vocab_sz = active_vocab_size();
         const __nv_bfloat16* logits_ptr = active_logits_buf();
@@ -1163,6 +1453,14 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
         }
         CUDA_CHECK(cudaMemcpyAsync(h_out_, d_top1_, 4, cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
+        if (req->d_vis_embeds) {
+            cudaFree(req->d_vis_embeds);
+            req->d_vis_embeds = nullptr;
+        }
+        if (!req->mrope_pos.empty()) {
+            req->mrope_pos.clear();
+            req->mrope_pos.shrink_to_fit();
+        }
         auto t1 = std::chrono::steady_clock::now();
         double dt = std::chrono::duration<double>(t1 - t0).count();
         req->prefill_sec += dt;
@@ -1230,10 +1528,12 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         if (!r->sampling.is_greedy()) { all_greedy = false; break; }
     }
 
-    // Use Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) speculative decoding when enabled!
-    bool run_spec = is_qwen4()
-        ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
-        : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash);
+    // Use Muse Glimmer DFlash2, Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) when enabled!
+    bool run_spec = is_muse_glimmer()
+        ? enable_muse_dflash_
+        : (is_qwen4()
+            ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
+            : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash));
     int q_len = run_spec ? cfg.block_size : 1;
 
     // Ensure KV blocks for q_len tokens for every request in batch
@@ -1326,7 +1626,37 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         }
 
         auto enqueue_spec = [&]() {
-            if (is_qwen4() && enable_qwen4_dflash_) {
+            if (is_muse_glimmer() && enable_muse_dflash_) {
+                draft.propose_candidates(
+                    muse_glimmer, d_anchor_, d_prefix_len_, d_sslots_,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_ids_, d_draft_pos_, d_candidates_,
+                    B, q_len, st);
+                muse_glimmer.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, q_len, max_blocks_per_seq_, 65536,
+                    /*commit_inplace=*/false, muse_glimmer.ws.logits, st,
+                    /*capture_aux_hidden=*/true);
+                const int mv = muse_glimmer.weights.cfg.vocab_size;
+                if (all_greedy) {
+                    launch_argmax(muse_glimmer.ws.logits, d_top1_, B * q_len, mv, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        B, q_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        muse_glimmer.ws.logits, d_candidates_, draft.ws.topk_ids, draft.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        B, q_len, mv, st);
+                }
+                muse_glimmer.commit_verify(d_sslots_, d_draft_pos_, d_commit_, B, q_len, st);
+                draft.materialize_context_kv(
+                    muse_glimmer, muse_glimmer.ws.aux_hidden, d_draft_pos_, d_ctx_slots_,
+                    B * q_len, st, d_commit_, q_len);
+            } else if (is_qwen4() && enable_qwen4_dflash_) {
                 draft.propose_candidates(
                     qwen4, d_anchor_, d_prefix_len_, d_sslots_,
                     all_greedy ? nullptr : d_temps_,
@@ -1590,7 +1920,13 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_meta_, B * 4, cudaMemcpyHostToDevice, st));
 
         auto enqueue_dec = [&]() {
-            if (is_qwen4()) {
+            if (is_muse_glimmer()) {
+                muse_glimmer.forward_decode(
+                    d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, 1, max_blocks_per_seq_, 65536,
+                    /*commit_inplace=*/true, muse_glimmer.ws.logits, st,
+                    /*capture_aux_hidden=*/false);
+            } else if (is_qwen4()) {
                 qwen4.forward_decode(
                     d_tok_, d_pos_, d_slots_, d_bt_, d_sslots_, d_kvlen_,
                     B, 1, max_blocks_per_seq_, q4_seq_hint,

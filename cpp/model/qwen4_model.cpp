@@ -1,6 +1,7 @@
 #include "model/qwen4_model.hpp"
 #include "kernels/bf16_gemm.cuh"
 #include "kernels/kernels.cuh"
+#include "kernels/qwen4_vision.cuh"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -323,11 +324,17 @@ void Qwen4Model::init_workspace_and_pools(
     }
     for (int q = 0; q < Qwen4Config::NUM_QSA_LAYERS; ++q) {
         pools.qsa_index_k_tail[q] = pools.state_arena.alloc_typed<__nv_bfloat16>(qsa_tail_per_layer);
+        pools.qsa_tail_mrope_pos[q] = pools.state_arena.alloc_typed<int32_t>((size_t)max_state_slots * 3);
     }
+    pools.slot_mrope_delta = pools.state_arena.alloc_typed<int32_t>(max_state_slots);
     pools.ple_tok_hist   = pools.state_arena.alloc_typed<int32_t>((size_t)max_state_slots * 2);
     pools.ple_conv_state = pools.state_arena.alloc_typed<__nv_bfloat16>(ple_conv_elems);
 
     CUDA_CHECK(cudaMemsetAsync(pools.state_arena.base(), 0, pools.state_arena.used(), ctx.stream));
+    // Initialize all qsa_tail_mrope_pos entries to -1 (scalar 1D RoPE)
+    for (int q = 0; q < Qwen4Config::NUM_QSA_LAYERS; ++q) {
+        CUDA_CHECK(cudaMemsetAsync(pools.qsa_tail_mrope_pos[q], 0xFF, (size_t)max_state_slots * 3 * sizeof(int32_t), ctx.stream));
+    }
     // Initialize all ple_tok_hist entries to EOS_TOKEN_0 (248044)
     {
         std::vector<int32_t> h_eos((size_t)max_state_slots * 2, Qwen4Config::EOS_TOKEN_0);
@@ -335,11 +342,12 @@ void Qwen4Model::init_workspace_and_pools(
                                    cudaMemcpyHostToDevice, ctx.stream));
     }
 
-    pools.d_gdn_ssm_ptrs     = pools.state_arena.alloc_typed<float*>(Qwen4Config::NUM_GDN_LAYERS);
-    pools.d_gdn_conv_ptrs    = pools.state_arena.alloc_typed<__nv_bfloat16*>(Qwen4Config::NUM_GDN_LAYERS);
-    pools.d_qsa_tail_ptrs    = pools.state_arena.alloc_typed<__nv_bfloat16*>(Qwen4Config::NUM_QSA_LAYERS);
-    pools.d_gdn_A_log_ptrs   = pools.state_arena.alloc_typed<const float*>(Qwen4Config::NUM_GDN_LAYERS);
-    pools.d_gdn_dt_bias_ptrs = pools.state_arena.alloc_typed<const float*>(Qwen4Config::NUM_GDN_LAYERS);
+    pools.d_gdn_ssm_ptrs       = pools.state_arena.alloc_typed<float*>(Qwen4Config::NUM_GDN_LAYERS);
+    pools.d_gdn_conv_ptrs      = pools.state_arena.alloc_typed<__nv_bfloat16*>(Qwen4Config::NUM_GDN_LAYERS);
+    pools.d_qsa_tail_ptrs      = pools.state_arena.alloc_typed<__nv_bfloat16*>(Qwen4Config::NUM_QSA_LAYERS);
+    pools.d_qsa_tail_mrope_ptrs = pools.state_arena.alloc_typed<int32_t*>(Qwen4Config::NUM_QSA_LAYERS);
+    pools.d_gdn_A_log_ptrs     = pools.state_arena.alloc_typed<const float*>(Qwen4Config::NUM_GDN_LAYERS);
+    pools.d_gdn_dt_bias_ptrs   = pools.state_arena.alloc_typed<const float*>(Qwen4Config::NUM_GDN_LAYERS);
 
     const float* h_alog[Qwen4Config::NUM_GDN_LAYERS];
     const float* h_dt[Qwen4Config::NUM_GDN_LAYERS];
@@ -353,6 +361,7 @@ void Qwen4Model::init_workspace_and_pools(
     CUDA_CHECK(cudaMemcpyAsync(pools.d_gdn_ssm_ptrs, pools.gdn_ssm, sizeof(pools.gdn_ssm), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaMemcpyAsync(pools.d_gdn_conv_ptrs, pools.gdn_conv, sizeof(pools.gdn_conv), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaMemcpyAsync(pools.d_qsa_tail_ptrs, pools.qsa_index_k_tail, sizeof(pools.qsa_index_k_tail), cudaMemcpyHostToDevice, ctx.stream));
+    CUDA_CHECK(cudaMemcpyAsync(pools.d_qsa_tail_mrope_ptrs, pools.qsa_tail_mrope_pos, sizeof(pools.qsa_tail_mrope_pos), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaMemcpyAsync(pools.d_gdn_A_log_ptrs, h_alog, sizeof(h_alog), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaMemcpyAsync(pools.d_gdn_dt_bias_ptrs, h_dt, sizeof(h_dt), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
@@ -370,6 +379,14 @@ void Qwen4Model::reset_state_slot(int slot, cudaStream_t stream) {
     qwen4_reset_state_slot_launch(
         pools.d_gdn_ssm_ptrs, pools.d_gdn_conv_ptrs, pools.d_qsa_tail_ptrs,
         pools.ple_tok_hist, pools.ple_conv_state, slot, stream);
+    if (pools.slot_mrope_delta) {
+        CUDA_CHECK(cudaMemsetAsync(pools.slot_mrope_delta + slot, 0, sizeof(int32_t), stream));
+    }
+    for (int q = 0; q < Qwen4Config::NUM_QSA_LAYERS; ++q) {
+        if (pools.qsa_tail_mrope_pos[q]) {
+            CUDA_CHECK(cudaMemsetAsync(pools.qsa_tail_mrope_pos[q] + (size_t)slot * 3, 0xFF, 3 * sizeof(int32_t), stream));
+        }
+    }
 }
 
 void Qwen4Model::copy_state_slot(int dst_slot, int src_slot, cudaStream_t stream) {
@@ -377,6 +394,23 @@ void Qwen4Model::copy_state_slot(int dst_slot, int src_slot, cudaStream_t stream
     qwen4_copy_state_slot_launch(
         pools.d_gdn_ssm_ptrs, pools.d_gdn_conv_ptrs, pools.d_qsa_tail_ptrs,
         pools.ple_tok_hist, pools.ple_conv_state, dst_slot, src_slot, stream);
+    if (pools.slot_mrope_delta) {
+        CUDA_CHECK(cudaMemcpyAsync(pools.slot_mrope_delta + dst_slot, pools.slot_mrope_delta + src_slot,
+                                   sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+    }
+    for (int q = 0; q < Qwen4Config::NUM_QSA_LAYERS; ++q) {
+        if (pools.qsa_tail_mrope_pos[q]) {
+            CUDA_CHECK(cudaMemcpyAsync(pools.qsa_tail_mrope_pos[q] + (size_t)dst_slot * 3,
+                                       pools.qsa_tail_mrope_pos[q] + (size_t)src_slot * 3,
+                                       3 * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+}
+
+void Qwen4Model::set_slot_mrope_delta(int slot, int32_t delta, cudaStream_t stream) {
+    if (slot < 0 || slot >= pools.max_state_slots || !pools.slot_mrope_delta) return;
+    CUDA_CHECK(cudaMemcpyAsync(pools.slot_mrope_delta + slot, &delta, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
 void Qwen4Model::copy_kv_block(int dst_block, int src_block, cudaStream_t stream) {
@@ -616,7 +650,11 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
     bool compute_logits,
     const Qwen4DebugCallback* debug,
     bool capture_aux_hidden,
-    Qwen4ProfileStats* prof
+    Qwen4ProfileStats* prof,
+    const __nv_bfloat16* d_vision_embeds,
+    const int32_t* d_vision_indices,
+    int num_vision_in_chunk,
+    const int32_t* d_mrope_pos
 ) {
     constexpr int H = Qwen4Config::HIDDEN_SIZE;
     constexpr int HC_H = Qwen4Config::HC_HIDDEN_SIZE;
@@ -624,9 +662,13 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
     Q4EventProf local_prof;
     if (prof) { local_prof.begin(stream); g_q4_prof = &local_prof; }
 
-    // 0) Embed lookup repeated 4x into ws.hc_hidden [total_T, 8192]
+    // 0) Embed lookup repeated 4x into ws.hc_hidden [total_T, 8192] (+ scatter visual embeddings if multimodal)
     { Q4_PROF_BEGIN(prof ? &prof->embed_ms : nullptr, stream);
       qwen4_embed_repeat_hc_launch(d_token_ids, weights.embed_tokens, ws.hc_hidden, total_T, stream);
+      if (num_vision_in_chunk > 0 && d_vision_embeds != nullptr && d_vision_indices != nullptr) {
+          qwen4_scatter_vision_embeds_hc_launch(
+              d_vision_embeds, d_vision_indices, ws.hc_hidden, num_vision_in_chunk, H, stream);
+      }
       Q4_PROF_END(prof ? &prof->embed_ms : nullptr); }
     if (debug && debug->on_embed) debug->on_embed(ws.hc_hidden, total_T);
 
@@ -705,7 +747,8 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
               qwen4_qsa_qkv_prep_and_kv_write_launch(
                   ws.qsa_qkv, lw.qsa.q_norm, lw.qsa.k_norm, ws.rope_cos, ws.rope_sin, d_positions,
                   ws.qsa_q, ws.qsa_gate, pools.k_cache[qi], pools.v_cache[qi],
-                  d_slot_mapping, total_T, Qwen4Config::RMS_EPS, stream);
+                  d_slot_mapping, total_T, Qwen4Config::RMS_EPS, stream,
+                  nullptr, 0, d_mrope_pos);
               Q4_PROF_END(prof ? &prof->qsa_qkv_ms : nullptr); }
 
             // Always update QSA indexer K (needed for future turns > 2048!)
@@ -716,7 +759,8 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
                   ws.qsa_iqk, lw.qsa.index_k_norm, ws.rope_cos, ws.rope_sin,
                   d_block_tables, d_state_slots, d_cu_seqlens_q, d_kv_lens,
                   pools.index_k_cache[qi], pools.qsa_index_k_tail[qi],
-                  B, max_q_len, max_blocks_per_seq, Qwen4Config::RMS_EPS, stream);
+                  B, max_q_len, max_blocks_per_seq, Qwen4Config::RMS_EPS, stream,
+                  d_mrope_pos, pools.qsa_tail_mrope_pos[qi]);
               Q4_PROF_END(prof ? &prof->qsa_iqk_ms : nullptr); }
 
             int32_t* top_groups_ptr = nullptr;
@@ -724,7 +768,7 @@ __nv_bfloat16* Qwen4Model::forward_prefill(
                 Q4_PROF_BEGIN(prof ? &prof->qsa_idx_ms : nullptr, stream);
                 qwen4_qsa_indexer_q_prep_launch(
                     ws.qsa_iqk, lw.qsa.index_q_norm, ws.rope_cos, ws.rope_sin, d_positions,
-                    ws.qsa_iq, total_T, Qwen4Config::RMS_EPS, stream);
+                    ws.qsa_iq, total_T, Qwen4Config::RMS_EPS, stream, d_mrope_pos);
 
                 int stride = std::max(Qwen4Config::INDEX_GROUP_BUDGET + 1, (max_kv_len_hint + 3) / 4);
                 int q_chunk = std::min(total_T, std::max(1, (int)(ws.qsa_score_cap_floats / (size_t)stride)));
@@ -929,7 +973,8 @@ __nv_bfloat16* Qwen4Model::forward_decode(
                   qwen4_qsa_qkv_prep_and_kv_write_launch(
                       ws.qsa_qkv, lw.qsa.q_norm, lw.qsa.k_norm, ws.rope_cos, ws.rope_sin, d_positions,
                       ws.qsa_q, ws.qsa_gate, pools.k_cache[qi], pools.v_cache[qi],
-                      d_slot_mapping, T, Qwen4Config::RMS_EPS, stream);
+                      d_slot_mapping, T, Qwen4Config::RMS_EPS, stream,
+                      nullptr, 0, nullptr, d_state_slots, pools.slot_mrope_delta, q_len);
                   Q4_PROF_END(prof ? &prof->qsa_qkv_ms : nullptr); }
                 { Q4_PROF_BEGIN(prof ? &prof->qsa_iqk_ms : nullptr, stream);
                   qwen4_qsa_indexer_k_decode_verify_launch(
@@ -937,7 +982,8 @@ __nv_bfloat16* Qwen4Model::forward_decode(
                       d_block_tables, d_state_slots, d_seq_lens,
                       pools.index_k_cache[qi], pools.qsa_index_k_tail[qi],
                       commit_inplace ? nullptr : ws.qsa_ver_ik[qi],
-                      B, q_len, max_blocks_per_seq, commit_inplace, Qwen4Config::RMS_EPS, stream);
+                      B, q_len, max_blocks_per_seq, commit_inplace, Qwen4Config::RMS_EPS, stream,
+                      nullptr, nullptr, pools.slot_mrope_delta, pools.qsa_tail_mrope_pos[qi]);
                   Q4_PROF_END(prof ? &prof->qsa_iqk_ms : nullptr); }
             } else {
                 { Q4_PROF_BEGIN(prof ? &prof->qsa_qkv_ms : nullptr, stream);
@@ -947,7 +993,8 @@ __nv_bfloat16* Qwen4Model::forward_decode(
                   qwen4_qsa_qkv_prep_and_kv_write_launch(
                       ws.qsa_qkv, lw.qsa.q_norm, lw.qsa.k_norm, ws.rope_cos, ws.rope_sin, d_positions,
                       ws.qsa_q, ws.qsa_gate, pools.k_cache[qi], pools.v_cache[qi],
-                      d_slot_mapping, T, Qwen4Config::RMS_EPS, stream);
+                      d_slot_mapping, T, Qwen4Config::RMS_EPS, stream,
+                      nullptr, 0, nullptr, d_state_slots, pools.slot_mrope_delta, q_len);
                   Q4_PROF_END(prof ? &prof->qsa_qkv_ms : nullptr); }
 
                 { Q4_PROF_BEGIN(prof ? &prof->qsa_iqk_ms : nullptr, stream);
@@ -958,7 +1005,8 @@ __nv_bfloat16* Qwen4Model::forward_decode(
                       d_block_tables, d_state_slots, d_seq_lens,
                       pools.index_k_cache[qi], pools.qsa_index_k_tail[qi],
                       commit_inplace ? nullptr : ws.qsa_ver_ik[qi],
-                      B, q_len, max_blocks_per_seq, commit_inplace, Qwen4Config::RMS_EPS, stream);
+                      B, q_len, max_blocks_per_seq, commit_inplace, Qwen4Config::RMS_EPS, stream,
+                      nullptr, nullptr, pools.slot_mrope_delta, pools.qsa_tail_mrope_pos[qi]);
                   Q4_PROF_END(prof ? &prof->qsa_iqk_ms : nullptr); }
             }
 
@@ -967,7 +1015,8 @@ __nv_bfloat16* Qwen4Model::forward_decode(
               if (max_seq_len_hint > DENSE_MAX_LEN) {
                   qwen4_qsa_indexer_q_prep_launch(
                       ws.qsa_iqk, lw.qsa.index_q_norm, ws.rope_cos, ws.rope_sin, d_positions,
-                      ws.qsa_iq, T, Qwen4Config::RMS_EPS, stream);
+                      ws.qsa_iq, T, Qwen4Config::RMS_EPS, stream,
+                      nullptr, d_state_slots, pools.slot_mrope_delta, q_len);
                   int stride = std::max(Qwen4Config::INDEX_GROUP_BUDGET + 1, (max_seq_len_hint + 3) / 4);
                   // Chunk cleanly by sequence batch so >256K/512K/1M decode never overflows qsa_score_scratch!
                   // 100% CUDA-graph safe (b_chunk depends only on static B, q_len, max_seq_len_hint).
@@ -1073,10 +1122,11 @@ void Qwen4Model::commit_verify(
         pools.ple_conv_state, ws.ple_ver_gv_norm,
         d_state_slots, d_commit_lens, B, q_len, stream);
 
-    // 3) Commit QSA index_k_tail across all 10 QSA layers (1 launch)
+    // 3) Commit QSA index_k_tail (+ tail M-RoPE pos) across all 10 QSA layers (1 launch)
     qwen4_qsa_indexer_commit_tail_launch(
         pools.d_qsa_tail_ptrs, ws.d_qsa_ver_ik_ptrs,
-        d_state_slots, d_seq_lens_before, d_commit_lens, B, q_len, stream);
+        d_state_slots, d_seq_lens_before, d_commit_lens, B, q_len, stream,
+        pools.d_qsa_tail_mrope_ptrs);
 }
 
 void Qwen4Model::forward_qsa_layer_debug(

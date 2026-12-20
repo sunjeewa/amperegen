@@ -191,7 +191,7 @@ __device__ __forceinline__ uint32_t dflash_pack_bf16x2(float a, float b) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-template <int NUM_Q_HEADS, int NUM_KV_HEADS, bool IS_CAUSAL>
+template <int NUM_Q_HEADS, int NUM_KV_HEADS, bool IS_CAUSAL, int MAX_BLK = 8>
 __global__ void dflash_attn_splitk_kernel(
     const __nv_bfloat16* __restrict__ qkv,           // [B * block_size, QKV_DIM]
     const __nv_bfloat16* __restrict__ draft_k_cache, // [num_slots, 2048, NUM_KV_HEADS, 128]
@@ -207,9 +207,9 @@ __global__ void dflash_attn_splitk_kernel(
     constexpr int Q_DIM = NUM_Q_HEADS * 128;
     constexpr int KV_DIM = NUM_KV_HEADS * 128;
     constexpr int QKV_DIM = Q_DIM + 2 * KV_DIM;
-    constexpr int M_TILES = (GQA * DFlash2Config::MAX_BLOCK_SIZE + 15) / 16; // 2 for GQA=4, 4 for GQA=8
-    constexpr int MAX_Q_ROWS = M_TILES * 16;                                // 32 or 64
-    constexpr int NUM_THREADS = M_TILES * 2 * 32;                           // 128 or 256
+    constexpr int M_TILES = (GQA * MAX_BLK + 15) / 16; // 2 (GQA=4,b<=8), 4 (GQA=4,b<=16 or GQA=8,b<=8)
+    constexpr int MAX_Q_ROWS = M_TILES * 16;           // 32 or 64
+    constexpr int NUM_THREADS = M_TILES * 2 * 32;      // 128 or 256
 
     int split_id = blockIdx.x;
     int kv_head = blockIdx.y; // 0..NUM_KV_HEADS-1
@@ -1222,32 +1222,47 @@ void launch_dflash_bidirectional_attn(
     dim3 g1(DRAFT_ATTN_SPLITS, num_kv_heads, B);
     dim3 g2(B * block_size, num_q_heads);
     if (num_q_heads == 32 && num_kv_heads == 8) {
-        if (is_causal) {
-            dflash_attn_splitk_kernel<32, 8, true><<<g1, 128, 0, stream>>>(
-                qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
-                split_out, split_lse, B, block_size);
+        if (block_size <= 8) {
+            if (is_causal) {
+                dflash_attn_splitk_kernel<32, 8, true, 8><<<g1, 128, 0, stream>>>(
+                    qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                    split_out, split_lse, B, block_size);
+            } else {
+                dflash_attn_splitk_kernel<32, 8, false, 8><<<g1, 128, 0, stream>>>(
+                    qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                    split_out, split_lse, B, block_size);
+            }
+        } else if (block_size <= 16) {
+            if (is_causal) {
+                dflash_attn_splitk_kernel<32, 8, true, 16><<<g1, 256, 0, stream>>>(
+                    qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                    split_out, split_lse, B, block_size);
+            } else {
+                dflash_attn_splitk_kernel<32, 8, false, 16><<<g1, 256, 0, stream>>>(
+                    qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
+                    split_out, split_lse, B, block_size);
+            }
         } else {
-            dflash_attn_splitk_kernel<32, 8, false><<<g1, 128, 0, stream>>>(
-                qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
-                split_out, split_lse, B, block_size);
+            fprintf(stderr, "[dflash] FATAL: unsupported DFlash2 block_size=%d (max 16)\n", block_size);
+            std::abort();
         }
         dflash_attn_reduce_kernel<32><<<g2, 128, 0, stream>>>(
             split_out, split_lse, out);
-    } else if (num_q_heads == 16 && num_kv_heads == 2) {
+    } else if (num_q_heads == 16 && num_kv_heads == 2 && block_size <= 8) {
         if (is_causal) {
-            dflash_attn_splitk_kernel<16, 2, true><<<g1, 256, 0, stream>>>(
+            dflash_attn_splitk_kernel<16, 2, true, 8><<<g1, 256, 0, stream>>>(
                 qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
                 split_out, split_lse, B, block_size);
         } else {
-            dflash_attn_splitk_kernel<16, 2, false><<<g1, 256, 0, stream>>>(
+            dflash_attn_splitk_kernel<16, 2, false, 8><<<g1, 256, 0, stream>>>(
                 qkv, draft_k_cache, draft_v_cache, draft_slots, prefix_lens,
                 split_out, split_lse, B, block_size);
         }
         dflash_attn_reduce_kernel<16><<<g2, 128, 0, stream>>>(
             split_out, split_lse, out);
     } else {
-        fprintf(stderr, "[dflash] FATAL: unsupported DFlash2 head geometry (%d Q / %d KV)\n",
-                num_q_heads, num_kv_heads);
+        fprintf(stderr, "[dflash] FATAL: unsupported DFlash2 head geometry (%d Q / %d KV, block_size=%d)\n",
+                num_q_heads, num_kv_heads, block_size);
         std::abort();
     }
 }

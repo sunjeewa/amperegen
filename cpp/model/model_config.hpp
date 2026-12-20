@@ -83,8 +83,8 @@ struct DFlash2Config {
     static constexpr int KV_DIM = NUM_KV_HEADS * HEAD_DIM;       // 1024
     static constexpr int QKV_DIM = Q_DIM + 2 * KV_DIM;           // 6144
     static constexpr int SLIDING_WINDOW = 2048;
-    static constexpr int DEFAULT_BLOCK_SIZE = 8; // Checkpoint native block_size=8 (1 anchor + 7 draft)
-    static constexpr int MAX_BLOCK_SIZE = 8;
+    static constexpr int DEFAULT_BLOCK_SIZE = 8; // Qwen3.8/Qwen4 default block_size=8; Muse Glimmer uses 16
+    static constexpr int MAX_BLOCK_SIZE = 16;
     static constexpr int MASK_TOKEN_ID = 248070;
     static constexpr int SELECTOR_RANK = 256;
     static constexpr int SELECTOR_TOP_K = 16;
@@ -155,6 +155,31 @@ struct DFlash2Spec {
         s.rms_eps = 1e-6f;
         s.num_capture_layers = 5;
         const int ids[5] = {19, 23, 27, 31, 35};
+        for (int i = 0; i < 5; ++i) s.target_layer_ids[i] = ids[i];
+        return s;
+    }
+
+    static DFlash2Spec muse_glimmer() {
+        DFlash2Spec s;
+        s.num_layers = 5;
+        s.hidden_size = 6656;
+        s.intermediate_size = 19968;
+        s.num_q_heads = 32;
+        s.num_kv_heads = 8;
+        s.head_dim = 128;
+        s.sliding_window = 2048;
+        s.vocab_size = 202048;
+        s.block_size = 16;
+        s.mask_token_id = 201818;
+        s.selector_rank = 256;
+        s.selector_top_k = 16;
+        s.conv_group_size = 16;
+        s.conv_taps = 2;
+        s.is_causal = false;
+        s.rope_theta = 500000.0f;
+        s.rms_eps = 1e-5f;
+        s.num_capture_layers = 5;
+        const int ids[5] = {1, 13, 25, 37, 49};
         for (int i = 0; i < 5; ++i) s.target_layer_ids[i] = ids[i];
         return s;
     }

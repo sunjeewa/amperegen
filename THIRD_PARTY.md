@@ -14,6 +14,9 @@ Vendored under `third_party/minja/` (Copyright 2024 Google LLC, MIT License,
 Vendored under `third_party/nlohmann/` (Copyright Niels Lohmann, MIT License,
 [third_party/nlohmann/LICENSE.MIT](third_party/nlohmann/LICENSE.MIT)) for JSON parsing in `tokenizer.cpp` and `minja`.
 
+## stb_image (Public Domain / MIT)
+Vendored as `third_party/stb_image.h` (v2.34, Sean Barrett / nothings, Unlicense / MIT) for zero-dependency PNG/JPEG/BMP/GIF image decoding in the Qwen4 multimodal vision preprocessor.
+
 ## PCRE2 (BSD-3-Clause) & utf8proc (MIT)
 Used for Unicode regex pre-tokenization (`libpcre2-8`) and Unicode normalization (`libutf8proc`); linked dynamically in local builds or statically in portable release packages (`AMPEREGEN_STATIC_DEPS=ON`).
 

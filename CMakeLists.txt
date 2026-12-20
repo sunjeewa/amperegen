@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(AMPEREGEN_VERSION "0.3.2" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
+set(AMPEREGEN_VERSION "0.4.0" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
 option(AMPEREGEN_CPU_ONLY "Build only CPU libraries and unit tests (no CUDA required)" OFF)
 option(AMPEREGEN_BUILD_TESTS "Build GoogleTest unit test suites" ON)
 option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=native" OFF)
@@ -176,6 +176,19 @@ target_include_directories(amperegen_safetensors PUBLIC
 target_compile_options(amperegen_safetensors PRIVATE ${AMPEREGEN_CXX_FLAGS})
 target_link_libraries(amperegen_safetensors PUBLIC Threads::Threads)
 
+# CPU-only vision image preprocessors (Qwen4 + Muse-Glimmer), base64/data-URI decoder, and grid/M-RoPE builders
+add_library(amperegen_vision_cpu STATIC
+    cpp/vision/qwen4_image_processor.cpp
+    cpp/vision/muse_glimmer_image_processor.cpp
+)
+target_include_directories(amperegen_vision_cpu PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpp
+)
+target_include_directories(amperegen_vision_cpu SYSTEM PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party
+)
+target_compile_options(amperegen_vision_cpu PRIVATE ${AMPEREGEN_CXX_FLAGS})
+
 if(NOT AMPEREGEN_CPU_ONLY)
     find_package(CUDAToolkit REQUIRED)
 
@@ -245,6 +258,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
     add_library(amperegen_core STATIC
         cpp/loader/model_loader.cpp
         cpp/loader/inkling2_loader.cpp
+        cpp/loader/muse_glimmer_loader.cpp
         cpp/loader/qwen4_loader.cpp
         ${AMPEREGEN_WEIGHT_SOURCES}
         cpp/kernels/norms_rope.cu
@@ -256,17 +270,24 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/inkling2_attn.cu
         cpp/kernels/inkling2_moe.cu
         cpp/kernels/inkling2_mtp.cu
+        cpp/kernels/muse_glimmer.cu
+        cpp/kernels/muse_glimmer_nvfp4.cu
+        cpp/kernels/muse_glimmer_vision.cu
         cpp/kernels/qwen4_hc_ple.cu
         cpp/kernels/qwen4_gdn.cu
         cpp/kernels/qwen4_qsa.cu
         cpp/kernels/qwen4_moe.cu
+        cpp/kernels/qwen4_vision.cu
         cpp/kernels/sampling.cu
         cpp/model/qwen35_model.cpp
         cpp/model/dflash_model.cpp
         cpp/model/inkling2_model.cpp
         cpp/model/inkling2_mtp.cpp
+        cpp/model/muse_glimmer_model.cpp
+        cpp/model/muse_glimmer_vision.cpp
         cpp/model/qwen4_model.cpp
         cpp/model/qwen4_mtp.cpp
+        cpp/model/qwen4_vision.cpp
     )
 
     target_compile_definitions(amperegen_core PUBLIC
@@ -286,6 +307,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         if(WIN32)
             target_link_libraries(amperegen_core PUBLIC
                 amperegen_safetensors
+                amperegen_vision_cpu
                 CUDA::cudart_static
                 CUDA::cublas
                 CUDA::cublasLt
@@ -294,6 +316,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         else()
             target_link_libraries(amperegen_core PUBLIC
                 amperegen_safetensors
+                amperegen_vision_cpu
                 CUDA::cudart_static
                 CUDA::cublas
                 CUDA::cublasLt
@@ -305,6 +328,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
     else()
         target_link_libraries(amperegen_core PUBLIC
             amperegen_safetensors
+            amperegen_vision_cpu
             CUDA::cudart
             CUDA::cublas
             CUDA::cublasLt
@@ -609,6 +633,28 @@ if(AMPEREGEN_BUILD_TESTS)
     target_compile_options(amperegen_core_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen_core_cpu_tests PRIVATE amperegen_safetensors GTest::gtest_main)
     gtest_discover_tests(amperegen_core_cpu_tests
+        PROPERTIES LABELS "cpu"
+    )
+
+    # CPU-only Muse Glimmer 1.5 tests (config, streaming ATEM tool/reasoning parser, minja sameas/unique/sort)
+    add_executable(amperegen_muse_glimmer_tests
+        tests/test_muse_glimmer.cpp
+    )
+    target_include_directories(amperegen_muse_glimmer_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp)
+    target_compile_options(amperegen_muse_glimmer_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_link_libraries(amperegen_muse_glimmer_tests PRIVATE amperegen_tokenizer GTest::gtest_main)
+    gtest_discover_tests(amperegen_muse_glimmer_tests
+        PROPERTIES LABELS "cpu"
+    )
+
+    # CPU-only vision preprocessing (Qwen4 + Muse-Glimmer), base64/PNG decoding, grid interpolation & token expansion tests
+    add_executable(amperegen_vision_cpu_tests
+        tests/test_qwen4_vision.cpp
+        tests/test_muse_glimmer_vision.cpp
+    )
+    target_compile_options(amperegen_vision_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_link_libraries(amperegen_vision_cpu_tests PRIVATE amperegen_vision_cpu GTest::gtest_main)
+    gtest_discover_tests(amperegen_vision_cpu_tests
         PROPERTIES LABELS "cpu"
     )
 
