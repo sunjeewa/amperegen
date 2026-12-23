@@ -30,10 +30,7 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
-    background:
-      radial-gradient(900px 420px at 12% -10%, rgba(56, 189, 248, 0.08), transparent 60%),
-      radial-gradient(760px 380px at 88% -8%, rgba(52, 211, 153, 0.06), transparent 60%),
-      var(--bg);
+    background: var(--bg);
     color: var(--text);
     font: 14px/1.45 var(--sans);
     -webkit-font-smoothing: antialiased;
@@ -46,9 +43,7 @@
     top: 0;
     z-index: 10;
     border-bottom: 1px solid var(--border);
-    background: rgba(8, 12, 17, 0.84);
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    background: var(--bg-elev);
   }
   .header-inner {
     max-inline-size: 1480px;
@@ -59,52 +54,19 @@
     align-items: safe center;
     gap: 12px 20px;
   }
-  .brand-wrap {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    min-inline-size: 0;
-  }
-  .logo {
-    inline-size: 34px;
-    block-size: 34px;
-    border-radius: 9px;
-    background: linear-gradient(135deg, rgba(56, 189, 248, 0.18), rgba(245, 158, 11, 0.16));
-    border: 1px solid rgba(56, 189, 248, 0.28);
-    display: grid;
-    place-items: center;
-    flex: 0 0 auto;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  }
-  .logo svg { display: block; inline-size: 18px; block-size: 18px; }
   .brand-text {
     display: flex;
     flex-direction: column;
     min-inline-size: 0;
-    gap: 1px;
+    gap: 2px;
   }
-  .brand-top {
-    display: flex;
-    align-items: baseline;
-    gap: 8px;
-  }
-  .brand-top h1 {
+  .brand-text h1 {
     margin: 0;
-    font-size: 17px;
+    font-size: 18px;
     font-weight: 700;
-    letter-spacing: -0.01em;
+    letter-spacing: -0.015em;
     color: var(--text);
-  }
-  .brand-tag {
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.06em;
-    text-transform: uppercase;
-    color: var(--cyan);
-    padding: 1px 6px;
-    border-radius: 5px;
-    background: rgba(56, 189, 248, 0.11);
-    border: 1px solid rgba(56, 189, 248, 0.22);
+    line-height: 1.2;
   }
   .header-gpus {
     font-size: 12px;
@@ -158,22 +120,10 @@
     background: var(--muted);
     flex: 0 0 auto;
   }
-  .status.ok { border-color: rgba(52, 211, 153, 0.30); }
-  .status.ok .dot {
-    background: var(--emerald);
-    box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55);
-    animation: pulse 2.4s ease-out infinite;
-  }
+  .status.ok { border-color: rgba(52, 211, 153, 0.28); }
+  .status.ok .dot { background: var(--emerald); }
   .status.down { border-color: rgba(248, 113, 113, 0.42); color: #fecaca; }
-  .status.down .dot { background: var(--red); box-shadow: 0 0 8px rgba(248, 113, 113, 0.8); }
-  @keyframes pulse {
-    0% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0.55); }
-    70% { box-shadow: 0 0 0 7px rgba(52, 211, 153, 0); }
-    100% { box-shadow: 0 0 0 0 rgba(52, 211, 153, 0); }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .status.ok .dot { animation: none; }
-  }
+  .status.down .dot { background: var(--red); }
   .meta {
     color: var(--muted);
     font-size: 12px;
@@ -228,32 +178,20 @@
 
   /* ---------- Cards ---------- */
   .card {
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.024), rgba(255, 255, 255, 0)), var(--panel);
+    background: var(--panel);
     border: 1px solid var(--border);
     border-radius: var(--radius);
     padding: 14px 16px;
     min-inline-size: 0;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-    transition: border-color 0.18s ease;
+    transition: border-color 0.15s ease;
   }
   .card:hover { border-color: var(--border-strong); }
 
   .hero-card {
-    position: relative;
-    padding: 16px 18px 15px;
+    padding: 15px 16px;
     display: grid;
     grid-template-rows: auto auto 1fr;
     gap: 4px;
-  }
-  .hero-card::before {
-    content: "";
-    position: absolute;
-    inset-block-start: 0;
-    inset-inline: 16px;
-    block-size: 2px;
-    border-radius: 0 0 2px 2px;
-    background: var(--tone, var(--cyan));
-    opacity: 0.72;
   }
   .kpi-head {
     display: flex;
@@ -475,25 +413,9 @@
 <body>
 <header>
   <div class="header-inner">
-    <div class="brand-wrap">
-      <div class="logo" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none">
-          <path d="M13.5 2.5L5.5 13h5.5l-1 8.5L18.5 11H13l.5-8.5z" fill="url(#ag-grad)"/>
-          <defs>
-            <linearGradient id="ag-grad" x1="5" y1="2" x2="19" y2="22" gradientUnits="userSpaceOnUse">
-              <stop stop-color="#38bdf8"/>
-              <stop offset="1" stop-color="#f59e0b"/>
-            </linearGradient>
-          </defs>
-        </svg>
-      </div>
-      <div class="brand-text">
-        <div class="brand-top">
-          <h1>amperegen</h1>
-          <span class="brand-tag" id="engine-version">live</span>
-        </div>
-        <div class="header-gpus" id="header-gpus">Detecting GPU...</div>
-      </div>
+    <div class="brand-text">
+      <h1>amperegen</h1>
+      <div class="header-gpus" id="header-gpus">Detecting GPU...</div>
     </div>
     <div class="header-right">
       <div class="model-pill" id="model-pill"></div>
@@ -507,7 +429,7 @@
   <div class="banner" id="banner">Disconnected from the server. Retrying every second...</div>
 
   <div class="sec-head">
-    <h2>Live Telemetry</h2>
+    <h2>Telemetry</h2>
     <span class="hint">1s polling</span>
   </div>
   <div class="grid hero-grid live" id="hero-tiles"></div>
@@ -616,12 +538,12 @@
 
   // ---------- Tile builders (textContent only, safe against HTML injection) ----------
   var heroDefs = [
-    { key: "decode", label: "Decode throughput", tone: "var(--emerald)" },
-    { key: "prefill", label: "Prefill throughput", tone: "var(--violet)" },
-    { key: "ttft", label: "Last TTFT", tone: "var(--cyan)" },
-    { key: "running", label: "Active requests", tone: "var(--cyan)" },
-    { key: "kv", label: "KV cache usage", tone: "var(--amber)", bar: "usage" },
-    { key: "spec", label: "Speculative accept", tone: "var(--emerald)" }
+    { key: "decode", label: "Decode throughput" },
+    { key: "prefill", label: "Prefill throughput" },
+    { key: "ttft", label: "Last TTFT" },
+    { key: "running", label: "Active requests" },
+    { key: "kv", label: "KV cache usage", bar: "usage" },
+    { key: "spec", label: "Speculative accept" }
   ];
 
   var statDefs = [
@@ -640,7 +562,6 @@
     defs.forEach(function (d) {
       var c = document.createElement("div");
       c.className = "card " + (isHero ? "hero-card" : "stat-card");
-      if (d.tone) c.style.setProperty("--tone", d.tone);
       var head = document.createElement("div");
       head.className = "kpi-head";
       var l = document.createElement("div");
