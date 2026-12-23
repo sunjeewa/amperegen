@@ -189,6 +189,23 @@ target_include_directories(amperegen_vision_cpu SYSTEM PRIVATE
 )
 target_compile_options(amperegen_vision_cpu PRIVATE ${AMPEREGEN_CXX_FLAGS})
 
+# Embedded web dashboard: cpp/server/dashboard.html -> <build>/generated/server/dashboard_html.hpp
+# Kept outside if(NOT AMPEREGEN_CPU_ONLY) so CPU-only builds and tests also verify the embed step.
+set(AMPEREGEN_DASHBOARD_HTML "${CMAKE_CURRENT_SOURCE_DIR}/cpp/server/dashboard.html")
+set(AMPEREGEN_DASHBOARD_HEADER "${CMAKE_CURRENT_BINARY_DIR}/generated/server/dashboard_html.hpp")
+add_custom_command(
+    OUTPUT "${AMPEREGEN_DASHBOARD_HEADER}"
+    COMMAND "${CMAKE_COMMAND}"
+        "-DINPUT=${AMPEREGEN_DASHBOARD_HTML}"
+        "-DOUTPUT=${AMPEREGEN_DASHBOARD_HEADER}"
+        -DSYMBOL=kDashboardHtml
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+    DEPENDS "${AMPEREGEN_DASHBOARD_HTML}" "${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_file.cmake"
+    COMMENT "Embedding cpp/server/dashboard.html"
+    VERBATIM
+)
+add_custom_target(amperegen_dashboard_html DEPENDS "${AMPEREGEN_DASHBOARD_HEADER}")
+
 if(NOT AMPEREGEN_CPU_ONLY)
     find_package(CUDAToolkit REQUIRED)
 
@@ -350,6 +367,8 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/scheduler/scheduler.cpp
     )
     target_compile_options(amperegen PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    add_dependencies(amperegen amperegen_dashboard_html)
+    target_include_directories(amperegen PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(amperegen PRIVATE amperegen_core amperegen_tokenizer)
     if(WIN32)
         target_link_libraries(amperegen PRIVATE ws2_32)
@@ -655,6 +674,19 @@ if(AMPEREGEN_BUILD_TESTS)
     target_compile_options(amperegen_vision_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen_vision_cpu_tests PRIVATE amperegen_vision_cpu GTest::gtest_main)
     gtest_discover_tests(amperegen_vision_cpu_tests
+        PROPERTIES LABELS "cpu"
+    )
+
+    # CPU-only checks for the embedded /dashboard web UI (embed header, self-contained HTML, route registered)
+    add_executable(amperegen_dashboard_tests
+        tests/test_dashboard.cpp
+    )
+    add_dependencies(amperegen_dashboard_tests amperegen_dashboard_html)
+    target_include_directories(amperegen_dashboard_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    target_compile_definitions(amperegen_dashboard_tests PRIVATE AMPEREGEN_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(amperegen_dashboard_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_link_libraries(amperegen_dashboard_tests PRIVATE GTest::gtest_main)
+    gtest_discover_tests(amperegen_dashboard_tests
         PROPERTIES LABELS "cpu"
     )
 

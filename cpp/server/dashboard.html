@@ -1,0 +1,1014 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>amperegen dashboard</title>
+<style>
+  :root {
+    --bg: #080c11;
+    --bg-elev: #0d131b;
+    --panel: #111822;
+    --panel-2: #17212e;
+    --border: rgba(148, 174, 208, 0.13);
+    --border-strong: rgba(148, 174, 208, 0.24);
+    --text: #eef3f8;
+    --text-2: #b9c5d4;
+    --muted: #7f8fa3;
+    --cyan: #38bdf8;
+    --emerald: #34d399;
+    --amber: #f59e0b;
+    --coral: #fb7185;
+    --red: #f87171;
+    --violet: #a78bfa;
+    --radius: 12px;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    min-block-size: 100dvb;
+  }
+
+  /* ---------- Sticky Header ---------- */
+  header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg-elev);
+  }
+  .header-inner {
+    max-inline-size: 1480px;
+    margin-inline: auto;
+    padding: 12px 22px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: safe center;
+    gap: 12px 20px;
+  }
+  .brand-text {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    gap: 2px;
+  }
+  .brand-text h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--text);
+    line-height: 1.2;
+  }
+  .header-gpus {
+    font-size: 12px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-inline-size: 54ch;
+  }
+  .header-right {
+    margin-inline-start: auto;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+  }
+  .model-pill {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    max-inline-size: 36ch;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .model-pill.ready { display: inline-flex; }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text);
+  }
+  .dot {
+    inline-size: 8px;
+    block-size: 8px;
+    border-radius: 50%;
+    background: var(--muted);
+    flex: 0 0 auto;
+  }
+  .status.ok { border-color: rgba(52, 211, 153, 0.28); }
+  .status.ok .dot { background: var(--emerald); }
+  .status.down { border-color: rgba(248, 113, 113, 0.42); color: #fecaca; }
+  .status.down .dot { background: var(--red); }
+  .meta {
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* ---------- Main Layout ---------- */
+  main {
+    max-inline-size: 1480px;
+    margin-inline: auto;
+    padding: 18px 22px 36px;
+  }
+  .banner {
+    display: none;
+    margin-block-end: 16px;
+    padding: 10px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(248, 113, 113, 0.45);
+    background: rgba(248, 113, 113, 0.10);
+    color: #fecaca;
+    font-weight: 500;
+  }
+  body.disconnected .banner { display: block; }
+  body.disconnected .live { opacity: 0.58; transition: opacity 0.2s; }
+
+  .sec-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 22px 0 10px;
+  }
+  .sec-head:first-of-type { margin-top: 2px; }
+  .sec-head h2 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.10em;
+    color: var(--muted);
+  }
+  .sec-head .hint {
+    font-size: 12px;
+    color: var(--muted);
+  }
+
+  .grid { display: grid; gap: 12px; }
+  .hero-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stats-grid { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+  .detail-grid { grid-template-columns: 2fr 1fr; align-items: start; }
+
+  /* ---------- Cards ---------- */
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    min-inline-size: 0;
+    transition: border-color 0.15s ease;
+  }
+  .card:hover { border-color: var(--border-strong); }
+
+  .hero-card {
+    padding: 15px 16px;
+    display: grid;
+    grid-template-rows: auto auto 1fr;
+    gap: 4px;
+  }
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .label {
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chip {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-2);
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 1px 6px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .hero-card .value {
+    font-size: clamp(24px, 2.2vw, 31px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.15;
+    margin-block-start: 4px;
+  }
+  .hero-card .value small,
+  .stat-card .value small {
+    font-size: 13px;
+    color: var(--muted);
+    font-weight: 500;
+    margin-inline-start: 5px;
+    letter-spacing: 0;
+  }
+  .sub {
+    color: var(--muted);
+    font-size: 12px;
+    margin-block-start: 4px;
+    font-variant-numeric: tabular-nums;
+    min-block-size: 1.2em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .bar {
+    block-size: 6px;
+    border-radius: 999px;
+    background: var(--panel-2);
+    margin-block-start: 10px;
+    overflow: hidden;
+  }
+  .bar > i {
+    display: block;
+    block-size: 100%;
+    inline-size: 0;
+    border-radius: 999px;
+    background: var(--cyan);
+    transition: inline-size 0.3s ease, background-color 0.25s ease;
+  }
+
+  .stat-card {
+    display: grid;
+    grid-template-rows: auto auto 1fr;
+    gap: 2px;
+  }
+  .stat-card .value {
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: -0.015em;
+    font-variant-numeric: tabular-nums;
+    line-height: 1.2;
+    margin-block-start: 2px;
+  }
+
+  /* ---------- Charts ---------- */
+  .chart-card { padding: 14px 16px 12px; }
+  .chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 6px 12px;
+    margin-block-end: 8px;
+  }
+  .chart-head .title {
+    font-size: 13px;
+    font-weight: 650;
+    color: var(--text);
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 12px;
+    font-size: 12px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
+  }
+  .legend span::before {
+    content: "";
+    display: inline-block;
+    inline-size: 10px;
+    block-size: 3px;
+    border-radius: 2px;
+    margin-inline-end: 6px;
+    vertical-align: middle;
+    background: var(--c, var(--cyan));
+  }
+  canvas {
+    display: block;
+    inline-size: 100%;
+    block-size: 196px;
+  }
+
+  /* ---------- Bottom Server & Hardware Specs ---------- */
+  .spec-list {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px 18px;
+  }
+  .spec-item {
+    min-inline-size: 0;
+    padding-block: 4px;
+    border-bottom: 1px solid rgba(148, 174, 208, 0.08);
+  }
+  .spec-item.wide { grid-column: 1 / -1; border-bottom: 0; padding-block-end: 0; }
+  .spec-item .k {
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+  }
+  .spec-item .v {
+    margin-block-start: 2px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    overflow-wrap: anywhere;
+  }
+  .spec-item.wide .v {
+    font-family: var(--mono);
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-2);
+  }
+
+  .gpu-stack {
+    display: grid;
+    gap: 10px;
+  }
+  .gpu-card .gpu-title {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-block-end: 10px;
+  }
+  .gpu-card .name {
+    font-weight: 650;
+    font-size: 14px;
+    overflow-wrap: anywhere;
+  }
+  .gpu-kv {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px 14px;
+    font-size: 11px;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .gpu-kv b {
+    display: block;
+    margin-block-start: 2px;
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 650;
+    text-transform: none;
+    letter-spacing: 0;
+    font-variant-numeric: tabular-nums;
+  }
+
+  footer {
+    color: var(--muted);
+    font-size: 12px;
+    margin-block-start: 24px;
+    padding-block-start: 14px;
+    border-top: 1px solid var(--border);
+  }
+  footer code {
+    font-family: var(--mono);
+    font-size: 11px;
+    background: var(--panel-2);
+    padding: 2px 6px;
+    border-radius: 5px;
+    color: var(--text-2);
+  }
+
+  @media (max-width: 960px) {
+    .detail-grid { grid-template-columns: 1fr; }
+    .charts { grid-template-columns: 1fr; }
+  }
+  @media (max-width: 600px) {
+    .header-inner { padding: 10px 14px; }
+    main { padding: 14px 14px 28px; }
+    .hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .header-gpus { max-inline-size: 36ch; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="header-inner">
+    <div class="brand-text">
+      <h1>amperegen</h1>
+      <div class="header-gpus" id="header-gpus">Detecting GPU...</div>
+    </div>
+    <div class="header-right">
+      <div class="model-pill" id="model-pill"></div>
+      <div class="status" id="status"><span class="dot"></span><span id="status-text">Connecting...</span></div>
+      <div class="meta" id="last-update">waiting for first sample</div>
+    </div>
+  </div>
+</header>
+
+<main>
+  <div class="banner" id="banner">Disconnected from the server. Retrying every second...</div>
+
+  <div class="sec-head">
+    <h2>Telemetry</h2>
+    <span class="hint">1s polling</span>
+  </div>
+  <div class="grid hero-grid live" id="hero-tiles"></div>
+
+  <div class="sec-head">
+    <h2>Throughput &amp; Utilization (Last 5 Minutes)</h2>
+    <span class="hint">solid: counter delta rate · dashed: last reported</span>
+  </div>
+  <div class="grid charts live">
+    <div class="card chart-card">
+      <div class="chart-head"><span class="title">Decode throughput</span><span class="legend" id="lg-decode"></span></div>
+      <canvas id="ch-decode"></canvas>
+    </div>
+    <div class="card chart-card">
+      <div class="chart-head"><span class="title">Prefill throughput</span><span class="legend" id="lg-prefill"></span></div>
+      <canvas id="ch-prefill"></canvas>
+    </div>
+    <div class="card chart-card">
+      <div class="chart-head"><span class="title">Active &amp; queued requests</span><span class="legend" id="lg-reqs"></span></div>
+      <canvas id="ch-reqs"></canvas>
+    </div>
+    <div class="card chart-card">
+      <div class="chart-head"><span class="title">KV cache usage</span><span class="legend" id="lg-kv"></span></div>
+      <canvas id="ch-kv"></canvas>
+    </div>
+  </div>
+
+  <div class="sec-head">
+    <h2>Cache, Memory &amp; Totals</h2>
+  </div>
+  <div class="grid stats-grid live" id="stat-tiles"></div>
+
+  <div class="sec-head">
+    <h2>Model &amp; Server Configuration</h2>
+  </div>
+  <div class="grid detail-grid">
+    <div class="card">
+      <div class="spec-list" id="info"></div>
+    </div>
+    <div class="gpu-stack" id="gpus"></div>
+  </div>
+
+  <footer>
+    Polls <code>/metrics</code> and <code>/get_server_info</code> every second. Solid lines show rates from token counter
+    deltas; dashed lines show the engine's last reported throughput. History stays in this browser tab only.
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var POLL_MS = 1000;
+  var WINDOW_MS = 5 * 60 * 1000;
+  var API_BASE = window.location.pathname.replace(/\/dashboard\/?$/, "");
+  var history = [];          // {t, decodeRate, prefillRate, decodeGauge, prefillGauge, running, waiting, kvPct}
+  var prev = null;           // previous counters for delta rates
+  var lastOk = 0;
+  var lastInfoSig = null;
+
+  // ---------- helpers ----------
+  function $(id) { return document.getElementById(id); }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function fmtInt(v) { return isNum(v) ? Math.round(v).toLocaleString() : "-"; }
+  function fmtNum(v, d) {
+    if (!isNum(v)) return "-";
+    if (Math.abs(v) >= 10000) return Math.round(v).toLocaleString();
+    return v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+  function fmtCompact(v) {
+    if (!isNum(v)) return "-";
+    var a = Math.abs(v);
+    if (a >= 1e9) return (v / 1e9).toFixed(2) + "B";
+    if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (a >= 1e4) return (v / 1e3).toFixed(1) + "K";
+    return Math.round(v).toLocaleString();
+  }
+  function fmtPct(ratio) { return isNum(ratio) ? (ratio * 100).toFixed(1) : "-"; }
+  function str(v) { return (v === undefined || v === null || v === "") ? "-" : String(v); }
+
+  // Prometheus text parser: name{label="v",...} value [timestamp]
+  function parseProm(text) {
+    var out = {};
+    var lines = text.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#") continue;
+      var m = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([^\s]+)/.exec(line);
+      if (!m) continue;
+      var v = Number(m[3]);
+      if (m[3] === "+Inf") v = Infinity; else if (m[3] === "-Inf") v = -Infinity;
+      if (out[m[1]] === undefined) out[m[1]] = v;
+    }
+    return out;
+  }
+
+  function fetchWithTimeout(url, ms) {
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, ms);
+    return fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+      clearTimeout(timer);
+      if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
+      return r;
+    }, function (e) { clearTimeout(timer); throw e; });
+  }
+
+  // ---------- Tile builders (textContent only, safe against HTML injection) ----------
+  var heroDefs = [
+    { key: "decode", label: "Decode throughput" },
+    { key: "prefill", label: "Prefill throughput" },
+    { key: "ttft", label: "Last TTFT" },
+    { key: "running", label: "Active requests" },
+    { key: "kv", label: "KV cache usage", bar: "usage" },
+    { key: "spec", label: "Speculative accept" }
+  ];
+
+  var statDefs = [
+    { key: "prefix", label: "Prefix cache hit ratio", bar: "good" },
+    { key: "weights", label: "Weight memory" },
+    { key: "kvmem", label: "KV cache memory" },
+    { key: "reqs", label: "Requests completed" },
+    { key: "prompttok", label: "Prompt tokens" },
+    { key: "gentok", label: "Generated tokens" }
+  ];
+
+  var tiles = {};
+
+  function buildTileGroup(containerId, defs, isHero) {
+    var box = $(containerId);
+    defs.forEach(function (d) {
+      var c = document.createElement("div");
+      c.className = "card " + (isHero ? "hero-card" : "stat-card");
+      var head = document.createElement("div");
+      head.className = "kpi-head";
+      var l = document.createElement("div");
+      l.className = "label";
+      l.textContent = d.label;
+      head.appendChild(l);
+      var chip = document.createElement("span");
+      chip.className = "chip";
+      chip.style.display = "none";
+      head.appendChild(chip);
+
+      var v = document.createElement("div");
+      v.className = "value";
+      v.textContent = "-";
+
+      var s = document.createElement("div");
+      s.className = "sub";
+
+      c.appendChild(head);
+      c.appendChild(v);
+      c.appendChild(s);
+
+      var bar = null;
+      if (d.bar) {
+        var bwrap = document.createElement("div");
+        bwrap.className = "bar";
+        bar = document.createElement("i");
+        bwrap.appendChild(bar);
+        c.appendChild(bwrap);
+      }
+      box.appendChild(c);
+      tiles[d.key] = { value: v, sub: s, chip: chip, bar: bar, barMode: d.bar || null };
+    });
+  }
+
+  buildTileGroup("hero-tiles", heroDefs, true);
+  buildTileGroup("stat-tiles", statDefs, false);
+
+  function setTile(key, value, unit, sub, ratio, chipText) {
+    var t = tiles[key];
+    if (!t) return;
+    t.value.textContent = "";
+    t.value.appendChild(document.createTextNode(value));
+    if (unit) {
+      var sm = document.createElement("small");
+      sm.textContent = unit;
+      t.value.appendChild(sm);
+    }
+    t.sub.textContent = sub || "";
+    if (chipText) {
+      t.chip.textContent = chipText;
+      t.chip.style.display = "";
+    } else {
+      t.chip.style.display = "none";
+    }
+    if (t.bar) {
+      var r = isNum(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+      t.bar.style.inlineSize = (r * 100).toFixed(1) + "%";
+      if (t.barMode === "good") {
+        t.bar.style.background = r >= 0.5 ? "var(--emerald)" : "var(--cyan)";
+      } else {
+        t.bar.style.background = r > 0.9 ? "var(--red)" : (r > 0.75 ? "var(--amber)" : "var(--cyan)");
+      }
+    }
+  }
+
+  // ---------- Static Server & GPU info (re-renders only on change) ----------
+  function infoSignature(info) {
+    return JSON.stringify([
+      info.model_family, info.served_model_name, info.weight_backend, info.weight_quant,
+      info.speculative_algorithm, info.speculative_num_draft_tokens, info.context_length,
+      info.max_running_requests, info.vision, info.model_path, info.gpus
+    ]);
+  }
+
+  function renderInfo(info) {
+    var sig = infoSignature(info);
+    if (sig === lastInfoSig) return;
+    lastInfoSig = sig;
+
+    var gpus = Array.isArray(info.gpus) ? info.gpus : [];
+    var headerGpus = $("header-gpus");
+    if (gpus.length) {
+      var names = gpus.map(function (g) {
+        var nm = str(g.name);
+        if (isNum(g.total_vram_gb)) nm += " (" + fmtNum(g.total_vram_gb, 0) + " GB)";
+        return nm;
+      });
+      headerGpus.textContent = names.join(" · ");
+      headerGpus.title = names.join(" · ");
+    } else {
+      headerGpus.textContent = "No GPU reported";
+    }
+
+    var pill = $("model-pill");
+    if (info.served_model_name) {
+      pill.textContent = String(info.served_model_name);
+      pill.title = String(info.served_model_name);
+      pill.classList.add("ready");
+    } else {
+      pill.classList.remove("ready");
+    }
+
+    var spec = str(info.speculative_algorithm);
+    if (spec !== "NONE" && spec !== "-" && isNum(info.speculative_num_draft_tokens) && info.speculative_num_draft_tokens > 0) {
+      spec += " (b=" + info.speculative_num_draft_tokens + ")";
+    }
+
+    var rows = [
+      ["Served name", str(info.served_model_name), false],
+      ["Model family", str(info.model_family), false],
+      ["Quantization", str(info.weight_quant), false],
+      ["Weight backend", str(info.weight_backend), false],
+      ["Speculative decoding", spec, false],
+      ["Context length", isNum(info.context_length) ? fmtInt(info.context_length) + " tok" : "-", false],
+      ["Max running requests", fmtInt(info.max_running_requests), false],
+      ["Vision", info.vision === true ? "enabled" : (info.vision === false ? "off" : "-"), false],
+      ["Model path", str(info.model_path), true]
+    ];
+
+    var box = $("info");
+    box.textContent = "";
+    rows.forEach(function (r) {
+      var item = document.createElement("div");
+      item.className = "spec-item" + (r[2] ? " wide" : "");
+      var k = document.createElement("div"); k.className = "k"; k.textContent = r[0];
+      var v = document.createElement("div"); v.className = "v"; v.textContent = r[1];
+      item.appendChild(k); item.appendChild(v);
+      box.appendChild(item);
+    });
+
+    renderGpus(gpus);
+  }
+
+  function renderGpus(gpus) {
+    var box = $("gpus");
+    box.textContent = "";
+    if (!gpus.length) {
+      var empty = document.createElement("div");
+      empty.className = "card";
+      empty.textContent = "No GPU information reported.";
+      box.appendChild(empty);
+      return;
+    }
+    gpus.forEach(function (g) {
+      var c = document.createElement("div");
+      c.className = "card gpu-card";
+      var top = document.createElement("div");
+      top.className = "gpu-title";
+      var n = document.createElement("div");
+      n.className = "name";
+      n.textContent = str(g.name);
+      var idx = document.createElement("span");
+      idx.className = "chip";
+      idx.textContent = isNum(g.index) ? "GPU " + g.index : "GPU";
+      top.appendChild(n);
+      top.appendChild(idx);
+      c.appendChild(top);
+
+      var kv = document.createElement("div");
+      kv.className = "gpu-kv";
+      var items = [
+        ["Arch", str(g.arch)],
+        ["SMs", fmtInt(g.sm_count)],
+        ["VRAM", isNum(g.total_vram_gb) ? fmtNum(g.total_vram_gb, 1) + " GB" : "-"],
+        ["Bandwidth", isNum(g.mem_bandwidth_gbs) && g.mem_bandwidth_gbs > 0 ? fmtInt(g.mem_bandwidth_gbs) + " GB/s" : "-"]
+      ];
+      items.forEach(function (it) {
+        var s = document.createElement("span");
+        s.textContent = it[0];
+        var b = document.createElement("b");
+        b.textContent = it[1];
+        s.appendChild(b);
+        kv.appendChild(s);
+      });
+      c.appendChild(kv);
+      box.appendChild(c);
+    });
+  }
+
+  function renderTiles(m, info, sample) {
+    var st = (info && Array.isArray(info.internal_states) && info.internal_states[0]) || {};
+    var mem = st.memory_usage || {};
+
+    setTile("decode", fmtNum(m.amperegen_gen_throughput_toks_per_sec, 1), "tok/s",
+            "now " + fmtNum(sample.decodeRate, 1) + " tok/s");
+    setTile("prefill", fmtNum(m.amperegen_prefill_throughput_toks_per_sec, 0), "tok/s",
+            "now " + fmtNum(sample.prefillRate, 0) + " tok/s");
+
+    var ttft = m.amperegen_ttft_seconds_last;
+    if (isNum(ttft) && ttft > 0 && ttft < 1) {
+      setTile("ttft", fmtNum(ttft * 1000, 0), "ms", "time to first token");
+    } else {
+      setTile("ttft", isNum(ttft) ? fmtNum(ttft, 2) : "-", isNum(ttft) ? "s" : "", "time to first token");
+    }
+
+    var run = m.amperegen_running_requests;
+    var wait = m.amperegen_waiting_requests;
+    var maxReq = isNum(info && info.max_running_requests) ? "/ " + fmtInt(info.max_running_requests) : "";
+    setTile("running", fmtInt(run), maxReq, "waiting " + fmtInt(wait), null,
+            isNum(wait) && wait > 0 ? fmtInt(wait) + " queued" : null);
+
+    var kv = m.amperegen_kv_cache_usage_ratio;
+    var capSub = isNum(mem.token_capacity) ? "capacity " + fmtCompact(mem.token_capacity) + " tok" : "";
+    setTile("kv", fmtPct(kv), "%", capSub, kv);
+
+    var specTag = null;
+    if (info && info.speculative_algorithm && info.speculative_algorithm !== "NONE") {
+      specTag = String(info.speculative_algorithm);
+      if (isNum(info.speculative_num_draft_tokens) && info.speculative_num_draft_tokens > 0) {
+        specTag += " b=" + info.speculative_num_draft_tokens;
+      }
+    }
+    setTile("spec", fmtNum(m.amperegen_spec_accept_length, 2), "tok/step",
+            "accept rate " + fmtPct(m.amperegen_spec_accept_rate) + "%", null, specTag);
+
+    var pc = m.amperegen_prefix_cache_hit_ratio;
+    setTile("prefix", fmtPct(pc), "%",
+            fmtInt(m.amperegen_prefix_cache_hits_total) + " hits · " + fmtInt(m.amperegen_prefix_cache_checkpoints) + " ckpts",
+            pc);
+    setTile("weights", fmtNum(mem.weight, 2), isNum(mem.weight) ? "GB" : "",
+            info && info.weight_quant ? String(info.weight_quant) : "");
+    setTile("kvmem", fmtNum(mem.kvcache, 2), isNum(mem.kvcache) ? "GB" : "",
+            isNum(mem.token_capacity) ? fmtCompact(mem.token_capacity) + " tok pool" : "");
+    setTile("reqs", fmtCompact(m.amperegen_requests_completed_total), "", "total finished");
+    setTile("prompttok", fmtCompact(m.amperegen_prompt_tokens_total), "",
+            "cached " + fmtCompact(m.amperegen_cached_tokens_total));
+    setTile("gentok", fmtCompact(m.amperegen_generation_tokens_total), "", "total output");
+  }
+
+  // ---------- Charts ----------
+  var css = getComputedStyle(document.documentElement);
+  function col(name) { return css.getPropertyValue(name).trim(); }
+
+  function drawChart(canvasId, legendId, series, opts) {
+    var cv = $(canvasId);
+    var dpr = window.devicePixelRatio || 1;
+    var w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    }
+    var ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    var padL = 50, padR = 10, padT = 10, padB = 24;
+    var pw = w - padL - padR, ph = h - padT - padB;
+    var now = Date.now();
+    var t0 = now - WINDOW_MS;
+
+    var ymax = opts.ymax || 0;
+    if (!opts.ymax) {
+      history.forEach(function (s) {
+        series.forEach(function (se) { var v = s[se.key]; if (isNum(v) && v > ymax) ymax = v; });
+      });
+      ymax = ymax <= 0 ? 1 : ymax * 1.15;
+      var mag = Math.pow(10, Math.floor(Math.log10(ymax)));
+      ymax = Math.ceil(ymax / mag * 2) / 2 * mag;
+    }
+
+    ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif";
+    ctx.lineWidth = 1;
+    for (var i = 0; i <= 4; i++) {
+      var y = padT + ph - (ph * i / 4);
+      ctx.strokeStyle = i === 0 ? "rgba(148,174,208,0.14)" : "rgba(148,174,208,0.07)";
+      ctx.setLineDash(i === 0 ? [] : [3, 4]);
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = col("--muted");
+      ctx.textAlign = "right";
+      ctx.textBaseline = "middle";
+      ctx.fillText(opts.fmtY(ymax * i / 4), padL - 8, y);
+    }
+    ctx.textBaseline = "top";
+    for (var k = 0; k <= 5; k++) {
+      var x = padL + pw * k / 5;
+      var mins = Math.round(5 - 5 * k / 5);
+      ctx.fillStyle = col("--muted");
+      ctx.textAlign = k === 0 ? "left" : (k === 5 ? "right" : "center");
+      ctx.fillText(mins === 0 ? "now" : "-" + mins + "m", x, padT + ph + 7);
+    }
+
+    function px(t) { return padL + pw * (t - t0) / WINDOW_MS; }
+    function py(v) { return padT + ph - ph * Math.max(0, Math.min(ymax, v)) / ymax; }
+
+    series.forEach(function (se) {
+      var segments = [];
+      var seg = [];
+      var lastT = null;
+      history.forEach(function (s) {
+        var v = s[se.key];
+        if (s.gap || !isNum(v) || s.t < t0) {
+          if (seg.length) { segments.push(seg); seg = []; }
+          lastT = null;
+          return;
+        }
+        if (lastT !== null && s.t - lastT > POLL_MS * 3) {
+          if (seg.length) { segments.push(seg); seg = []; }
+        }
+        seg.push({ x: px(s.t), y: py(v) });
+        lastT = s.t;
+      });
+      if (seg.length) segments.push(seg);
+
+      segments.forEach(function (pts) {
+        if (pts.length === 1) {
+          ctx.fillStyle = se.color;
+          ctx.beginPath();
+          ctx.arc(pts[0].x, pts[0].y, 2.2, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+        if (se.fillTop) {
+          var grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
+          grad.addColorStop(0, se.fillTop);
+          grad.addColorStop(1, "rgba(0,0,0,0)");
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (var p = 1; p < pts.length; p++) ctx.lineTo(pts[p].x, pts[p].y);
+          ctx.lineTo(pts[pts.length - 1].x, padT + ph);
+          ctx.lineTo(pts[0].x, padT + ph);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+        }
+        ctx.strokeStyle = se.color;
+        ctx.lineWidth = se.width || 2;
+        ctx.lineJoin = "round";
+        ctx.lineCap = "round";
+        ctx.setLineDash(se.dash || []);
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (var q = 1; q < pts.length; q++) ctx.lineTo(pts[q].x, pts[q].y);
+        ctx.stroke();
+      });
+    });
+    ctx.setLineDash([]);
+
+    var lg = $(legendId);
+    lg.textContent = "";
+    var last = null;
+    for (var j = history.length - 1; j >= 0; j--) { if (!history[j].gap) { last = history[j]; break; } }
+    series.forEach(function (se) {
+      var sp = document.createElement("span");
+      sp.style.setProperty("--c", se.color);
+      sp.textContent = se.label + (last ? ": " + opts.fmtY(last[se.key]) : "");
+      lg.appendChild(sp);
+    });
+  }
+
+  function drawAll() {
+    var cyan = col("--cyan"), emerald = col("--emerald"), amber = col("--amber"), violet = col("--violet");
+    var tokY = function (v) { return isNum(v) ? (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + "K" : (v >= 100 ? v.toFixed(0) : v.toFixed(1))) : "-"; };
+    drawChart("ch-decode", "lg-decode", [
+      { key: "decodeRate", label: "counter rate", color: emerald, fillTop: "rgba(52, 211, 153, 0.22)" },
+      { key: "decodeGauge", label: "last reported", color: cyan, dash: [5, 4], width: 1.5 }
+    ], { fmtY: tokY });
+    drawChart("ch-prefill", "lg-prefill", [
+      { key: "prefillRate", label: "counter rate", color: violet, fillTop: "rgba(167, 139, 250, 0.22)" },
+      { key: "prefillGauge", label: "last reported", color: cyan, dash: [5, 4], width: 1.5 }
+    ], { fmtY: tokY });
+    drawChart("ch-reqs", "lg-reqs", [
+      { key: "running", label: "running", color: cyan, fillTop: "rgba(56, 189, 248, 0.18)" },
+      { key: "waiting", label: "waiting", color: amber, width: 1.8 }
+    ], { fmtY: function (v) { return isNum(v) ? (Math.round(v * 10) / 10).toString() : "-"; } });
+    drawChart("ch-kv", "lg-kv", [
+      { key: "kvPct", label: "used", color: amber, fillTop: "rgba(245, 158, 11, 0.22)" }
+    ], { ymax: 100, fmtY: function (v) { return isNum(v) ? v.toFixed(0) + "%" : "-"; } });
+  }
+
+  // ---------- Status ----------
+  function setStatus(cls, text) {
+    var s = $("status");
+    s.className = "status" + (cls ? " " + cls : "");
+    $("status-text").textContent = text;
+  }
+  function markDisconnected() {
+    document.body.classList.add("disconnected");
+    setStatus("down", "Disconnected");
+    if (lastOk) $("last-update").textContent = "last sample " + new Date(lastOk).toLocaleTimeString();
+  }
+
+  // ---------- Polling ----------
+  var inFlight = false;
+  function poll() {
+    if (inFlight) return;
+    inFlight = true;
+    var t = Date.now();
+    Promise.all([
+      fetchWithTimeout(API_BASE + "/metrics", 4000).then(function (r) { return r.text(); }),
+      fetchWithTimeout(API_BASE + "/get_server_info", 4000).then(function (r) { return r.json(); })
+    ]).then(function (res) {
+      var m = parseProm(res[0]);
+      var info = res[1] || {};
+      lastOk = t;
+      document.body.classList.remove("disconnected");
+      setStatus("ok", "Connected");
+      $("last-update").textContent = "updated " + new Date(t).toLocaleTimeString();
+
+      renderInfo(info);
+
+      var gen = m.amperegen_generation_tokens_total, prompt = m.amperegen_prompt_tokens_total;
+      var decodeRate = null, prefillRate = null;
+      if (prev && t > prev.t) {
+        var dt = (t - prev.t) / 1000;
+        if (isNum(gen) && isNum(prev.gen)) decodeRate = Math.max(0, gen - prev.gen) / dt;
+        if (isNum(prompt) && isNum(prev.prompt)) prefillRate = Math.max(0, prompt - prev.prompt) / dt;
+      }
+      prev = { t: t, gen: gen, prompt: prompt };
+
+      var sample = {
+        t: t,
+        decodeRate: decodeRate,
+        prefillRate: prefillRate,
+        decodeGauge: m.amperegen_gen_throughput_toks_per_sec,
+        prefillGauge: m.amperegen_prefill_throughput_toks_per_sec,
+        running: m.amperegen_running_requests,
+        waiting: m.amperegen_waiting_requests,
+        kvPct: isNum(m.amperegen_kv_cache_usage_ratio) ? m.amperegen_kv_cache_usage_ratio * 100 : null
+      };
+      history.push(sample);
+      while (history.length && history[0].t < t - WINDOW_MS - 5000) history.shift();
+
+      renderTiles(m, info, sample);
+      drawAll();
+    }).catch(function () {
+      if (!history.length || !history[history.length - 1].gap) history.push({ t: t, gap: true });
+      prev = null;
+      markDisconnected();
+      drawAll();
+    }).then(function () {
+      inFlight = false;
+      setTimeout(poll, POLL_MS);
+    });
+  }
+
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(drawAll, 100);
+  });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) drawAll(); });
+
+  drawAll();
+  poll();
+})();
+</script>
+</body>
+</html>

@@ -1,4 +1,5 @@
 #include "server/http_server.hpp"
+#include "server/dashboard_html.hpp"  // generated from cpp/server/dashboard.html
 #include "server/inkling2_parser.hpp"
 #include "server/json_lite.hpp"
 #include "server/muse_glimmer_parser.hpp"
@@ -352,6 +353,8 @@ void HttpServer::handle_client(SocketFd fd) {
         handle_metrics(fd);
     } else if (method == "GET" && (path == "/get_server_info" || path == "/server_info")) {
         handle_server_info(fd);
+    } else if (method == "GET" && (path == "/dashboard" || path == "/dashboard/")) {
+        handle_dashboard(fd);
     } else if (method == "POST" && path == "/v1/completions") {
         handle_completions(fd, body, false);
     } else if (method == "POST" && path == "/v1/chat/completions") {
@@ -476,6 +479,10 @@ void HttpServer::handle_metrics(SocketFd fd) {
         << "# TYPE sglang:e2e_request_latency_seconds_count counter\n"
         << "sglang:e2e_request_latency_seconds_count" << lbl << " " << reqs_tot << "\n";
     send_response(fd, 200, "OK", "text/plain; version=0.0.4", oss.str());
+}
+
+void HttpServer::handle_dashboard(SocketFd fd) {
+    send_response(fd, 200, "OK", "text/html; charset=utf-8", kDashboardHtml);
 }
 
 void HttpServer::handle_server_info(SocketFd fd) {

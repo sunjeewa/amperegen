@@ -60,6 +60,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
   -d '{"model":"Qwen4-35B-A3B-NVFP4","messages":[{"role":"user","content":"Hello!"}],"stream":true}'
 ```
 
+**4. Watch** the built-in live dashboard at [http://127.0.0.1:8000/dashboard](http://127.0.0.1:8000/dashboard). It is a single self-contained page embedded in the binary (no extra files, no internet access needed) that polls `/metrics` and `/get_server_info` once per second. It shows the model, quantization, speculative decoding setup and GPUs, live tiles for running/waiting requests, prefill and decode throughput, TTFT, KV cache usage, prefix cache hit ratio, speculative acceptance, memory and token totals, plus rolling 5-minute charts. Decode and prefill chart rates are computed from token counter deltas. If the server stops, the page shows *Disconnected* and keeps retrying. The dashboard has no authentication, the same as `/metrics`, so keep it on a trusted network or behind an authenticating reverse proxy.
+
 See [INSTALL.md](INSTALL.md) for source builds (Linux, Fedora 44, Windows/RTX Spark), per-GPU recipes (3090, 4090, 5090, CMP 170HX, A100/PRO 6000), systemd units, and coding agent setup.
 
 ## Supported Models
