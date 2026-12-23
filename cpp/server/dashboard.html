@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>amperegen dashboard</title>
+<style>
+  :root {
+    --bg: #0b0f14;
+    --panel: #121821;
+    --panel-2: #18202b;
+    --border: #243040;
+    --text: #e6edf3;
+    --muted: #8b98a8;
+    --accent: #4cc9f0;
+    --green: #3fb950;
+    --amber: #d29922;
+    --red: #f85149;
+    --purple: #bc8cff;
+    --orange: #f0883e;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px;
+    padding: 14px 20px; border-bottom: 1px solid var(--border);
+    background: linear-gradient(180deg, #10161f, #0b0f14);
+    position: sticky; top: 0; z-index: 5;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand h1 { font-size: 18px; margin: 0; letter-spacing: .2px; }
+  .brand .ver { color: var(--muted); font-size: 12px; }
+  .status { display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px; border-radius: 999px;
+            border: 1px solid var(--border); background: var(--panel); font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .status.ok .dot { background: var(--green); box-shadow: 0 0 8px rgba(63,185,80,.7); }
+  .status.down .dot { background: var(--red); box-shadow: 0 0 8px rgba(248,81,73,.7); }
+  .status.stale .dot { background: var(--amber); }
+  .spacer { flex: 1; }
+  .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  main { padding: 16px 20px 32px; max-width: 1500px; margin: 0 auto; }
+  .banner { display: none; margin: 0 0 14px; padding: 10px 14px; border-radius: 8px;
+            border: 1px solid rgba(248,81,73,.5); background: rgba(248,81,73,.1); color: #ffb3ae; }
+  body.disconnected .banner { display: block; }
+  body.disconnected .live { opacity: .55; }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted);
+       margin: 18px 0 8px; font-weight: 600; }
+  .grid { display: grid; gap: 12px; }
+  .info { grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); }
+  .gpus { grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); }
+  .tiles { grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); }
+  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; min-width: 0; }
+  .card .label { color: var(--muted); font-size: 12px; margin-bottom: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .card .value { font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+  .tile .value { font-size: 26px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+  .tile .value small { font-size: 13px; color: var(--muted); font-weight: 500; margin-left: 4px; }
+  .tile .sub { color: var(--muted); font-size: 12px; margin-top: 3px; font-variant-numeric: tabular-nums; min-height: 1.2em; }
+  .bar { height: 5px; border-radius: 3px; background: var(--panel-2); margin-top: 8px; overflow: hidden; }
+  .bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
+  .gpu .name { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+  .gpu .kv { display: grid; grid-template-columns: repeat(4, auto); gap: 4px 14px; margin-top: 8px; font-size: 12px; color: var(--muted); }
+  .gpu .kv b { display: block; color: var(--text); font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+  .chart-head .title { font-weight: 600; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .legend span::before { content: ""; display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 5px;
+                         vertical-align: middle; background: var(--c, var(--accent)); }
+  canvas { display: block; width: 100%; height: 190px; }
+  footer { color: var(--muted); font-size: 12px; margin-top: 22px; }
+  footer code { background: var(--panel-2); padding: 1px 5px; border-radius: 4px; }
+  @media (max-width: 820px) {
+    .charts { grid-template-columns: 1fr; }
+    main { padding: 12px 12px 28px; }
+    header { padding: 12px; }
+    .tile .value { font-size: 22px; }
+  }
+  @media (max-width: 420px) {
+    .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .info { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .gpu .kv { grid-template-columns: repeat(2, auto); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><h1>amperegen</h1><span class="ver" id="engine-version"></span></div>
+  <div class="status" id="status"><span class="dot"></span><span id="status-text">Connecting…</span></div>
+  <div class="spacer"></div>
+  <div class="meta" id="last-update">waiting for first sample</div>
+</header>
+<main>
+  <div class="banner" id="banner">Disconnected from the server. Retrying every second…</div>
+
+  <h2>Server</h2>
+  <div class="grid info" id="info"></div>
+
+  <h2>GPUs</h2>
+  <div class="grid gpus" id="gpus"></div>
+
+  <h2>Live</h2>
+  <div class="grid tiles live" id="tiles"></div>
+
+  <h2>History (last 5 minutes)</h2>
+  <div class="grid charts live">
+    <div class="card">
+      <div class="chart-head"><span class="title">Decode throughput</span><span class="legend" id="lg-decode"></span></div>
+      <canvas id="ch-decode"></canvas>
+    </div>
+    <div class="card">
+      <div class="chart-head"><span class="title">Prefill throughput</span><span class="legend" id="lg-prefill"></span></div>
+      <canvas id="ch-prefill"></canvas>
+    </div>
+    <div class="card">
+      <div class="chart-head"><span class="title">Requests</span><span class="legend" id="lg-reqs"></span></div>
+      <canvas id="ch-reqs"></canvas>
+    </div>
+    <div class="card">
+      <div class="chart-head"><span class="title">KV cache usage</span><span class="legend" id="lg-kv"></span></div>
+      <canvas id="ch-kv"></canvas>
+    </div>
+  </div>
+
+  <footer>
+    Polls <code>/metrics</code> and <code>/get_server_info</code> every second. Solid lines are rates computed from
+    token counter deltas; dashed lines are the engine's last reported throughput. History is kept in this browser tab only.
+  </footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var POLL_MS = 1000;
+  var WINDOW_MS = 5 * 60 * 1000;
+  var history = [];          // {t, decodeRate, prefillRate, decodeGauge, prefillGauge, running, waiting, kv}
+  var prev = null;           // previous counters for delta rates
+  var failures = 0;
+  var lastOk = 0;
+  var infoLoaded = false;
+
+  // ---------- helpers ----------
+  function $(id) { return document.getElementById(id); }
+  function isNum(v) { return typeof v === "number" && isFinite(v); }
+  function fmtInt(v) { return isNum(v) ? Math.round(v).toLocaleString() : "–"; }
+  function fmtNum(v, d) {
+    if (!isNum(v)) return "–";
+    if (Math.abs(v) >= 10000) return Math.round(v).toLocaleString();
+    return v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+  }
+  function fmtCompact(v) {
+    if (!isNum(v)) return "–";
+    var a = Math.abs(v);
+    if (a >= 1e9) return (v / 1e9).toFixed(2) + "B";
+    if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
+    if (a >= 1e4) return (v / 1e3).toFixed(1) + "K";
+    return Math.round(v).toLocaleString();
+  }
+  function fmtPct(ratio) { return isNum(ratio) ? (ratio * 100).toFixed(1) : "–"; }
+  function str(v) { return (v === undefined || v === null || v === "") ? "–" : String(v); }
+
+  // Prometheus text parser: name{label="v",...} value [timestamp]
+  function parseProm(text) {
+    var out = {};
+    var lines = text.split("\n");
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (!line || line.charAt(0) === "#") continue;
+      var m = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([^\s]+)/.exec(line);
+      if (!m) continue;
+      var v = Number(m[3]);
+      if (m[3] === "+Inf") v = Infinity; else if (m[3] === "-Inf") v = -Infinity;
+      if (out[m[1]] === undefined) out[m[1]] = v;
+    }
+    return out;
+  }
+
+  function fetchWithTimeout(url, ms) {
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, ms);
+    return fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
+      clearTimeout(timer);
+      if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
+      return r;
+    }, function (e) { clearTimeout(timer); throw e; });
+  }
+
+  // ---------- DOM builders (textContent only, so server strings are never parsed as HTML) ----------
+  function card(parent, label, value, cls) {
+    var c = document.createElement("div");
+    c.className = "card" + (cls ? " " + cls : "");
+    var l = document.createElement("div"); l.className = "label"; l.textContent = label;
+    var v = document.createElement("div"); v.className = "value"; v.textContent = value;
+    c.appendChild(l); c.appendChild(v);
+    parent.appendChild(c);
+    return { card: c, value: v };
+  }
+
+  var infoFields = {};
+  function renderInfo(info) {
+    var box = $("info");
+    box.textContent = "";
+    var spec = str(info.speculative_algorithm);
+    if (spec !== "NONE" && spec !== "–" && isNum(info.speculative_num_draft_tokens) && info.speculative_num_draft_tokens > 0) {
+      spec += " (b=" + info.speculative_num_draft_tokens + ")";
+    }
+    var rows = [
+      ["Model family", str(info.model_family)],
+      ["Served name", str(info.served_model_name)],
+      ["Weight backend", str(info.weight_backend)],
+      ["Quantization", str(info.weight_quant)],
+      ["Speculative decoding", spec],
+      ["Context length", isNum(info.context_length) ? fmtInt(info.context_length) + " tok" : "–"],
+      ["Max running requests", fmtInt(info.max_running_requests)],
+      ["Vision", info.vision === true ? "on" : (info.vision === false ? "off" : "–")],
+      ["Model path", str(info.model_path)]
+    ];
+    rows.forEach(function (r) { card(box, r[0], r[1]); });
+    $("engine-version").textContent = "live dashboard";
+    renderGpus(Array.isArray(info.gpus) ? info.gpus : []);
+    infoLoaded = true;
+  }
+
+  function renderGpus(gpus) {
+    var box = $("gpus");
+    box.textContent = "";
+    if (!gpus.length) {
+      var e = document.createElement("div"); e.className = "card"; e.textContent = "No GPU information reported.";
+      box.appendChild(e);
+      return;
+    }
+    gpus.forEach(function (g) {
+      var c = document.createElement("div"); c.className = "card gpu";
+      var n = document.createElement("div"); n.className = "name";
+      n.textContent = (isNum(g.index) ? "GPU " + g.index + ": " : "") + str(g.name);
+      c.appendChild(n);
+      var kv = document.createElement("div"); kv.className = "kv";
+      var items = [
+        ["Arch", str(g.arch)],
+        ["SMs", fmtInt(g.sm_count)],
+        ["VRAM", isNum(g.total_vram_gb) ? fmtNum(g.total_vram_gb, 1) + " GB" : "–"],
+        ["Bandwidth", isNum(g.mem_bandwidth_gbs) && g.mem_bandwidth_gbs > 0 ? fmtInt(g.mem_bandwidth_gbs) + " GB/s" : "–"]
+      ];
+      items.forEach(function (it) {
+        var s = document.createElement("span"); s.textContent = it[0];
+        var b = document.createElement("b"); b.textContent = it[1]; s.appendChild(b);
+        kv.appendChild(s);
+      });
+      c.appendChild(kv);
+      box.appendChild(c);
+    });
+  }
+
+  var tileDefs = [
+    { key: "running", label: "Running requests" },
+    { key: "waiting", label: "Waiting requests" },
+    { key: "decode", label: "Decode throughput" },
+    { key: "prefill", label: "Prefill throughput" },
+    { key: "ttft", label: "Last TTFT" },
+    { key: "kv", label: "KV cache usage", bar: true },
+    { key: "prefix", label: "Prefix cache hit ratio", bar: true },
+    { key: "specrate", label: "Spec accept rate" },
+    { key: "speclen", label: "Spec accept length" },
+    { key: "weights", label: "Weight memory" },
+    { key: "kvmem", label: "KV cache memory" },
+    { key: "capacity", label: "KV token capacity" },
+    { key: "reqs", label: "Requests completed" },
+    { key: "prompttok", label: "Prompt tokens" },
+    { key: "gentok", label: "Generated tokens" },
+    { key: "cachedtok", label: "Cached prompt tokens" }
+  ];
+  var tiles = {};
+  (function buildTiles() {
+    var box = $("tiles");
+    tileDefs.forEach(function (d) {
+      var c = document.createElement("div"); c.className = "card tile";
+      var l = document.createElement("div"); l.className = "label"; l.textContent = d.label;
+      var v = document.createElement("div"); v.className = "value"; v.textContent = "–";
+      var s = document.createElement("div"); s.className = "sub";
+      c.appendChild(l); c.appendChild(v); c.appendChild(s);
+      var bar = null;
+      if (d.bar) {
+        bar = document.createElement("div"); bar.className = "bar";
+        var fill = document.createElement("i"); bar.appendChild(fill); c.appendChild(bar);
+        bar = fill;
+      }
+      box.appendChild(c);
+      tiles[d.key] = { value: v, sub: s, bar: bar };
+    });
+  })();
+
+  function setTile(key, value, unit, sub, ratio) {
+    var t = tiles[key];
+    t.value.textContent = "";
+    t.value.appendChild(document.createTextNode(value));
+    if (unit) { var sm = document.createElement("small"); sm.textContent = unit; t.value.appendChild(sm); }
+    t.sub.textContent = sub || "";
+    if (t.bar) {
+      var r = isNum(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
+      t.bar.style.width = (r * 100).toFixed(1) + "%";
+      t.bar.style.background = r > 0.9 ? "var(--red)" : (r > 0.75 ? "var(--amber)" : "var(--accent)");
+    }
+  }
+
+  function renderTiles(m, info, sample) {
+    var st = (info && Array.isArray(info.internal_states) && info.internal_states[0]) || {};
+    var mem = st.memory_usage || {};
+    setTile("running", fmtInt(m.amperegen_running_requests), "", isNum(info && info.max_running_requests) ? "max " + fmtInt(info.max_running_requests) : "");
+    setTile("waiting", fmtInt(m.amperegen_waiting_requests), "");
+    setTile("decode", fmtNum(m.amperegen_gen_throughput_toks_per_sec, 1), "tok/s",
+            "now " + fmtNum(sample.decodeRate, 1) + " tok/s");
+    setTile("prefill", fmtNum(m.amperegen_prefill_throughput_toks_per_sec, 0), "tok/s",
+            "now " + fmtNum(sample.prefillRate, 0) + " tok/s");
+    var ttft = m.amperegen_ttft_seconds_last;
+    if (isNum(ttft) && ttft > 0 && ttft < 1) setTile("ttft", fmtNum(ttft * 1000, 0), "ms");
+    else setTile("ttft", isNum(ttft) ? fmtNum(ttft, 2) : "–", isNum(ttft) ? "s" : "");
+    var kv = m.amperegen_kv_cache_usage_ratio;
+    setTile("kv", fmtPct(kv), "%", "", kv);
+    var pc = m.amperegen_prefix_cache_hit_ratio;
+    setTile("prefix", fmtPct(pc), "%", fmtInt(m.amperegen_prefix_cache_hits_total) + " hits · " +
+            fmtInt(m.amperegen_prefix_cache_checkpoints) + " checkpoints", pc);
+    setTile("specrate", fmtPct(m.amperegen_spec_accept_rate), "%");
+    setTile("speclen", fmtNum(m.amperegen_spec_accept_length, 2), "tok");
+    setTile("weights", fmtNum(mem.weight, 2), isNum(mem.weight) ? "GB" : "");
+    setTile("kvmem", fmtNum(mem.kvcache, 2), isNum(mem.kvcache) ? "GB" : "");
+    setTile("capacity", fmtCompact(mem.token_capacity), isNum(mem.token_capacity) ? "tok" : "");
+    setTile("reqs", fmtCompact(m.amperegen_requests_completed_total), "");
+    setTile("prompttok", fmtCompact(m.amperegen_prompt_tokens_total), "");
+    setTile("gentok", fmtCompact(m.amperegen_generation_tokens_total), "");
+    setTile("cachedtok", fmtCompact(m.amperegen_cached_tokens_total), "");
+  }
+
+  // ---------- charts ----------
+  var css = getComputedStyle(document.documentElement);
+  function col(name) { return css.getPropertyValue(name).trim(); }
+
+  function drawChart(canvasId, legendId, series, opts) {
+    var cv = $(canvasId);
+    var dpr = window.devicePixelRatio || 1;
+    var w = cv.clientWidth, h = cv.clientHeight;
+    if (!w || !h) return;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    }
+    var ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    var padL = 52, padR = 8, padT = 8, padB = 22;
+    var pw = w - padL - padR, ph = h - padT - padB;
+    var now = Date.now();
+    var t0 = now - WINDOW_MS;
+
+    var ymax = opts.ymax || 0;
+    if (!opts.ymax) {
+      history.forEach(function (s) {
+        series.forEach(function (se) { var v = s[se.key]; if (isNum(v) && v > ymax) ymax = v; });
+      });
+      ymax = ymax <= 0 ? 1 : ymax * 1.15;
+      // round up to a pleasant tick
+      var mag = Math.pow(10, Math.floor(Math.log10(ymax)));
+      ymax = Math.ceil(ymax / mag * 2) / 2 * mag;
+    }
+
+    ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif";
+    ctx.lineWidth = 1;
+    for (var i = 0; i <= 4; i++) {
+      var y = padT + ph - (ph * i / 4);
+      ctx.strokeStyle = "rgba(255,255,255,0.06)";
+      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
+      ctx.fillStyle = col("--muted"); ctx.textAlign = "right"; ctx.textBaseline = "middle";
+      ctx.fillText(opts.fmtY(ymax * i / 4), padL - 6, y);
+    }
+    ctx.textBaseline = "top";
+    for (var k = 0; k <= 5; k++) {
+      var x = padL + pw * k / 5;
+      var mins = Math.round(5 - 5 * k / 5);
+      ctx.fillStyle = col("--muted");
+      ctx.textAlign = k === 0 ? "left" : (k === 5 ? "right" : "center");
+      ctx.fillText(mins === 0 ? "now" : "-" + mins + "m", x, padT + ph + 6);
+    }
+
+    function px(t) { return padL + pw * (t - t0) / WINDOW_MS; }
+    function py(v) { return padT + ph - ph * Math.max(0, Math.min(ymax, v)) / ymax; }
+
+    series.forEach(function (se) {
+      ctx.strokeStyle = se.color; ctx.lineWidth = se.width || 1.8;
+      ctx.setLineDash(se.dash || []);
+      ctx.beginPath();
+      var started = false;
+      var lastT = null;
+      history.forEach(function (s) {
+        var v = s[se.key];
+        if (s.gap || !isNum(v) || s.t < t0) { started = false; return; }
+        if (lastT !== null && s.t - lastT > POLL_MS * 3) started = false;
+        var X = px(s.t), Y = py(v);
+        if (!started) { ctx.moveTo(X, Y); started = true; } else { ctx.lineTo(X, Y); }
+        lastT = s.t;
+      });
+      ctx.stroke();
+      if (se.fill) {
+        // simple area fill under the first series
+        ctx.setLineDash([]);
+        ctx.lineTo(px(history.length ? history[history.length - 1].t : now), padT + ph);
+        ctx.lineTo(px(history.length ? Math.max(t0, history[0].t) : now), padT + ph);
+        ctx.closePath();
+        ctx.fillStyle = se.fill; ctx.fill();
+      }
+    });
+    ctx.setLineDash([]);
+
+    // legend with latest values
+    var lg = $(legendId);
+    lg.textContent = "";
+    var last = null;
+    for (var j = history.length - 1; j >= 0; j--) { if (!history[j].gap) { last = history[j]; break; } }
+    series.forEach(function (se) {
+      var sp = document.createElement("span");
+      sp.style.setProperty("--c", se.color);
+      sp.textContent = se.label + (last ? ": " + opts.fmtY(last[se.key]) : "");
+      lg.appendChild(sp);
+    });
+  }
+
+  function drawAll() {
+    var accent = col("--accent"), green = col("--green"), amber = col("--amber"), purple = col("--purple"), muted = col("--muted");
+    var tokY = function (v) { return isNum(v) ? (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + "K" : (v >= 100 ? v.toFixed(0) : v.toFixed(1))) : "–"; };
+    drawChart("ch-decode", "lg-decode", [
+      { key: "decodeRate", label: "counter rate", color: green, fill: "rgba(63,185,80,0.10)" },
+      { key: "decodeGauge", label: "last reported", color: accent, dash: [5, 4], width: 1.4 }
+    ], { fmtY: tokY });
+    drawChart("ch-prefill", "lg-prefill", [
+      { key: "prefillRate", label: "counter rate", color: purple, fill: "rgba(188,140,255,0.10)" },
+      { key: "prefillGauge", label: "last reported", color: accent, dash: [5, 4], width: 1.4 }
+    ], { fmtY: tokY });
+    drawChart("ch-reqs", "lg-reqs", [
+      { key: "running", label: "running", color: accent },
+      { key: "waiting", label: "waiting", color: amber }
+    ], { fmtY: function (v) { return isNum(v) ? (Math.round(v * 10) / 10).toString() : "–"; } });
+    drawChart("ch-kv", "lg-kv", [
+      { key: "kvPct", label: "used", color: col("--orange"), fill: "rgba(240,136,62,0.10)" }
+    ], { ymax: 100, fmtY: function (v) { return isNum(v) ? v.toFixed(0) + "%" : "–"; } });
+  }
+
+  // ---------- status ----------
+  function setStatus(cls, text) {
+    var s = $("status");
+    s.className = "status" + (cls ? " " + cls : "");
+    $("status-text").textContent = text;
+  }
+  function markDisconnected() {
+    document.body.classList.add("disconnected");
+    setStatus("down", "Disconnected");
+    if (lastOk) $("last-update").textContent = "last sample " + new Date(lastOk).toLocaleTimeString();
+  }
+
+  // ---------- polling ----------
+  var inFlight = false;
+  function poll() {
+    if (inFlight) return;
+    inFlight = true;
+    var t = Date.now();
+    Promise.all([
+      fetchWithTimeout("/metrics", 4000).then(function (r) { return r.text(); }),
+      fetchWithTimeout("/get_server_info", 4000).then(function (r) { return r.json(); })
+    ]).then(function (res) {
+      var m = parseProm(res[0]);
+      var info = res[1] || {};
+      failures = 0;
+      lastOk = t;
+      document.body.classList.remove("disconnected");
+      setStatus("ok", "Connected");
+      $("last-update").textContent = "updated " + new Date(t).toLocaleTimeString();
+
+      renderInfo(info);
+
+      var gen = m.amperegen_generation_tokens_total, prompt = m.amperegen_prompt_tokens_total;
+      var decodeRate = null, prefillRate = null;
+      if (prev && t > prev.t) {
+        var dt = (t - prev.t) / 1000;
+        if (isNum(gen) && isNum(prev.gen)) decodeRate = Math.max(0, gen - prev.gen) / dt;
+        if (isNum(prompt) && isNum(prev.prompt)) prefillRate = Math.max(0, prompt - prev.prompt) / dt;
+      }
+      prev = { t: t, gen: gen, prompt: prompt };
+
+      var sample = {
+        t: t,
+        decodeRate: decodeRate,
+        prefillRate: prefillRate,
+        decodeGauge: m.amperegen_gen_throughput_toks_per_sec,
+        prefillGauge: m.amperegen_prefill_throughput_toks_per_sec,
+        running: m.amperegen_running_requests,
+        waiting: m.amperegen_waiting_requests,
+        kvPct: isNum(m.amperegen_kv_cache_usage_ratio) ? m.amperegen_kv_cache_usage_ratio * 100 : null
+      };
+      history.push(sample);
+      while (history.length && history[0].t < t - WINDOW_MS - 5000) history.shift();
+
+      renderTiles(m, info, sample);
+      drawAll();
+    }).catch(function () {
+      failures++;
+      // mark a gap in the charts so lines are not drawn across an outage
+      if (!history.length || !history[history.length - 1].gap) history.push({ t: t, gap: true });
+      prev = null;
+      markDisconnected();
+      drawAll();
+    }).then(function () {
+      inFlight = false;
+      setTimeout(poll, POLL_MS);
+    });
+  }
+
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(drawAll, 100);
+  });
+  document.addEventListener("visibilitychange", function () { if (!document.hidden) drawAll(); });
+
+  drawAll();
+  poll();
+})();
+</script>
+</body>
+</html>
