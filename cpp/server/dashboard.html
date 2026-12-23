@@ -42,7 +42,6 @@
   .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
   .status.ok .dot { background: var(--green); box-shadow: 0 0 8px rgba(63,185,80,.7); }
   .status.down .dot { background: var(--red); box-shadow: 0 0 8px rgba(248,81,73,.7); }
-  .status.stale .dot { background: var(--amber); }
   .spacer { flex: 1; }
   .meta { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   main { padding: 16px 20px 32px; max-width: 1500px; margin: 0 auto; }
@@ -140,11 +139,11 @@
 
   var POLL_MS = 1000;
   var WINDOW_MS = 5 * 60 * 1000;
-  var history = [];          // {t, decodeRate, prefillRate, decodeGauge, prefillGauge, running, waiting, kv}
+  var API_BASE = window.location.pathname.replace(/\/dashboard\/?$/, "");
+  var history = [];          // {t, decodeRate, prefillRate, decodeGauge, prefillGauge, running, waiting, kvPct}
   var prev = null;           // previous counters for delta rates
-  var failures = 0;
   var lastOk = 0;
-  var infoLoaded = false;
+  var lastInfoSig = null;
 
   // ---------- helpers ----------
   function $(id) { return document.getElementById(id); }
@@ -203,8 +202,19 @@
     return { card: c, value: v };
   }
 
-  var infoFields = {};
+  function infoSignature(info) {
+    return JSON.stringify([
+      info.model_family, info.served_model_name, info.weight_backend, info.weight_quant,
+      info.speculative_algorithm, info.speculative_num_draft_tokens, info.context_length,
+      info.max_running_requests, info.vision, info.model_path, info.gpus
+    ]);
+  }
+
   function renderInfo(info) {
+    var sig = infoSignature(info);
+    if (sig === lastInfoSig) return;
+    lastInfoSig = sig;
+
     var box = $("info");
     box.textContent = "";
     var spec = str(info.speculative_algorithm);
@@ -225,7 +235,6 @@
     rows.forEach(function (r) { card(box, r[0], r[1]); });
     $("engine-version").textContent = "live dashboard";
     renderGpus(Array.isArray(info.gpus) ? info.gpus : []);
-    infoLoaded = true;
   }
 
   function renderGpus(gpus) {
@@ -264,8 +273,8 @@
     { key: "decode", label: "Decode throughput" },
     { key: "prefill", label: "Prefill throughput" },
     { key: "ttft", label: "Last TTFT" },
-    { key: "kv", label: "KV cache usage", bar: true },
-    { key: "prefix", label: "Prefix cache hit ratio", bar: true },
+    { key: "kv", label: "KV cache usage", bar: "usage" },
+    { key: "prefix", label: "Prefix cache hit ratio", bar: "good" },
     { key: "specrate", label: "Spec accept rate" },
     { key: "speclen", label: "Spec accept length" },
     { key: "weights", label: "Weight memory" },
@@ -292,7 +301,7 @@
         bar = fill;
       }
       box.appendChild(c);
-      tiles[d.key] = { value: v, sub: s, bar: bar };
+      tiles[d.key] = { value: v, sub: s, bar: bar, barMode: d.bar || null };
     });
   })();
 
@@ -305,7 +314,11 @@
     if (t.bar) {
       var r = isNum(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
       t.bar.style.width = (r * 100).toFixed(1) + "%";
-      t.bar.style.background = r > 0.9 ? "var(--red)" : (r > 0.75 ? "var(--amber)" : "var(--accent)");
+      if (t.barMode === "good") {
+        t.bar.style.background = r >= 0.5 ? "var(--green)" : "var(--accent)";
+      } else {
+        t.bar.style.background = r > 0.9 ? "var(--red)" : (r > 0.75 ? "var(--amber)" : "var(--accent)");
+      }
     }
   }
 
@@ -391,28 +404,46 @@
     function py(v) { return padT + ph - ph * Math.max(0, Math.min(ymax, v)) / ymax; }
 
     series.forEach(function (se) {
-      ctx.strokeStyle = se.color; ctx.lineWidth = se.width || 1.8;
-      ctx.setLineDash(se.dash || []);
-      ctx.beginPath();
-      var started = false;
+      var segments = [];
+      var seg = [];
       var lastT = null;
       history.forEach(function (s) {
         var v = s[se.key];
-        if (s.gap || !isNum(v) || s.t < t0) { started = false; return; }
-        if (lastT !== null && s.t - lastT > POLL_MS * 3) started = false;
-        var X = px(s.t), Y = py(v);
-        if (!started) { ctx.moveTo(X, Y); started = true; } else { ctx.lineTo(X, Y); }
+        if (s.gap || !isNum(v) || s.t < t0) {
+          if (seg.length) { segments.push(seg); seg = []; }
+          lastT = null;
+          return;
+        }
+        if (lastT !== null && s.t - lastT > POLL_MS * 3) {
+          if (seg.length) { segments.push(seg); seg = []; }
+        }
+        seg.push({ x: px(s.t), y: py(v) });
         lastT = s.t;
       });
-      ctx.stroke();
-      if (se.fill) {
-        // simple area fill under the first series
-        ctx.setLineDash([]);
-        ctx.lineTo(px(history.length ? history[history.length - 1].t : now), padT + ph);
-        ctx.lineTo(px(history.length ? Math.max(t0, history[0].t) : now), padT + ph);
-        ctx.closePath();
-        ctx.fillStyle = se.fill; ctx.fill();
-      }
+      if (seg.length) segments.push(seg);
+
+      segments.forEach(function (pts) {
+        if (pts.length === 1) {
+          ctx.fillStyle = se.color;
+          ctx.beginPath();
+          ctx.arc(pts[0].x, pts[0].y, 2, 0, Math.PI * 2);
+          ctx.fill();
+          return;
+        }
+        ctx.strokeStyle = se.color; ctx.lineWidth = se.width || 1.8;
+        ctx.setLineDash(se.dash || []);
+        ctx.beginPath();
+        ctx.moveTo(pts[0].x, pts[0].y);
+        for (var p = 1; p < pts.length; p++) ctx.lineTo(pts[p].x, pts[p].y);
+        ctx.stroke();
+        if (se.fill) {
+          ctx.setLineDash([]);
+          ctx.lineTo(pts[pts.length - 1].x, padT + ph);
+          ctx.lineTo(pts[0].x, padT + ph);
+          ctx.closePath();
+          ctx.fillStyle = se.fill; ctx.fill();
+        }
+      });
     });
     ctx.setLineDash([]);
 
@@ -430,7 +461,7 @@
   }
 
   function drawAll() {
-    var accent = col("--accent"), green = col("--green"), amber = col("--amber"), purple = col("--purple"), muted = col("--muted");
+    var accent = col("--accent"), green = col("--green"), amber = col("--amber"), purple = col("--purple");
     var tokY = function (v) { return isNum(v) ? (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + "K" : (v >= 100 ? v.toFixed(0) : v.toFixed(1))) : "–"; };
     drawChart("ch-decode", "lg-decode", [
       { key: "decodeRate", label: "counter rate", color: green, fill: "rgba(63,185,80,0.10)" },
@@ -468,12 +499,11 @@
     inFlight = true;
     var t = Date.now();
     Promise.all([
-      fetchWithTimeout("/metrics", 4000).then(function (r) { return r.text(); }),
-      fetchWithTimeout("/get_server_info", 4000).then(function (r) { return r.json(); })
+      fetchWithTimeout(API_BASE + "/metrics", 4000).then(function (r) { return r.text(); }),
+      fetchWithTimeout(API_BASE + "/get_server_info", 4000).then(function (r) { return r.json(); })
     ]).then(function (res) {
       var m = parseProm(res[0]);
       var info = res[1] || {};
-      failures = 0;
       lastOk = t;
       document.body.classList.remove("disconnected");
       setStatus("ok", "Connected");
@@ -506,7 +536,6 @@
       renderTiles(m, info, sample);
       drawAll();
     }).catch(function () {
-      failures++;
       // mark a gap in the charts so lines are not drawn across an outage
       if (!history.length || !history[history.length - 1].gap) history.push({ t: t, gap: true });
       prev = null;

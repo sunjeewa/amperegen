@@ -1,6 +1,9 @@
 // CPU-only checks for the embedded web dashboard (cpp/server/dashboard.html) and its /dashboard route.
 #include <gtest/gtest.h>
 
+#include "server/dashboard_html.hpp"
+
+#include <cstring>
 #include <fstream>
 #include <regex>
 #include <sstream>
@@ -24,10 +27,19 @@ std::string src(const char* rel) { return read_file(std::string(AMPEREGEN_SOURCE
 
 }  // namespace
 
-TEST(Dashboard, PageIsSelfContainedHtml) {
+TEST(Dashboard, EmbeddedHeaderMatchesSourceExactBytes) {
     const std::string html = src("cpp/server/dashboard.html");
     ASSERT_FALSE(html.empty());
-    EXPECT_NE(html.find("<!DOCTYPE html>"), std::string::npos);
+    // Embedded byte array must be null-terminated and match source byte-for-byte (no extra leading newline).
+    ASSERT_EQ(sizeof(amperegen::kDashboardHtml), html.size() + 1);
+    EXPECT_EQ(amperegen::kDashboardHtml[html.size()], '\0');
+    EXPECT_EQ(std::memcmp(amperegen::kDashboardHtml, html.data(), html.size()), 0);
+}
+
+TEST(Dashboard, PageIsSelfContainedHtml) {
+    const std::string html(amperegen::kDashboardHtml);
+    ASSERT_FALSE(html.empty());
+    EXPECT_EQ(html.find("<!DOCTYPE html>"), 0u);
     EXPECT_NE(html.find("<title>amperegen dashboard</title>"), std::string::npos);
     EXPECT_NE(html.find("</html>"), std::string::npos);
 
@@ -38,13 +50,10 @@ TEST(Dashboard, PageIsSelfContainedHtml) {
     EXPECT_EQ(html.find("<link "), std::string::npos);
     EXPECT_EQ(html.find("@import"), std::string::npos);
     EXPECT_EQ(html.find("url(http"), std::string::npos);
-
-    // Must not contain the raw-string delimiter used by cmake/embed_file.cmake.
-    EXPECT_EQ(html.find(")AMPEREGEN_EMBED\""), std::string::npos);
 }
 
 TEST(Dashboard, PagePollsMetricsEndpoints) {
-    const std::string html = src("cpp/server/dashboard.html");
+    const std::string html(amperegen::kDashboardHtml);
     EXPECT_NE(html.find("\"/metrics\""), std::string::npos);
     EXPECT_NE(html.find("\"/get_server_info\""), std::string::npos);
     for (const char* metric : {"amperegen_running_requests", "amperegen_waiting_requests",
