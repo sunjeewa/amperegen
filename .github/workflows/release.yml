@@ -253,7 +253,7 @@ jobs:
             -DAMPEREGEN_FETCH_TEXT_DEPS=ON `
             -DAMPEREGEN_BUNDLE_CUDA=OFF `
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda_archs }}"
-          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests amperegen_core_cpu_tests
+          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests amperegen_core_cpu_tests amperegen_vision_cpu_tests amperegen_dashboard_tests
           ctest --test-dir build --output-on-failure -L cpu
 
       - name: Package Slim & Full ZIPs and smoke-test

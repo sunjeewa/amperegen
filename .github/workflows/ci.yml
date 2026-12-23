@@ -141,7 +141,7 @@ jobs:
             -DAMPEREGEN_STATIC_DEPS=ON `
             -DAMPEREGEN_FETCH_TEXT_DEPS=ON `
             -DCMAKE_CUDA_ARCHITECTURES="${{ matrix.cuda_archs }}"
-          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests amperegen_core_cpu_tests
+          ninja -C build amperegen amperegen_test amperegen_unit_tests amperegen_bpe_detok_tests amperegen_tokenizer_tests amperegen_core_cpu_tests amperegen_vision_cpu_tests amperegen_dashboard_tests
 
       - name: Run CPU GoogleTest suites & smoke-test amperegen.exe
         shell: pwsh
