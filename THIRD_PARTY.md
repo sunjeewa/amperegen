@@ -21,7 +21,10 @@ Vendored as `third_party/stb_image.h` (v2.34, Sean Barrett / nothings, Unlicense
 Used for Unicode regex pre-tokenization (`libpcre2-8`) and Unicode normalization (`libutf8proc`); linked dynamically in local builds or statically in portable release packages (`AMPEREGEN_STATIC_DEPS=ON`).
 
 ## NVIDIA CUDA Redistributable Libraries (NVIDIA CUDA EULA)
-Full prebuilt release packages (`AMPEREGEN_BUNDLE_CUDA=ON`) bundle NVIDIA CUDA redistributable runtime libraries (`libcudart_static`, `libcublas.so.12`, `libcublasLt.so.12`) under Attachment A of the NVIDIA CUDA Toolkit End User License Agreement. The `amperegen` source code remains licensed under Apache-2.0.
+Full prebuilt release packages (`AMPEREGEN_BUNDLE_CUDA=ON`) bundle NVIDIA CUDA redistributable runtime libraries (`libcudart_static`, `libcublas.so.12`, `libcublasLt.so.12`, `cublas64_13.dll`, `cublasLt64_13.dll`) under Attachment A of the NVIDIA CUDA Toolkit End User License Agreement. The `amperegen` source code remains licensed under Apache-2.0.
+
+## Microsoft Visual C++ Redistributable Runtime Libraries
+Prebuilt Windows release packages bundle unmodified Release Microsoft Visual C++ CRT runtime libraries (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`, and related `Microsoft.VC*.CRT` DLLs) app-locally in `bin/` under the Microsoft Visual Studio License Terms (Distributable Code). The `amperegen` source code remains licensed under Apache-2.0.
 
 ## GoogleTest (BSD-3-Clause)
 Used strictly for unit test binaries when `AMPEREGEN_BUILD_TESTS=ON` (not linked into the `amperegen` server or `amperegen_test` binaries); resolved via system `GTest` or fetched automatically from [google/googletest](https://github.com/google/googletest) via CMake `FetchContent`.

@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(AMPEREGEN_VERSION "0.4.1" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
+set(AMPEREGEN_VERSION "0.4.2" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
 option(AMPEREGEN_CPU_ONLY "Build only CPU libraries and unit tests (no CUDA required)" OFF)
 option(AMPEREGEN_BUILD_TESTS "Build GoogleTest unit test suites" ON)
 option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=native" OFF)
@@ -394,6 +394,28 @@ if(NOT AMPEREGEN_CPU_ONLY)
     install(TARGETS amperegen amperegen_test
         RUNTIME DESTINATION bin
     )
+    if(WIN32 AND MSVC)
+        # Bundle Release Microsoft Visual C++ Runtime DLLs (msvcp140.dll, vcruntime140.dll,
+        # vcruntime140_1.dll, etc.) app-locally in bin/ so clean Windows installs work
+        # without requiring a separate VC++ Redistributable installer (see THIRD_PARTY.md).
+        set(CMAKE_INSTALL_SYSTEM_RUNTIME_DESTINATION bin)
+        set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+        set(CMAKE_INSTALL_DEBUG_LIBRARIES FALSE)
+        include(InstallRequiredSystemLibraries)
+        if(NOT CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS AND DEFINED ENV{VCToolsRedistDir})
+            set(_crt_arch "x64")
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|arm64|aarch64)$")
+                set(_crt_arch "arm64")
+            endif()
+            file(GLOB _amperegen_crt_dlls
+                "$ENV{VCToolsRedistDir}/${_crt_arch}/Microsoft.VC*.CRT/*.dll"
+            )
+            if(_amperegen_crt_dlls)
+                message(STATUS "amperegen bundling MSVC CRT DLLs from VCToolsRedistDir: ${_amperegen_crt_dlls}")
+                install(FILES ${_amperegen_crt_dlls} DESTINATION bin)
+            endif()
+        endif()
+    endif()
     install(FILES
         README.md
         LICENSE

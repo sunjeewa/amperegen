@@ -269,6 +269,14 @@ jobs:
           $fullZip = Get-ChildItem dist\amperegen-*-full.zip | Select-Object -First 1
           Expand-Archive -Path $fullZip.FullName -DestinationPath smoke_test -Force
           $exe = Get-ChildItem smoke_test -Recurse -Filter amperegen.exe | Select-Object -First 1
+          $binDir = $exe.DirectoryName
+          Write-Host "Packaged bin/ contents:"
+          Get-ChildItem $binDir | Format-Table Name, Length -AutoSize
+          foreach ($reqDll in @("msvcp140.dll", "vcruntime140.dll", "cublas64_13.dll", "cublasLt64_13.dll")) {
+            if (-not (Test-Path (Join-Path $binDir $reqDll))) {
+              throw "Required runtime DLL missing from Full ZIP bin/: $reqDll"
+            }
+          }
           $oldPath = $env:PATH
           $env:PATH = "C:\Windows\System32;C:\Windows"
           & $exe.FullName --list-weight-backends

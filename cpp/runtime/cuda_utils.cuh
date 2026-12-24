@@ -205,12 +205,26 @@ inline int print_identified_gpus(FILE* out = stdout) {
     if (cudaDriverGetVersion(&drv_ver) != cudaSuccess) { cudaGetLastError(); drv_ver = 0; }
     if (cudaRuntimeGetVersion(&rt_ver) != cudaSuccess) { cudaGetLastError(); rt_ver = 0; }
 
+    if (drv_ver > 0 && rt_ver > 0 && drv_ver < rt_ver) {
+        fprintf(stderr,
+                "CUDA error querying GPUs: installed NVIDIA driver supports CUDA %d.%d, "
+                "but this amperegen build requires CUDA %d.%d. Please update your NVIDIA GPU driver.\n",
+                drv_ver / 1000, (drv_ver % 1000) / 10,
+                rt_ver / 1000, (rt_ver % 1000) / 10);
+        fflush(stderr);
+        return 1;
+    }
+
     const char* vis = std::getenv("CUDA_VISIBLE_DEVICES");
     std::string err;
     auto gpus = enumerate_gpus(/*query_free_vram=*/true, &err);
 
     if (!err.empty()) {
-        fprintf(stderr, "CUDA error querying GPUs: %s\n", err.c_str());
+        fprintf(stderr, "CUDA error querying GPUs [driver %d.%d / runtime %d.%d]: %s\n",
+                drv_ver / 1000, (drv_ver % 1000) / 10,
+                rt_ver / 1000, (rt_ver % 1000) / 10,
+                err.c_str());
+        fflush(stderr);
         return 1;
     }
 
@@ -224,6 +238,7 @@ inline int print_identified_gpus(FILE* out = stdout) {
 
     if (gpus.empty()) {
         fprintf(out, "  (none detected)\n");
+        fflush(out);
         return 0;
     }
 
@@ -247,6 +262,7 @@ inline int print_identified_gpus(FILE* out = stdout) {
         }
         fprintf(out, "\n      UUID: %s\n", g.uuid.c_str());
     }
+    fflush(out);
     return 0;
 }
 
