@@ -3,7 +3,7 @@
 [![CI](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml/badge.svg)](https://github.com/sunjeewa/amperegen/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-High-speed C++20/CUDA multimodal LLM inference engine with native NVFP4, Vision (ViT), DFlash2/MTP speculative decoding, and hybrid prefix caching for NVIDIA GPUs (RTX 3090/4090/5090, CMP 170HX, A100).
+High-speed C++20/CUDA multimodal LLM inference engine with native **FITQ 2.0**, NVFP4, Vision (ViT), DFlash2/MTP speculative decoding, and hybrid prefix caching for NVIDIA GPUs (RTX 3060/3090/4090/5090, CMP 170HX, A100).
 
 Single binary. Zero Python runtime. OpenAI-compatible HTTP/SSE server with vision (`image_url`) and streaming tool calls for local apps and coding agents.
 
@@ -17,6 +17,7 @@ End-to-end OpenAI HTTP/SSE (`tools/bench_standard.py --preset standard`, `temp=0
 | **Qwen4-35B-A3B** + DFlash2 (`RTX 4090`, 450W)\* | 24 GB | **470 tok/s** | **757 tok/s** | **14.2K tok/s** | 67 ms | 327 tok/s (`C=2`) | 135K-185K |
 | **Qwen4-35B-A3B** + DFlash2 (`CMP 170HX 80GB`, 250W)\*\* | 80 GB | **410 tok/s** | **662 tok/s** | **17.8K tok/s** | **63 ms** | **697 tok/s** | 1.58M |
 | **Qwen4-35B-A3B** + DFlash2 (`CMP 170HX 64GB`, 210W) | 64 GB | **349 tok/s** | **519 tok/s** | **12.0K tok/s** | **99 ms** (7.9x) | **541 tok/s** | 1.18M-2.37M |
+| **Qwen4-35B-A3B-FITQ2-1.75bpw** + DFlash2 (`RTX 3060 12GB`, Win) | 12 GB | **163 tok/s** | **255 tok/s** | **1.8K tok/s** | — | — | 69K |
 | **Muse-Glimmer-1.5-30B** (dense) + DFlash2 `b=16` (`CMP 170HX 80GB`) | 80 GB | **252 tok/s** | **632 tok/s** | **3.1K tok/s** | **258 ms** (11.3x) | **322 tok/s** | 645K |
 
 *\*RTX 4090 measured with `thinking=off` using the automatic 24 GB offload profile (same auto-profile used on RTX 3090 24 GB). \*\*Unlocked 80 GB / 126-SM CMP 170HX running full Qwen4 + PLE 100% in VRAM. Muse-Glimmer-1.5-30B-NVFP4 + Vision + DFlash2 (`18.4 GiB` weights) also runs 1080p image understanding at `330 tok/s`.*
@@ -70,6 +71,7 @@ Model family and quantization format are auto-detected from `--model-path`:
 
 | Model | Format | Min VRAM | Vision | Speculative Draft |
 |---|---|---:|---|---|
+| [`Qwen4-35B-A3B-FITQ2`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw) (`1.75`/`2.75`/`3.75bpw`) | Native FITQ 2.0 (`fq0p5`–`fq6`) + INT8 TC + FP8 PLE | **8.4 GB** (`1.75bpw`, fits 12 GB GPUs) | Native 27L ViT (`--vision`) | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`b=8`) or built-in MTP |
 | [`Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE | 21.0 GB (`--dense-fp8` + CPU PLE) | Native 27L ViT (`--vision`) | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`b=8`) or built-in MTP |
 | **Muse-Glimmer-1.5-30B** (NVFP4 / BF16) | Packed NVFP4 (or BF16) dense | 14.8 GB (+1.87 GB draft, +1.64 GB ViT) | Native 50L ViT (`--vision`) | DFlash2 assistant (`b=16`, NVFP4) |
 | [`Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | - | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |

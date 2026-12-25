@@ -165,6 +165,12 @@ std::string fitq_logical_weights_sha256_v2(
 // ============================================================================
 // FITQ 2.0 Container Metadata & Tensor Records (FORMAT.md §1)
 // ============================================================================
+struct FitqPartFileSlice {
+    std::string path;
+    uint64_t file_offset = 0;
+    uint64_t nbytes = 0;
+};
+
 struct FitqShardMeta {
     std::string file;
     uint64_t bytes = 0;
@@ -272,6 +278,10 @@ public:
     const FitqRecord& require_known(const std::string& name) const;
     const uint8_t* part_ptr(const FitqRecord& rec, const std::string& part_name) const;
     const uint8_t* part_ptr(const std::string& tensor_name, const std::string& part_name) const;
+    // File path + byte offset of a tensor part (remains valid after unmap_shards() for low-RAM streaming).
+    FitqPartFileSlice part_file_slice(const FitqRecord& rec, const std::string& part_name) const;
+    // Release all shard memory mappings while keeping parsed manifest metadata intact.
+    void unmap_shards();
 
     // Verify a single tensor's sha256 against meta.tensor_sha256.
     void verify_tensor_sha256(const std::string& name) const;

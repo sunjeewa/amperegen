@@ -80,6 +80,7 @@ Supported Hugging Face repositories:
 
 | Model | Target Repo | Optional Draft Repo |
 |---|---|---|
+| Qwen4-35B-A3B FITQ 2.0 (`1.75`/`2.75`/`3.75bpw`) | `Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw` (12 GB) / `2.75bpw` (16 GB) / `3.75bpw` (24 GB) | `RadixArk/Qwen4-35B-A3B-Dflash2` (or omit for built-in MTP) |
 | Qwen4-35B-A3B NVFP4 | `RadixArk/Qwen4-35B-A3B-NVFP4` | `RadixArk/Qwen4-35B-A3B-Dflash2` (or omit for built-in MTP) |
 | Muse-Glimmer-1.5-30B NVFP4 / BF16 | `Muse-Glimmer-1.5-30B-NVFP4` (or BF16) | `Muse-Glimmer-1.5-30B-NVFP4-assistant` (`b=16`) |
 | Qwen3.8-27B FP8 | `Qwen/Qwen3.8-27B-FP8` | `incoai/Qwen3.8-27B-DFlash2` |
@@ -93,9 +94,26 @@ huggingface-cli download RadixArk/Qwen4-35B-A3B-NVFP4 --local-dir ./models/Qwen4
 huggingface-cli download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir ./models/Qwen4-35B-A3B-Dflash2
 ```
 
-## 4. GPU Config Recipes (`Qwen4-35B-A3B-NVFP4`)
+## 4. GPU Config Recipes (`Qwen4-35B-A3B`)
 
-Omit `--draft-path` (and set `--block-size 4` or `8`) to use the built-in MTP drafter instead of DFlash2. Modes with `--ple-offload cpu` hold the 20.5 GB PLE embedding table in pinned host RAM (`>= 32 GB` system RAM required).
+Omit `--draft-path` (and set `--block-size 4` or `8`) to use the built-in MTP drafter instead of DFlash2. Modes with `--ple-offload cpu` hold the 20.5 GB FP8 PLE embedding table in pinned host RAM (`--ple-fp8 auto` automatically compresses FITQ 2.0 exact BF16 PLE from 41.0 GB to 20.5 GB on `< 52 GiB` RAM hosts; `>= 32 GB` system RAM recommended).
+
+### RTX 3060 / 4070 / 5070 (12 GB — FITQ 2.0 `1.75bpw`)
+
+Fits `Qwen4-35B-A3B-FITQ2-1.75bpw` (`8.41 GB` main weights) + `DFlash2 (b=8)` + **~69K KV tokens** comfortably inside 12 GB VRAM (including Windows desktop headroom):
+
+```bash
+# Linux (or amperegen.exe on Windows)
+./amperegen \
+  --model-path /path/to/Qwen4-35B-A3B-FITQ2-1.75bpw \
+  --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ple-offload cpu --ple-fp8 on --embed-offload cpu \
+  --no-vision --kv-pool-gb 0.7 --max-running-requests 1 \
+  --prefix-cache-slots 0 --chunked-prefill-size 1024 \
+  --context-length 65536 --host 0.0.0.0 --port 8000
+```
+
+For **16 GB** GPUs (RTX 4060 Ti 16 GB / 4080 / 5070 Ti / 5080), use `Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw` (`11.8 GB` GPU weights); for **24 GB+** GPUs, use `Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw` (`17.5 GB` GPU weights) or `NVFP4`.
 
 ### RTX 3090 / RTX 4090 (24 GB)
 

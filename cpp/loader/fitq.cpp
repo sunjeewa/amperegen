@@ -1541,6 +1541,19 @@ const uint8_t* FitqFile::part_ptr(const std::string& tensor_name, const std::str
     return part_ptr(require_known(tensor_name), part_name);
 }
 
+FitqPartFileSlice FitqFile::part_file_slice(const FitqRecord& rec, const std::string& part_name) const {
+    const auto& p = rec.part(part_name);
+    const auto& sm = shards_meta_.at(static_cast<size_t>(rec.shard));
+    std::string sep = (!dir_.empty() && (dir_.back() == '/' || dir_.back() == '\\')) ? "" : "/";
+    return {dir_ + sep + sm.file, sm.data_offset + p.offset, p.nbytes};
+}
+
+void FitqFile::unmap_shards() {
+    for (auto& sf : shards_) {
+        sf.close();
+    }
+}
+
 void FitqFile::verify_tensor_sha256(const std::string& name) const {
     const auto& rec = require_known(name);
     auto it = tensor_sha256_.find(name);

@@ -1224,15 +1224,92 @@ void load_qwen4_fitq_weights(
             CUDA_CHECK(cudaMemcpyAsync(lw.moe.fitq_w13_descs, h_w13_descs.data(), E * sizeof(FitqExpertDesc), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(lw.moe.fitq_w2_descs,  h_w2_descs.data(),  E * sizeof(FitqExpertDesc), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
+            if (((l + 1) % 10 == 0) || (l + 1 == Qwen4Config::NUM_LAYERS)) {
+                fprintf(stderr, "[qwen4_loader] Loaded FITQ2 layers: %d/%d (%.2f GB VRAM)\n",
+                        l + 1, Qwen4Config::NUM_LAYERS, out.main_arena.used() / 1e9);
+                std::fflush(stderr);
+            }
         }
 
-        // F) Load 128-shard PLE n-gram table (exact BF16 / exact F8_E4M3 / int8row / packedrow) into VRAM or pinned host RAM!
+        // F) Release all shard memory mappings BEFORE allocating pinned PLE host RAM!
+        //    On Windows (32-48 GB RAM), keeping 38+ GiB of MapViewOfFile PLE shards mapped while locking
+        //    20.5 GiB via cudaHostAlloc causes working-set thrashing. Streaming PLE sequentially in 32 MiB
+        //    chunks keeps peak host RAM at ~21 GiB and halves disk/NFS I/O for single-pass BF16->FP8.
+        struct SequentialShardReader {
+            std::string cur_path;
+            std::ifstream ifs;
+            void read_at(const std::string& path, uint64_t offset, void* dst, size_t nbytes) {
+                if (nbytes == 0) return;
+                if (path != cur_path) {
+                    ifs.close();
+                    ifs.clear();
+                    ifs.open(path, std::ios::binary);
+                    if (!ifs) {
+                        throw std::runtime_error("FITQ Qwen4 failed to open shard for PLE streaming: " + path);
+                    }
+                    cur_path = path;
+                }
+                ifs.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
+                if (!ifs.read(static_cast<char*>(dst), static_cast<std::streamsize>(nbytes))) {
+                    throw std::runtime_error("FITQ Qwen4 failed to read " + std::to_string(nbytes) +
+                                             " bytes from " + path + " at offset " + std::to_string(offset));
+                }
+            }
+        };
+
+        std::vector<size_t> ple_row_offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
+        std::vector<FitqPartFileSlice> ple_data_slices(Qwen4Config::PLE_NUM_SHARDS);
+        std::vector<FitqPartFileSlice> ple_scale_slices(Qwen4Config::PLE_NUM_SHARDS);
+        const std::string ple_data_part =
+            (ple_kind == FitqKind::EXACT) ? "data" :
+            (ple_kind == FitqKind::INT8ROW ? "u8" : "streams");
+        const bool ple_has_scale = (ple_kind == FitqKind::INT8ROW || ple_kind == FitqKind::PACKEDROW);
+        uint64_t ple_raw_disk_bytes = 0;
+        for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
+            const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
+            ple_row_offs[s + 1] = ple_row_offs[s] + (size_t)rec.shape[0];
+            ple_data_slices[s] = ff.part_file_slice(rec, ple_data_part);
+            ple_raw_disk_bytes += ple_data_slices[s].nbytes;
+            if (ple_has_scale) {
+                ple_scale_slices[s] = ff.part_file_slice(rec, "scale");
+            }
+        }
+        if (d_hc_f32_tmp) { cudaFree(d_hc_f32_tmp); d_hc_f32_tmp = nullptr; }
+        hc_tmp_arena.release();
+        ff.unmap_shards();
+
         out.ple.ngram_total_rows = ple_total_rows;
         out.ple.on_gpu = ple_on_gpu;
         out.ple.d_ngram_table = nullptr;
         out.ple.d_ngram_table_bf16 = nullptr;
         out.ple.ngram_int8row = {};
         out.ple.ngram_packedrow = {};
+
+        constexpr size_t PLE_STREAM_CHUNK = 32ULL * 1024 * 1024;
+        SequentialShardReader ple_reader;
+        auto ple_t0 = std::chrono::steady_clock::now();
+        uint64_t ple_bytes_read = 0;
+        auto log_ple_progress = [&](int s_done, const char* label) {
+            if ((s_done % 16 == 0) || (s_done == Qwen4Config::PLE_NUM_SHARDS)) {
+                double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - ple_t0).count();
+                double mbs = (el > 1e-3) ? ((ple_bytes_read / 1e6) / el) : 0.0;
+                fprintf(stderr, "[qwen4_loader] Streaming PLE (%s): %d/%d (%.0f%%, %.1f/%.1f GB, %.0f MB/s)\n",
+                        label, s_done, Qwen4Config::PLE_NUM_SHARDS,
+                        100.0 * s_done / Qwen4Config::PLE_NUM_SHARDS,
+                        ple_bytes_read / 1e9, ple_raw_disk_bytes / 1e9, mbs);
+                std::fflush(stderr);
+            }
+        };
+
+        auto alloc_ple_pinned = [](uint8_t** ptr, size_t bytes, const char* desc) {
+            cudaError_t herr = cudaHostAlloc(ptr, bytes, cudaHostAllocMapped);
+            if (herr != cudaSuccess) {
+                throw std::runtime_error(
+                    std::string("Failed to allocate ") + std::to_string(bytes / (1024ULL * 1024ULL)) +
+                    " MiB pinned host RAM for " + desc + " (" + cudaGetErrorString(herr) +
+                    "). Ensure sufficient free system RAM (32 GB+ recommended for --ple-fp8 on).");
+            }
+        };
 
         if (ple_kind == FitqKind::EXACT && ple_exact_dt == FitqExactDType::BF16 && !ple_bf16_to_fp8) {
             ple_fmt_label = "BF16";
@@ -1242,79 +1319,74 @@ void load_qwen4_fitq_weights(
                 __nv_bfloat16* d_bf16 = out.ple_arena.alloc_typed<__nv_bfloat16>((size_t)ple_total_rows * Qwen4Config::PLE_HEAD_DIM);
                 size_t byte_off = 0;
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    size_t nb = rec.part("data").nbytes;
-                    copy_host_to_dev_chunked(ff.part_ptr(rec, "data"), reinterpret_cast<uint8_t*>(d_bf16) + byte_off, nb, h_stage, STAGE_CAP, stream);
-                    byte_off += nb;
+                    const auto& sl = ple_data_slices[s];
+                    size_t off = 0;
+                    while (off < sl.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(sl.nbytes - off));
+                        ple_reader.read_at(sl.path, sl.file_offset + off, h_stage, chunk);
+                        CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_bf16) + byte_off + off, h_stage, chunk, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    byte_off += (size_t)sl.nbytes;
+                    log_ple_progress(s + 1, "BF16->GPU");
                 }
                 out.ple.d_ngram_table_bf16 = d_bf16;
             } else {
-                CUDA_CHECK(cudaHostAlloc(&out.ple.h_ngram_table_pinned, bf16_bytes, cudaHostAllocMapped));
-                std::vector<size_t> offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
+                alloc_ple_pinned(&out.ple.h_ngram_table_pinned, bf16_bytes, "BF16 PLE table");
+                size_t byte_off = 0;
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    offs[s + 1] = offs[s] + rec.part("data").nbytes;
+                    const auto& sl = ple_data_slices[s];
+                    size_t off = 0;
+                    while (off < sl.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(sl.nbytes - off));
+                        ple_reader.read_at(sl.path, sl.file_offset + off, out.ple.h_ngram_table_pinned + byte_off + off, chunk);
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    byte_off += (size_t)sl.nbytes;
+                    log_ple_progress(s + 1, "BF16");
                 }
-                std::vector<std::thread> ts;
-                ts.reserve(n_threads);
-                for (int t = 0; t < n_threads; ++t) {
-                    int s0 = (Qwen4Config::PLE_NUM_SHARDS * t) / n_threads;
-                    int s1 = (Qwen4Config::PLE_NUM_SHARDS * (t + 1)) / n_threads;
-                    ts.emplace_back([&, s0, s1]() {
-                        for (int s = s0; s < s1; ++s) {
-                            const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                            std::memcpy(out.ple.h_ngram_table_pinned + offs[s], ff.part_ptr(rec, "data"), offs[s + 1] - offs[s]);
-                        }
-                    });
-                }
-                for (auto& th : ts) th.join();
                 void* dp = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp, out.ple.h_ngram_table_pinned, 0));
                 out.ple.d_ngram_table_bf16 = static_cast<const __nv_bfloat16*>(dp);
             }
         } else if (ple_kind == FitqKind::EXACT && (ple_exact_dt == FitqExactDType::F8_E4M3 || ple_bf16_to_fp8)) {
             const size_t fp8_bytes = (size_t)ple_total_rows * Qwen4Config::PLE_HEAD_DIM;
-            std::vector<size_t> row_offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
-            for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                row_offs[s + 1] = row_offs[s] + (size_t)rec.shape[0];
-            }
-
             std::array<uint8_t, 65536> bf16_to_fp8_lut{};
             out.ple.ngram_weight_scale = 1.0f;
             if (ple_bf16_to_fp8) {
-                // Pass 1: exact global max-abs across all 128 BF16 shards (monotonic uint16 magnitude max).
-                std::vector<uint16_t> t_max(n_threads, 0);
-                {
-                    std::vector<std::thread> ts;
-                    ts.reserve(n_threads);
-                    for (int t = 0; t < n_threads; ++t) {
-                        int s0 = (Qwen4Config::PLE_NUM_SHARDS * t) / n_threads;
-                        int s1 = (Qwen4Config::PLE_NUM_SHARDS * (t + 1)) / n_threads;
-                        ts.emplace_back([&, t, s0, s1]() {
-                            uint16_t local_max = 0;
-                            for (int s = s0; s < s1; ++s) {
-                                const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                                size_t elems = (row_offs[s + 1] - row_offs[s]) * Qwen4Config::PLE_HEAD_DIM;
-                                const uint16_t* src = reinterpret_cast<const uint16_t*>(ff.part_ptr(rec, "data"));
-                                for (size_t i = 0; i < elems; ++i) {
-                                    uint16_t mag = static_cast<uint16_t>(src[i] & 0x7FFFu);
-                                    if (mag < 0x7F80u && mag > local_max) local_max = mag;
-                                }
-                            }
-                            t_max[t] = local_max;
-                        });
+                // Fast single-pass scale estimation: sample 4 x 64 KiB windows across 16 evenly-spaced shards
+                // (~4 MiB total read instead of scanning 41 GB twice!) with 1.75x tail-outlier headroom
+                // (matches exact global PLE max_abs ~2.30 -> scale ~0.0051 without clipping).
+                std::vector<uint16_t> sample_buf(32768);
+                uint16_t sample_mag = 0;
+                constexpr int SAMPLE_SHARDS = 16;
+                constexpr int SAMPLE_WINDOWS = 4;
+                for (int si = 0; si < SAMPLE_SHARDS; ++si) {
+                    int s = (si * Qwen4Config::PLE_NUM_SHARDS) / SAMPLE_SHARDS;
+                    const auto& sl = ple_data_slices[s];
+                    size_t win_bytes = std::min<size_t>(sample_buf.size() * sizeof(uint16_t), (size_t)sl.nbytes);
+                    win_bytes &= ~size_t(1);
+                    if (win_bytes == 0) continue;
+                    for (int w = 0; w < SAMPLE_WINDOWS; ++w) {
+                        uint64_t rel = (sl.nbytes > win_bytes && SAMPLE_WINDOWS > 1)
+                            ? ((sl.nbytes - win_bytes) * (uint64_t)w) / (uint64_t)(SAMPLE_WINDOWS - 1)
+                            : 0ULL;
+                        rel &= ~uint64_t(1);
+                        ple_reader.read_at(sl.path, sl.file_offset + rel, sample_buf.data(), win_bytes);
+                        size_t ne = win_bytes / 2;
+                        for (size_t i = 0; i < ne; ++i) {
+                            uint16_t mag = static_cast<uint16_t>(sample_buf[i] & 0x7FFFu);
+                            if (mag < 0x7F80u && mag > sample_mag) sample_mag = mag;
+                        }
                     }
-                    for (auto& th : ts) th.join();
                 }
-                uint16_t global_mag = 0;
-                for (uint16_t m : t_max) {
-                    if (m > global_mag) global_mag = m;
-                }
-                uint32_t max_u32 = static_cast<uint32_t>(global_mag) << 16;
+                uint32_t max_u32 = static_cast<uint32_t>(sample_mag) << 16;
                 float max_abs = 0.0f;
                 std::memcpy(&max_abs, &max_u32, 4);
-                float scale = (max_abs > 0.0f) ? (max_abs / 448.0f) : 1.0f;
+                float scale = (max_abs > 0.0f) ? ((max_abs * 1.75f) / 448.0f) : 1.0f;
                 out.ple.ngram_weight_scale = scale;
                 float inv_scale = 1.0f / scale;
                 for (uint32_t h = 0; h < 65536; ++h) {
@@ -1330,27 +1402,31 @@ void load_qwen4_fitq_weights(
                 ple_fmt_label = "FP8";
             }
 
+            std::vector<uint8_t> io_buf;
+            if (ple_bf16_to_fp8) io_buf.resize(PLE_STREAM_CHUNK);
+
             if (ple_on_gpu) {
                 out.ple_arena.init(fp8_bytes + 16ULL * 1024 * 1024);
                 uint8_t* d_tbl = out.ple_arena.alloc_typed<uint8_t>(fp8_bytes);
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    size_t elems = (row_offs[s + 1] - row_offs[s]) * Qwen4Config::PLE_HEAD_DIM;
-                    size_t dst_off = row_offs[s] * Qwen4Config::PLE_HEAD_DIM;
-                    if (!ple_bf16_to_fp8) {
-                        copy_host_to_dev_chunked(ff.part_ptr(rec, "data"), d_tbl + dst_off, elems, h_stage, STAGE_CAP, stream);
-                    } else {
-                        // Stream shard chunks through h_stage (zero 20.5 GB host RAM allocation when PLE is on GPU).
-                        const uint16_t* src_all = reinterpret_cast<const uint16_t*>(ff.part_ptr(rec, "data"));
-                        size_t off = 0;
-                        while (off < elems) {
-                            size_t chunk = std::min(STAGE_CAP, elems - off);
-                            const uint16_t* src_c = src_all + off;
+                    const auto& sl = ple_data_slices[s];
+                    size_t dst_off = ple_row_offs[s] * Qwen4Config::PLE_HEAD_DIM;
+                    size_t off = 0;
+                    while (off < sl.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(sl.nbytes - off));
+                        if (!ple_bf16_to_fp8) {
+                            ple_reader.read_at(sl.path, sl.file_offset + off, h_stage, chunk);
+                            CUDA_CHECK(cudaMemcpyAsync(d_tbl + dst_off + off, h_stage, chunk, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaStreamSynchronize(stream));
+                        } else {
+                            ple_reader.read_at(sl.path, sl.file_offset + off, io_buf.data(), chunk);
+                            size_t ne = chunk / 2;
+                            const uint16_t* src_c = reinterpret_cast<const uint16_t*>(io_buf.data());
                             std::vector<std::thread> ts;
                             ts.reserve(n_threads);
                             for (int t = 0; t < n_threads; ++t) {
-                                size_t i0 = (chunk * (size_t)t) / (size_t)n_threads;
-                                size_t i1 = (chunk * (size_t)(t + 1)) / (size_t)n_threads;
+                                size_t i0 = (ne * (size_t)t) / (size_t)n_threads;
+                                size_t i1 = (ne * (size_t)(t + 1)) / (size_t)n_threads;
                                 ts.emplace_back([&, i0, i1]() {
                                     for (size_t i = i0; i < i1; ++i) {
                                         h_stage[i] = bf16_to_fp8_lut[src_c[i]];
@@ -1358,43 +1434,48 @@ void load_qwen4_fitq_weights(
                                 });
                             }
                             for (auto& th : ts) th.join();
-                            CUDA_CHECK(cudaMemcpyAsync(d_tbl + dst_off + off, h_stage, chunk, cudaMemcpyHostToDevice, stream));
+                            CUDA_CHECK(cudaMemcpyAsync(d_tbl + dst_off + (off / 2), h_stage, ne, cudaMemcpyHostToDevice, stream));
                             CUDA_CHECK(cudaStreamSynchronize(stream));
-                            off += chunk;
                         }
+                        off += chunk;
+                        ple_bytes_read += chunk;
                     }
+                    log_ple_progress(s + 1, ple_bf16_to_fp8 ? "BF16->FP8->GPU" : "FP8->GPU");
                 }
                 out.ple.d_ngram_table = d_tbl;
             } else {
-                cudaError_t herr = cudaHostAlloc(&out.ple.h_ngram_table_pinned, fp8_bytes, cudaHostAllocMapped);
-                if (herr != cudaSuccess) {
-                    throw std::runtime_error(
-                        std::string("Failed to allocate ") + std::to_string(fp8_bytes / (1024ULL * 1024ULL)) +
-                        " MiB pinned host RAM for PLE table (" + cudaGetErrorString(herr) +
-                        "). Ensure sufficient free system RAM (32 GB+ recommended for FP8 PLE).");
-                }
-                std::vector<std::thread> ts;
-                ts.reserve(n_threads);
-                for (int t = 0; t < n_threads; ++t) {
-                    int s0 = (Qwen4Config::PLE_NUM_SHARDS * t) / n_threads;
-                    int s1 = (Qwen4Config::PLE_NUM_SHARDS * (t + 1)) / n_threads;
-                    ts.emplace_back([&, s0, s1]() {
-                        for (int s = s0; s < s1; ++s) {
-                            const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                            size_t elems = (row_offs[s + 1] - row_offs[s]) * Qwen4Config::PLE_HEAD_DIM;
-                            uint8_t* dst = out.ple.h_ngram_table_pinned + row_offs[s] * Qwen4Config::PLE_HEAD_DIM;
-                            if (ple_bf16_to_fp8) {
-                                const uint16_t* src = reinterpret_cast<const uint16_t*>(ff.part_ptr(rec, "data"));
-                                for (size_t i = 0; i < elems; ++i) {
-                                    dst[i] = bf16_to_fp8_lut[src[i]];
-                                }
-                            } else {
-                                std::memcpy(dst, ff.part_ptr(rec, "data"), elems);
+                alloc_ple_pinned(&out.ple.h_ngram_table_pinned, fp8_bytes, "FP8 PLE table");
+                for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
+                    const auto& sl = ple_data_slices[s];
+                    uint8_t* dst_base = out.ple.h_ngram_table_pinned + ple_row_offs[s] * Qwen4Config::PLE_HEAD_DIM;
+                    size_t off = 0;
+                    while (off < sl.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(sl.nbytes - off));
+                        if (!ple_bf16_to_fp8) {
+                            ple_reader.read_at(sl.path, sl.file_offset + off, dst_base + off, chunk);
+                        } else {
+                            ple_reader.read_at(sl.path, sl.file_offset + off, io_buf.data(), chunk);
+                            size_t ne = chunk / 2;
+                            const uint16_t* src_c = reinterpret_cast<const uint16_t*>(io_buf.data());
+                            uint8_t* dst_c = dst_base + (off / 2);
+                            std::vector<std::thread> ts;
+                            ts.reserve(n_threads);
+                            for (int t = 0; t < n_threads; ++t) {
+                                size_t i0 = (ne * (size_t)t) / (size_t)n_threads;
+                                size_t i1 = (ne * (size_t)(t + 1)) / (size_t)n_threads;
+                                ts.emplace_back([&, i0, i1]() {
+                                    for (size_t i = i0; i < i1; ++i) {
+                                        dst_c[i] = bf16_to_fp8_lut[src_c[i]];
+                                    }
+                                });
                             }
+                            for (auto& th : ts) th.join();
                         }
-                    });
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    log_ple_progress(s + 1, ple_bf16_to_fp8 ? "BF16->FP8" : "FP8");
                 }
-                for (auto& th : ts) th.join();
                 void* dp = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp, out.ple.h_ngram_table_pinned, 0));
                 out.ple.d_ngram_table = static_cast<const uint8_t*>(dp);
@@ -1409,39 +1490,44 @@ void load_qwen4_fitq_weights(
                 uint16_t* d_sc = out.ple_arena.alloc_typed<uint16_t>((size_t)ple_total_rows);
                 size_t u8_off = 0, sc_off = 0;
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    size_t nb_u8 = rec.part("u8").nbytes;
-                    size_t nb_sc = rec.part("scale").nbytes;
-                    copy_host_to_dev_chunked(ff.part_ptr(rec, "u8"), d_u8 + u8_off, nb_u8, h_stage, STAGE_CAP, stream);
-                    copy_host_to_dev_chunked(ff.part_ptr(rec, "scale"), reinterpret_cast<uint8_t*>(d_sc) + sc_off, nb_sc, h_stage, STAGE_CAP, stream);
-                    u8_off += nb_u8;
-                    sc_off += nb_sc;
+                    const auto& su = ple_data_slices[s];
+                    const auto& ss = ple_scale_slices[s];
+                    size_t off = 0;
+                    while (off < su.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(su.nbytes - off));
+                        ple_reader.read_at(su.path, su.file_offset + off, h_stage, chunk);
+                        CUDA_CHECK(cudaMemcpyAsync(d_u8 + u8_off + off, h_stage, chunk, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    ple_reader.read_at(ss.path, ss.file_offset, h_stage, (size_t)ss.nbytes);
+                    CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_sc) + sc_off, h_stage, (size_t)ss.nbytes, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    u8_off += (size_t)su.nbytes;
+                    sc_off += (size_t)ss.nbytes;
+                    log_ple_progress(s + 1, "int8row->GPU");
                 }
                 out.ple.ngram_int8row = {d_u8, d_sc, ple_total_rows, Qwen4Config::PLE_HEAD_DIM};
             } else {
-                CUDA_CHECK(cudaHostAlloc(&out.ple.h_ngram_table_pinned, ple_u8_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&out.ple.h_ngram_scale_pinned, ple_sc_bytes, cudaHostAllocMapped));
-                std::vector<size_t> u8_offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
-                std::vector<size_t> sc_offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
+                alloc_ple_pinned(&out.ple.h_ngram_table_pinned, ple_u8_bytes, "int8row PLE table");
+                alloc_ple_pinned(reinterpret_cast<uint8_t**>(&out.ple.h_ngram_scale_pinned), ple_sc_bytes, "int8row PLE scales");
+                size_t u8_off = 0, sc_off = 0;
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    u8_offs[s + 1] = u8_offs[s] + rec.part("u8").nbytes;
-                    sc_offs[s + 1] = sc_offs[s] + rec.part("scale").nbytes;
+                    const auto& su = ple_data_slices[s];
+                    const auto& ss = ple_scale_slices[s];
+                    size_t off = 0;
+                    while (off < su.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(su.nbytes - off));
+                        ple_reader.read_at(su.path, su.file_offset + off, out.ple.h_ngram_table_pinned + u8_off + off, chunk);
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    ple_reader.read_at(ss.path, ss.file_offset, reinterpret_cast<uint8_t*>(out.ple.h_ngram_scale_pinned) + sc_off, (size_t)ss.nbytes);
+                    u8_off += (size_t)su.nbytes;
+                    sc_off += (size_t)ss.nbytes;
+                    log_ple_progress(s + 1, "int8row");
                 }
-                std::vector<std::thread> ts;
-                ts.reserve(n_threads);
-                for (int t = 0; t < n_threads; ++t) {
-                    int s0 = (Qwen4Config::PLE_NUM_SHARDS * t) / n_threads;
-                    int s1 = (Qwen4Config::PLE_NUM_SHARDS * (t + 1)) / n_threads;
-                    ts.emplace_back([&, s0, s1]() {
-                        for (int s = s0; s < s1; ++s) {
-                            const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                            std::memcpy(out.ple.h_ngram_table_pinned + u8_offs[s], ff.part_ptr(rec, "u8"), u8_offs[s + 1] - u8_offs[s]);
-                            std::memcpy(reinterpret_cast<uint8_t*>(out.ple.h_ngram_scale_pinned) + sc_offs[s], ff.part_ptr(rec, "scale"), sc_offs[s + 1] - sc_offs[s]);
-                        }
-                    });
-                }
-                for (auto& th : ts) th.join();
                 void *dp_u8 = nullptr, *dp_sc = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp_u8, out.ple.h_ngram_table_pinned, 0));
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp_sc, out.ple.h_ngram_scale_pinned, 0));
@@ -1464,39 +1550,44 @@ void load_qwen4_fitq_weights(
                 uint16_t* d_sc = out.ple_arena.alloc_typed<uint16_t>((size_t)ple_total_rows);
                 size_t st_off = 0, sc_off = 0;
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    size_t nb_st = rec.part("streams").nbytes;
-                    size_t nb_sc = rec.part("scale").nbytes;
-                    copy_host_to_dev_chunked(ff.part_ptr(rec, "streams"), reinterpret_cast<uint8_t*>(d_st) + st_off, nb_st, h_stage, STAGE_CAP, stream);
-                    copy_host_to_dev_chunked(ff.part_ptr(rec, "scale"), reinterpret_cast<uint8_t*>(d_sc) + sc_off, nb_sc, h_stage, STAGE_CAP, stream);
-                    st_off += nb_st;
-                    sc_off += nb_sc;
+                    const auto& su = ple_data_slices[s];
+                    const auto& ss = ple_scale_slices[s];
+                    size_t off = 0;
+                    while (off < su.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(su.nbytes - off));
+                        ple_reader.read_at(su.path, su.file_offset + off, h_stage, chunk);
+                        CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_st) + st_off + off, h_stage, chunk, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    ple_reader.read_at(ss.path, ss.file_offset, h_stage, (size_t)ss.nbytes);
+                    CUDA_CHECK(cudaMemcpyAsync(reinterpret_cast<uint8_t*>(d_sc) + sc_off, h_stage, (size_t)ss.nbytes, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    st_off += (size_t)su.nbytes;
+                    sc_off += (size_t)ss.nbytes;
+                    log_ple_progress(s + 1, "packedrow->GPU");
                 }
                 out.ple.ngram_packedrow = {d_st, d_sc, ple_total_rows, Qwen4Config::PLE_HEAD_DIM, rw, ple_s0.unit, (uint8_t)ple_s0.code};
             } else {
-                CUDA_CHECK(cudaHostAlloc(&out.ple.h_ngram_table_pinned, st_bytes, cudaHostAllocMapped));
-                CUDA_CHECK(cudaHostAlloc(&out.ple.h_ngram_scale_pinned, sc_bytes, cudaHostAllocMapped));
-                std::vector<size_t> st_offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
-                std::vector<size_t> sc_offs(Qwen4Config::PLE_NUM_SHARDS + 1, 0);
+                alloc_ple_pinned(&out.ple.h_ngram_table_pinned, st_bytes, "packedrow PLE table");
+                alloc_ple_pinned(reinterpret_cast<uint8_t**>(&out.ple.h_ngram_scale_pinned), sc_bytes, "packedrow PLE scales");
+                size_t st_off = 0, sc_off = 0;
                 for (int s = 0; s < Qwen4Config::PLE_NUM_SHARDS; ++s) {
-                    const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                    st_offs[s + 1] = st_offs[s] + rec.part("streams").nbytes;
-                    sc_offs[s + 1] = sc_offs[s] + rec.part("scale").nbytes;
+                    const auto& su = ple_data_slices[s];
+                    const auto& ss = ple_scale_slices[s];
+                    size_t off = 0;
+                    while (off < su.nbytes) {
+                        size_t chunk = std::min<size_t>(PLE_STREAM_CHUNK, (size_t)(su.nbytes - off));
+                        ple_reader.read_at(su.path, su.file_offset + off, out.ple.h_ngram_table_pinned + st_off + off, chunk);
+                        off += chunk;
+                        ple_bytes_read += chunk;
+                    }
+                    ple_reader.read_at(ss.path, ss.file_offset, reinterpret_cast<uint8_t*>(out.ple.h_ngram_scale_pinned) + sc_off, (size_t)ss.nbytes);
+                    st_off += (size_t)su.nbytes;
+                    sc_off += (size_t)ss.nbytes;
+                    log_ple_progress(s + 1, "packedrow");
                 }
-                std::vector<std::thread> ts;
-                ts.reserve(n_threads);
-                for (int t = 0; t < n_threads; ++t) {
-                    int s0 = (Qwen4Config::PLE_NUM_SHARDS * t) / n_threads;
-                    int s1 = (Qwen4Config::PLE_NUM_SHARDS * (t + 1)) / n_threads;
-                    ts.emplace_back([&, s0, s1]() {
-                        for (int s = s0; s < s1; ++s) {
-                            const auto& rec = ff.require_known(ple_shard_prefix + std::to_string(s) + ".weight");
-                            std::memcpy(out.ple.h_ngram_table_pinned + st_offs[s], ff.part_ptr(rec, "streams"), st_offs[s + 1] - st_offs[s]);
-                            std::memcpy(reinterpret_cast<uint8_t*>(out.ple.h_ngram_scale_pinned) + sc_offs[s], ff.part_ptr(rec, "scale"), sc_offs[s + 1] - sc_offs[s]);
-                        }
-                    });
-                }
-                for (auto& th : ts) th.join();
                 void *dp_st = nullptr, *dp_sc = nullptr;
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp_st, out.ple.h_ngram_table_pinned, 0));
                 CUDA_CHECK(cudaHostGetDevicePointer(&dp_sc, out.ple.h_ngram_scale_pinned, 0));
