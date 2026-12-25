@@ -462,14 +462,16 @@ TEST(Fitq2Container, SyntheticSingleShardRoundTripAndRefusals) {
     }
 
     // Open with full SHA-256 verification and decode!
-    FitqFile ff;
-    ASSERT_NO_THROW(ff.open(tmp.string(), /*verify_sha256=*/true));
-    EXPECT_EQ(ff.version(), 2);
-    EXPECT_EQ(ff.a8_block_size(), 128);
-    EXPECT_EQ(ff.weights_sha256(), wsha);
-    auto decoded = ff.decode_tensor_f32("model.layers.0.k.weight");
-    EXPECT_EQ(decoded.size(), 32u * 16u);
-    for (float v : decoded) EXPECT_TRUE(std::isfinite(v));
+    {
+        FitqFile ff;
+        ASSERT_NO_THROW(ff.open(tmp.string(), /*verify_sha256=*/true));
+        EXPECT_EQ(ff.version(), 2);
+        EXPECT_EQ(ff.a8_block_size(), 128);
+        EXPECT_EQ(ff.weights_sha256(), wsha);
+        auto decoded = ff.decode_tensor_f32("model.layers.0.k.weight");
+        EXPECT_EQ(decoded.size(), 32u * 16u);
+        for (float v : decoded) EXPECT_TRUE(std::isfinite(v));
+    }
 
     // Planted 1-bit manifest corruption must be refused loudly
     {
@@ -483,8 +485,10 @@ TEST(Fitq2Container, SyntheticSingleShardRoundTripAndRefusals) {
         std::ofstream ofs(tmp / "fitq_manifest.json", std::ios::binary);
         ofs.write(bad.data(), static_cast<std::streamsize>(bad.size()));
     }
-    FitqFile ff_bad;
-    EXPECT_THROW(ff_bad.open(tmp.string(), false), std::runtime_error);
+    {
+        FitqFile ff_bad;
+        EXPECT_THROW(ff_bad.open(tmp.string(), false), std::runtime_error);
+    }
 
     fs::remove_all(tmp);
 }
