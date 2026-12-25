@@ -758,8 +758,9 @@ struct NativeTokenizer::Impl {
 
     std::array<int32_t, 256> byte_to_id{};
     std::unordered_map<uint64_t, MergeEntry> merges;
-    std::unordered_map<std::string, int32_t> piece_to_id; // populated only if ignore_merges == true
+    std::unordered_map<std::string, int32_t> piece_to_id; // populated only if ignore_merges == true or tiktoken_mode
     bool ignore_merges = false;
+    bool tiktoken_mode = false;
 
     std::string bos_token;
     std::string eos_token;
@@ -782,6 +783,7 @@ struct NativeTokenizer::Impl {
         merges.clear();
         piece_to_id.clear();
         ignore_merges = false;
+        tiktoken_mode = false;
         bos_token.clear();
         eos_token.clear();
         bos_id = -1;
@@ -835,6 +837,51 @@ struct NativeTokenizer::Impl {
                 out.push_back(it->second);
                 return;
             }
+        }
+
+        if (tiktoken_mode) {
+            // Exact OpenAI tiktoken byte_pair_merge: repeatedly merge leftmost adjacent pair with minimum rank.
+            constexpr int32_t kInfRank = std::numeric_limits<int32_t>::max();
+            std::vector<std::pair<size_t, int32_t>> parts;
+            parts.reserve(n + 1);
+            for (size_t i = 0; i <= n; ++i) parts.emplace_back(i, kInfRank);
+
+            std::string key;
+            auto lookup_pair_rank = [&](size_t idx) -> int32_t {
+                if (idx + 2 >= parts.size()) return kInfRank;
+                key.assign(raw_bytes.data() + parts[idx].first, parts[idx + 2].first - parts[idx].first);
+                auto it = piece_to_id.find(key);
+                return (it != piece_to_id.end()) ? it->second : kInfRank;
+            };
+            for (size_t i = 0; i + 2 < parts.size(); ++i) {
+                parts[i].second = lookup_pair_rank(i);
+            }
+            while (parts.size() > 2) {
+                int32_t min_rank = kInfRank;
+                size_t min_idx = 0;
+                for (size_t i = 0; i + 2 < parts.size(); ++i) {
+                    if (parts[i].second < min_rank) {
+                        min_rank = parts[i].second;
+                        min_idx = i;
+                    }
+                }
+                if (min_rank == kInfRank) break;
+                parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(min_idx + 1));
+                parts[min_idx].second = lookup_pair_rank(min_idx);
+                if (min_idx > 0) parts[min_idx - 1].second = lookup_pair_rank(min_idx - 1);
+            }
+            for (size_t i = 0; i + 1 < parts.size(); ++i) {
+                size_t len = parts[i + 1].first - parts[i].first;
+                if (len == 1) {
+                    int32_t id = byte_to_id[static_cast<unsigned char>(raw_bytes[parts[i].first])];
+                    if (id >= 0) out.push_back(id);
+                } else {
+                    key.assign(raw_bytes.data() + parts[i].first, len);
+                    auto it = piece_to_id.find(key);
+                    if (it != piece_to_id.end()) out.push_back(it->second);
+                }
+            }
+            return;
         }
 
         // Small-piece stack fast path (covers ~98% of natural-language & code tokens with zero heap allocs).
@@ -1034,7 +1081,188 @@ bool NativeTokenizer::load_from_model_dir(const std::string& model_dir, std::str
         if (read_file_all(compat + "tokenizer.json", tok_data)) {
             base = compat;
         } else {
-            set_err(err_out, "could not read " + base + "tokenizer.json (or tokenizer-compat/tokenizer.json)");
+            // Fallback: native tiktoken.model + tokenizer_config.json (used by Qwen4 FITQ / base Qwen4 repos)
+            std::string tik_data;
+            if (read_file_all(base + "tiktoken.model", tik_data)) {
+                std::string cfg_data, tpl_data;
+                read_file_all(base + "tokenizer_config.json", cfg_data);
+                read_file_all(base + "chat_template.jinja", tpl_data);
+
+                impl_->clear();
+                std::string detok_err;
+                if (!impl_->detok.load_from_tiktoken_strings(tik_data, cfg_data, &detok_err)) {
+                    set_err(err_out, "tiktoken detokenizer load failed: " + detok_err);
+                    return false;
+                }
+
+                // Parse tiktoken.model base64 ranks into piece_to_id & byte_to_id
+                auto b64_val = [](unsigned char c) -> int {
+                    if (c >= 'A' && c <= 'Z') return c - 'A';
+                    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+                    if (c >= '0' && c <= '9') return c - '0' + 52;
+                    if (c == '+') return 62;
+                    if (c == '/') return 63;
+                    return -1;
+                };
+                impl_->piece_to_id.reserve(262144);
+                std::string decoded;
+                size_t pos = 0;
+                while (pos < tik_data.size()) {
+                    size_t eol = tik_data.find('\n', pos);
+                    if (eol == std::string::npos) eol = tik_data.size();
+                    std::string_view line(tik_data.data() + pos, eol - pos);
+                    pos = (eol < tik_data.size()) ? (eol + 1) : tik_data.size();
+                    if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+                    if (line.empty()) continue;
+                    size_t sp = line.find(' ');
+                    if (sp == std::string_view::npos || sp == 0 || sp + 1 >= line.size()) continue;
+                    std::string_view b64 = line.substr(0, sp);
+                    std::string_view rank_sv = line.substr(sp + 1);
+                    int32_t rank = 0;
+                    bool ok = true;
+                    for (char ch : rank_sv) {
+                        if (ch < '0' || ch > '9') { ok = false; break; }
+                        rank = rank * 10 + (ch - '0');
+                    }
+                    if (!ok) continue;
+                    decoded.clear();
+                    int val = 0, valb = -8;
+                    for (unsigned char c : b64) {
+                        if (c == '=') break;
+                        int d = b64_val(c);
+                        if (d < 0) { ok = false; break; }
+                        val = (val << 6) | d;
+                        valb += 6;
+                        if (valb >= 0) {
+                            decoded.push_back(static_cast<char>((val >> valb) & 0xFF));
+                            valb -= 8;
+                        }
+                    }
+                    if (!ok) continue;
+                    if (decoded.size() == 1) {
+                        impl_->byte_to_id[static_cast<unsigned char>(decoded[0])] = rank;
+                    }
+                    impl_->piece_to_id.emplace(decoded, rank);
+                }
+                for (int b = 0; b < 256; ++b) {
+                    if (impl_->byte_to_id[static_cast<size_t>(b)] < 0) {
+                        set_err(err_out, "tiktoken.model missing single-byte entry for byte " + std::to_string(b));
+                        return false;
+                    }
+                }
+                impl_->ignore_merges = true;
+                impl_->tiktoken_mode = true;
+
+                // Pre-tokenizer regex (from tokenizer_config.json `pretokenize_regex` or Qwen4 default)
+                std::string pat =
+                    "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}|"
+                    " ?[^\\s\\p{L}\\p{M}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+                std::string tpl_src = tpl_data;
+                if (!cfg_data.empty()) {
+                    try {
+                        nlohmann::json tc = nlohmann::json::parse(cfg_data);
+                        if (tc.is_object()) {
+                            if (tc.contains("pretokenize_regex") && tc["pretokenize_regex"].is_string()) {
+                                pat = tc["pretokenize_regex"].get<std::string>();
+                            }
+                            impl_->bos_token = extract_config_token(tc, "bos_token");
+                            impl_->eos_token = extract_config_token(tc, "eos_token");
+                            if (tc.contains("add_bos_token") && tc["add_bos_token"].is_boolean()) {
+                                impl_->add_bos_token = tc["add_bos_token"].get<bool>();
+                            }
+                            if (tc.contains("add_eos_token") && tc["add_eos_token"].is_boolean()) {
+                                impl_->add_eos_token = tc["add_eos_token"].get<bool>();
+                            }
+                            if (tpl_src.empty() && tc.contains("chat_template") && tc["chat_template"].is_string()) {
+                                tpl_src = tc["chat_template"].get<std::string>();
+                            }
+                            if (tc.contains("added_tokens_decoder") && tc["added_tokens_decoder"].is_object()) {
+                                for (auto it = tc["added_tokens_decoder"].begin(); it != tc["added_tokens_decoder"].end(); ++it) {
+                                    if (!it.value().is_object() || !it.value().contains("content")) continue;
+                                    const auto& a = it.value();
+                                    AddedTokenSpec sp_tok;
+                                    sp_tok.id = std::stoi(it.key());
+                                    sp_tok.content = a["content"].get<std::string>();
+                                    sp_tok.special = a.contains("special") && a["special"].is_boolean() ? a["special"].get<bool>() : false;
+                                    sp_tok.single_word = a.contains("single_word") && a["single_word"].is_boolean() ? a["single_word"].get<bool>() : false;
+                                    sp_tok.lstrip = a.contains("lstrip") && a["lstrip"].is_boolean() ? a["lstrip"].get<bool>() : false;
+                                    sp_tok.rstrip = a.contains("rstrip") && a["rstrip"].is_boolean() ? a["rstrip"].get<bool>() : false;
+                                    sp_tok.normalized = a.contains("normalized") && a["normalized"].is_boolean() ? a["normalized"].get<bool>() : false;
+                                    impl_->added_specs.push_back(std::move(sp_tok));
+                                }
+                            }
+                        }
+                    } catch (const std::exception& e) {
+                        set_err(err_out, std::string("tokenizer_config.json parse error: ") + e.what());
+                        return false;
+                    }
+                }
+
+                // Compile PCRE2 SplitRegex pre-tokenizer
+                PreTokStep step;
+                step.kind = PreTokStep::Kind::SplitRegex;
+                step.behavior = SplitBehavior::Isolated;
+                step.invert = false;
+                std::string re_err;
+                if (!step.regex.compile(pat, re_err)) {
+                    set_err(err_out, "tiktoken pretokenize_regex compile failed: " + re_err);
+                    return false;
+                }
+                impl_->pretokenizers.push_back(std::move(step));
+
+                auto find_added = [&](const std::string& tok) -> int32_t {
+                    if (tok.empty()) return -1;
+                    for (const auto& sp_tok : impl_->added_specs) {
+                        if (sp_tok.content == tok) return sp_tok.id;
+                    }
+                    auto it = impl_->piece_to_id.find(tok);
+                    return (it != impl_->piece_to_id.end()) ? it->second : -1;
+                };
+                impl_->bos_id = find_added(impl_->bos_token);
+                impl_->eos_id = find_added(impl_->eos_token);
+                impl_->raw_added_matcher.build(impl_->added_specs, false);
+                impl_->norm_added_matcher.build(impl_->added_specs, true);
+
+                // Fallback ChatML template if repo omitted chat_template.jinja (e.g. Morrowmake FITQ repos)
+                if (tpl_src.empty() && find_added("<|im_start|>") >= 0 && find_added("<|im_end|>") >= 0) {
+                    const bool has_qwen_vision = (find_added("<|vision_start|>") >= 0 &&
+                                                  find_added("<|image_pad|>") >= 0 &&
+                                                  find_added("<|vision_end|>") >= 0);
+                    tpl_src =
+                        "{% for message in messages %}"
+                        "<|im_start|>{{ message.role }}\n"
+                        "{% if message.content is string %}{{ message.content }}"
+                        "{% elif message.content is iterable %}"
+                        "{% for part in message.content %}"
+                        "{% if part.type == 'text' %}{{ part.text }}" +
+                        std::string(has_qwen_vision
+                            ? "{% elif part.type == 'image_url' or part.type == 'image' or part.type == 'input_image' %}"
+                              "<|vision_start|><|image_pad|><|vision_end|>"
+                            : "") +
+                        "{% endif %}"
+                        "{% endfor %}"
+                        "{% endif %}"
+                        "<|im_end|>\n"
+                        "{% endfor %}"
+                        "{% if add_generation_prompt %}<|im_start|>assistant\n"
+                        "{% if enable_thinking is defined and enable_thinking is false %}<think>\n\n</think>\n\n{% endif %}"
+                        "{% endif %}";
+                }
+                if (!tpl_src.empty()) {
+                    impl_->template_uses_enable_thinking = (tpl_src.find("enable_thinking") != std::string::npos);
+                    try {
+                        impl_->chat_tpl = std::make_unique<minja::chat_template>(
+                            tpl_src, impl_->bos_token, impl_->eos_token);
+                    } catch (const std::exception& e) {
+                        set_err(err_out, std::string("minja chat_template parse error: ") + e.what());
+                        return false;
+                    }
+                }
+
+                impl_->is_loaded = true;
+                return true;
+            }
+            set_err(err_out, "could not read " + base + "tokenizer.json (or tokenizer-compat/tokenizer.json or tiktoken.model)");
             return false;
         }
     }

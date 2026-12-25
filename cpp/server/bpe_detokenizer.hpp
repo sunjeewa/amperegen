@@ -225,7 +225,126 @@ public:
         std::string sep = (!model_dir.empty() && (model_dir.back() == '/' || model_dir.back() == '\\')) ? "" : "/";
         std::string tok_path = model_dir + sep + "tokenizer.json";
         std::string cfg_path = model_dir + sep + "tokenizer_config.json";
-        return load_from_files(tok_path, cfg_path, err_out);
+        std::string tok_data;
+        if (read_file_all(tok_path, tok_data)) {
+            std::string cfg_data;
+            read_file_all(cfg_path, cfg_data);
+            return load_from_json_strings(tok_data, cfg_data, err_out);
+        }
+        std::string compat_tok = model_dir + sep + "tokenizer-compat" + sep + "tokenizer.json";
+        if (read_file_all(compat_tok, tok_data)) {
+            std::string cfg_data;
+            if (!read_file_all(model_dir + sep + "tokenizer-compat" + sep + "tokenizer_config.json", cfg_data)) {
+                read_file_all(cfg_path, cfg_data);
+            }
+            return load_from_json_strings(tok_data, cfg_data, err_out);
+        }
+        std::string tik_path = model_dir + sep + "tiktoken.model";
+        std::string tik_data;
+        if (read_file_all(tik_path, tik_data)) {
+            std::string cfg_data;
+            read_file_all(cfg_path, cfg_data);
+            return load_from_tiktoken_strings(tik_data, cfg_data, err_out);
+        }
+        set_err(err_out, "could not read " + tok_path + " (or tiktoken.model)");
+        return false;
+    }
+
+    bool load_from_tiktoken_strings(std::string_view tiktoken_data,
+                                    std::string_view tokenizer_config_json = {},
+                                    std::string* err_out = nullptr) {
+        clear();
+        entries_.reserve(262144);
+        arena_.reserve(4 * 1024 * 1024);
+
+        auto b64_val = [](unsigned char c) -> int {
+            if (c >= 'A' && c <= 'Z') return c - 'A';
+            if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+            if (c >= '0' && c <= '9') return c - '0' + 52;
+            if (c == '+') return 62;
+            if (c == '/') return 63;
+            return -1;
+        };
+
+        std::string decoded;
+        size_t pos = 0;
+        const size_t n = tiktoken_data.size();
+        while (pos < n) {
+            size_t eol = tiktoken_data.find('\n', pos);
+            if (eol == std::string_view::npos) eol = n;
+            std::string_view line = tiktoken_data.substr(pos, eol - pos);
+            pos = (eol < n) ? (eol + 1) : n;
+            if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+            if (line.empty()) continue;
+
+            size_t sp = line.find(' ');
+            if (sp == std::string_view::npos || sp == 0 || sp + 1 >= line.size()) continue;
+            std::string_view b64 = line.substr(0, sp);
+            std::string_view rank_sv = line.substr(sp + 1);
+            int64_t rank = 0;
+            bool ok_rank = true;
+            for (char ch : rank_sv) {
+                if (ch < '0' || ch > '9') { ok_rank = false; break; }
+                rank = rank * 10 + (ch - '0');
+                if (rank >= kMaxTokenId) { ok_rank = false; break; }
+            }
+            if (!ok_rank) continue;
+
+            decoded.clear();
+            decoded.reserve((b64.size() * 3) / 4 + 3);
+            int val = 0, valb = -8;
+            for (unsigned char c : b64) {
+                if (c == '=') break;
+                int d = b64_val(c);
+                if (d < 0) { ok_rank = false; break; }
+                val = (val << 6) | d;
+                valb += 6;
+                if (valb >= 0) {
+                    decoded.push_back(static_cast<char>((val >> valb) & 0xFF));
+                    valb -= 8;
+                }
+            }
+            if (!ok_rank) continue;
+            set_token(static_cast<int32_t>(rank), decoded, false, false);
+        }
+
+        if (entries_.empty()) {
+            clear();
+            set_err(err_out, "tiktoken.model: no valid token entries parsed");
+            return false;
+        }
+
+        struct AddedSpec {
+            int32_t id = -1;
+            std::string content;
+            bool special = false;
+        };
+        if (!tokenizer_config_json.empty()) {
+            bool clean_up_spaces = false;
+            std::vector<AddedSpec> cfg_added;
+            if (!parse_tokenizer_config(tokenizer_config_json, clean_up_spaces, cfg_added)) {
+                clear();
+                set_err(err_out, "tokenizer_config.json: parse error");
+                return false;
+            }
+            for (const auto& a : cfg_added) {
+                if (a.id < 0 || a.id >= kMaxTokenId) continue;
+                set_token(a.id, a.content, true, a.special);
+            }
+        }
+
+        valid_count_ = 0;
+        added_count_ = 0;
+        for (const auto& e : entries_) {
+            if (e.flags & kFlagValid) ++valid_count_;
+            if (e.flags & kFlagAdded) ++added_count_;
+        }
+        loaded_ = (valid_count_ > 0);
+        if (!loaded_) {
+            set_err(err_out, "tiktoken.model: empty vocabulary");
+            return false;
+        }
+        return true;
     }
 
     bool load_from_files(const std::string& tokenizer_json_path,

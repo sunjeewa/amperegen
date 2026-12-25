@@ -122,13 +122,21 @@ struct JsonCursor {
 };
 
 DType parse_dtype(const std::string& d) {
+    if (d == "BOOL") return DType::BOOL;
     if (d == "BF16") return DType::BF16;
     if (d == "F16") return DType::FP16;
     if (d == "F32") return DType::FP32;
+    if (d == "F64") return DType::FP64;
     if (d == "F8_E4M3") return DType::F8_E4M3;
-    if (d == "I32") return DType::INT32;
-    if (d == "I64") return DType::INT64;
+    if (d == "F8_E5M2") return DType::F8_E5M2;
+    if (d == "I8") return DType::INT8;
     if (d == "U8") return DType::U8;
+    if (d == "I16") return DType::INT16;
+    if (d == "U16") return DType::U16;
+    if (d == "I32") return DType::INT32;
+    if (d == "U32") return DType::U32;
+    if (d == "I64") return DType::INT64;
+    if (d == "U64") return DType::U64;
     return DType::UNKNOWN;
 }
 
@@ -262,7 +270,8 @@ void SafetensorsFile::open(const std::string& path) {
                         std::string field = cur.parse_string();
                         cur.expect(':');
                         if (field == "dtype") {
-                            ti.dtype = parse_dtype(cur.parse_string());
+                            ti.dtype_str = cur.parse_string();
+                            ti.dtype = parse_dtype(ti.dtype_str);
                         } else if (field == "shape") {
                             cur.expect('[');
                             if (cur.peek() != ']') {

@@ -1,5 +1,7 @@
 #include "model/qwen4_vision.hpp"
+#include "kernels/fitq_kernels.cuh"
 #include "kernels/qwen4_vision.cuh"
+#include "loader/fitq.hpp"
 #include "loader/safetensors.hpp"
 #include "server/json_lite.hpp"
 
@@ -118,6 +120,180 @@ bool Qwen4VisionModel::load_weights(
     }
 
     img_cfg = Qwen4ImageConfig::load_from_dir(model_dir, max_pixels_override);
+
+    // FITQ 2.0 vision path: unpack & unrotate fq6/plain8 model.visual.* weights to BF16 on GPU!
+    std::string fitq_path = find_fitq_checkpoint(model_dir);
+    if (!fitq_path.empty()) {
+        FitqFile ff;
+        try {
+            ff.open(fitq_path, /*verify_sha256=*/false);
+        } catch (...) {
+            return false;
+        }
+        if (!ff.has("model.visual.patch_embed.proj.weight") ||
+            !ff.has("model.visual.merger.linear_fc2.weight")) {
+            return false;
+        }
+
+        auto rec_numel = [&](const std::string& name) -> size_t {
+            size_t n = 1;
+            for (int64_t d : ff.require_known(name).shape) n *= (size_t)d;
+            return n;
+        };
+        auto rec_bf16_bytes = [&](const std::string& name) -> size_t {
+            size_t nb = rec_numel(name) * sizeof(__nv_bfloat16);
+            return (nb + 255ULL) & ~255ULL;
+        };
+
+        size_t total_bytes = 0;
+        size_t max_mat_elems = 0;
+        auto account = [&](const std::string& name) {
+            size_t ne = rec_numel(name);
+            max_mat_elems = std::max(max_mat_elems, ne);
+            total_bytes += rec_bf16_bytes(name);
+        };
+        account("model.visual.patch_embed.proj.weight");
+        account("model.visual.patch_embed.proj.bias");
+        account("model.visual.pos_embed.weight");
+        for (int l = 0; l < cfg.depth; ++l) {
+            std::string p = "model.visual.blocks." + std::to_string(l) + ".";
+            account(p + "norm1.weight"); account(p + "norm1.bias");
+            account(p + "attn.qkv.weight"); account(p + "attn.qkv.bias");
+            account(p + "attn.proj.weight"); account(p + "attn.proj.bias");
+            account(p + "norm2.weight"); account(p + "norm2.bias");
+            account(p + "mlp.linear_fc1.weight"); account(p + "mlp.linear_fc1.bias");
+            account(p + "mlp.linear_fc2.weight"); account(p + "mlp.linear_fc2.bias");
+        }
+        account("model.visual.merger.norm.weight"); account("model.visual.merger.norm.bias");
+        account("model.visual.merger.linear_fc1.weight"); account("model.visual.merger.linear_fc1.bias");
+        account("model.visual.merger.linear_fc2.weight"); account("model.visual.merger.linear_fc2.bias");
+        total_bytes += 2ULL * 1024 * 1024;
+
+        weights.arena.init(total_bytes);
+        GpuArena tmp_raw;
+        tmp_raw.init(32ULL * 1024 * 1024);
+        float* d_tmp_f32 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tmp_f32, max_mat_elems * sizeof(float)));
+
+        auto upload_fitq_bf16 = [&](const std::string& name) -> const __nv_bfloat16* {
+            const auto& rec = ff.require_known(name);
+            size_t numel = rec_numel(name);
+            __nv_bfloat16* dst = weights.arena.alloc_typed<__nv_bfloat16>(numel);
+            if (rec.kind == FitqKind::EXACT) {
+                const uint8_t* src = ff.part_ptr(rec, "data");
+                if (rec.dtype == FitqExactDType::BF16) {
+                    CUDA_CHECK(cudaMemcpyAsync(dst, src, numel * 2, cudaMemcpyHostToDevice, stream));
+                } else if (rec.dtype == FitqExactDType::F32) {
+                    std::vector<__nv_bfloat16> tmp(numel);
+                    const float* fp = reinterpret_cast<const float*>(src);
+                    for (size_t i = 0; i < numel; ++i) tmp[i] = __float2bfloat16(fp[i]);
+                    CUDA_CHECK(cudaMemcpyAsync(dst, tmp.data(), numel * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                } else if (rec.dtype == FitqExactDType::F16) {
+                    std::vector<__nv_bfloat16> tmp(numel);
+                    const __half* hp = reinterpret_cast<const __half*>(src);
+                    for (size_t i = 0; i < numel; ++i) tmp[i] = __float2bfloat16(__half2float(hp[i]));
+                    CUDA_CHECK(cudaMemcpyAsync(dst, tmp.data(), numel * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                } else {
+                    throw std::runtime_error("FITQ2 vision unsupported exact dtype for " + name);
+                }
+                return dst;
+            }
+            if (rec.kind != FitqKind::PACKED && rec.kind != FitqKind::PLAIN8) {
+                throw std::runtime_error("FITQ2 vision unsupported kind for " + name);
+            }
+            const int N = (int)rec.shape[0];
+            const int K = (int)rec.shape[1];
+            tmp_raw.reset();
+            const char* dp = (rec.kind == FitqKind::PACKED) ? "streams" : "u8";
+            size_t dnb = rec.part(dp).nbytes;
+            void* d_data = tmp_raw.alloc(dnb, 256);
+            CUDA_CHECK(cudaMemcpyAsync(d_data, ff.part_ptr(rec, dp), dnb, cudaMemcpyHostToDevice, stream));
+
+            const float* sr32 = reinterpret_cast<const float*>(ff.part_ptr(rec, "s_row"));
+            float mult = (rec.kind == FitqKind::PACKED) ? rec.unit : 1.0f;
+            std::vector<float> sr_eff((size_t)N);
+            for (int r = 0; r < N; ++r) sr_eff[(size_t)r] = mult * sr32[r];
+            float* d_sr = tmp_raw.alloc_typed<float>((size_t)N);
+            CUDA_CHECK(cudaMemcpyAsync(d_sr, sr_eff.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice, stream));
+
+            const uint32_t* d_in_signs = nullptr;
+            if (rec.rot_in > 1) {
+                const auto& srec = ff.require_known(rec.sign_in);
+                size_t nb = srec.part("bits").nbytes;
+                uint32_t* p = tmp_raw.alloc_typed<uint32_t>(nb / 4);
+                CUDA_CHECK(cudaMemcpyAsync(p, ff.part_ptr(srec, "bits"), nb, cudaMemcpyHostToDevice, stream));
+                d_in_signs = p;
+            }
+            const uint32_t* d_out_signs = nullptr;
+            if (rec.rot_out > 1) {
+                size_t nb = rec.part("out_signs").nbytes;
+                uint32_t* p = tmp_raw.alloc_typed<uint32_t>(nb / 4);
+                CUDA_CHECK(cudaMemcpyAsync(p, ff.part_ptr(rec, "out_signs"), nb, cudaMemcpyHostToDevice, stream));
+                d_out_signs = p;
+            }
+            FitqLinearWeight w;
+            w.data = d_data;
+            w.s_row_eff = d_sr;
+            w.in_signs = d_in_signs;
+            w.out_signs = d_out_signs;
+            w.N = N;
+            w.K = K;
+            w.rot_in = (uint16_t)rec.rot_in;
+            w.rot_out = (uint16_t)rec.rot_out;
+            w.a8_block_size = (uint16_t)ff.a8_block_size();
+            w.code_id = (rec.kind == FitqKind::PACKED) ? (uint8_t)rec.code : (uint8_t)FitqCode::PLAIN8;
+            fitq_dequant_unrotate_to_bf16_launch(w, dst, d_tmp_f32, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            return dst;
+        };
+
+        try {
+            weights.patch_proj_w = upload_fitq_bf16("model.visual.patch_embed.proj.weight");
+            weights.patch_proj_b = upload_fitq_bf16("model.visual.patch_embed.proj.bias");
+            weights.pos_embed_w  = upload_fitq_bf16("model.visual.pos_embed.weight");
+            weights.blocks.resize(cfg.depth);
+            for (int l = 0; l < cfg.depth; ++l) {
+                std::string p = "model.visual.blocks." + std::to_string(l) + ".";
+                auto& b = weights.blocks[l];
+                b.norm1_w   = upload_fitq_bf16(p + "norm1.weight");
+                b.norm1_b   = upload_fitq_bf16(p + "norm1.bias");
+                b.qkv_w     = upload_fitq_bf16(p + "attn.qkv.weight");
+                b.qkv_b     = upload_fitq_bf16(p + "attn.qkv.bias");
+                b.proj_w    = upload_fitq_bf16(p + "attn.proj.weight");
+                b.proj_b    = upload_fitq_bf16(p + "attn.proj.bias");
+                b.norm2_w   = upload_fitq_bf16(p + "norm2.weight");
+                b.norm2_b   = upload_fitq_bf16(p + "norm2.bias");
+                b.mlp_fc1_w = upload_fitq_bf16(p + "mlp.linear_fc1.weight");
+                b.mlp_fc1_b = upload_fitq_bf16(p + "mlp.linear_fc1.bias");
+                b.mlp_fc2_w = upload_fitq_bf16(p + "mlp.linear_fc2.weight");
+                b.mlp_fc2_b = upload_fitq_bf16(p + "mlp.linear_fc2.bias");
+            }
+            weights.merger_norm_w = upload_fitq_bf16("model.visual.merger.norm.weight");
+            weights.merger_norm_b = upload_fitq_bf16("model.visual.merger.norm.bias");
+            weights.merger_fc1_w  = upload_fitq_bf16("model.visual.merger.linear_fc1.weight");
+            weights.merger_fc1_b  = upload_fitq_bf16("model.visual.merger.linear_fc1.bias");
+            weights.merger_fc2_w  = upload_fitq_bf16("model.visual.merger.linear_fc2.weight");
+            weights.merger_fc2_b  = upload_fitq_bf16("model.visual.merger.linear_fc2.bias");
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        } catch (...) {
+            cudaFree(d_tmp_f32);
+            tmp_raw.release();
+            weights.arena.release();
+            throw;
+        }
+        cudaFree(d_tmp_f32);
+        tmp_raw.release();
+        loaded_ = true;
+        double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr,
+                "[qwen4_vision] Loaded FITQ2->BF16 ViT (%dL, H=%d, heads=%d, D=%d -> %d, patch=%d, merge=%d, max_px=%d): VRAM=%.2f GB in %.2fs\n",
+                cfg.depth, cfg.hidden_size, cfg.num_heads, cfg.head_dim(), cfg.out_hidden_size,
+                cfg.patch_size, cfg.spatial_merge_size, img_cfg.max_pixels,
+                (double)weights.arena.used() / 1e9, sec);
+        return true;
+    }
 
     // Open safetensors shards and check whether model.visual.* weights are present
     SafetensorsShards shards;

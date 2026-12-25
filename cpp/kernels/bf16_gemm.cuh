@@ -24,7 +24,8 @@ void bf16_tc_gemm_tn_launch(
     cudaStream_t stream,
     bool accumulate = false,
     float softcap = 0.0f,
-    int batch_count = 1);
+    int batch_count = 1,
+    int ld_c = 0);
 
 // Fused 3-input QKV projection for Inkling-2-Mini non-shared visits (1 <= M <= 16, K % 64 == 0,
 // N_q/N_k/N_v multiples of 32): single kernel launch computing

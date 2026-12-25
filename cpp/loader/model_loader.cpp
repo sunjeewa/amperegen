@@ -1,5 +1,7 @@
 #include "loader/model_loader.hpp"
+#include "kernels/fitq_kernels.cuh"
 #include "kernels/qwen4_kernels.cuh"
+#include "loader/fitq.hpp"
 #include "loader/safetensors.hpp"
 #include "server/json_lite.hpp"
 #include "weights/staging_uploader.hpp"
@@ -250,6 +252,175 @@ void load_draft_weights(
 
     dst.spec = parse_dflash2_spec(draft_dir);
     const auto& spec = dst.spec;
+
+    // FITQ 2.0 standalone drafter path (plain8 / fq4 / fq5 / fq6 -> unpack+unrotate to BF16/FP8 on GPU)
+    std::string fitq_path = find_fitq_checkpoint(draft_dir);
+    if (!fitq_path.empty()) {
+        FitqFile ff;
+        ff.open(fitq_path, /*verify_sha256=*/false);
+        const WeightBackend* fp8_backend = nullptr;
+        if (quantize_to_fp8) {
+            fp8_backend = WeightRegistry::find("qwen_fp8");
+            if (!fp8_backend) quantize_to_fp8 = false;
+        }
+        dst.use_fp8 = quantize_to_fp8;
+        dst.use_nvfp4 = false;
+        dst.nvfp4_all_normal_scales = false;
+
+        const size_t H = (size_t)spec.hidden_size;
+        const size_t I = (size_t)spec.intermediate_size;
+        const size_t Q = (size_t)spec.q_dim();
+        const size_t KV = (size_t)spec.kv_dim();
+        const size_t QKV = (size_t)spec.qkv_dim();
+        const size_t FC = (size_t)spec.fc_in_dim();
+        const size_t CP = (size_t)spec.conv_proj_out();
+        const size_t V = (size_t)spec.vocab_size;
+        const size_t R = (size_t)spec.selector_rank;
+        const size_t L = (size_t)spec.num_layers;
+
+        size_t bf16_fixed = (2 * H + 2 * V * R + R * H) * 2 +
+                            L * ((2 * H + 2 * (size_t)spec.head_dim) + (2 * 4 * H) + (2 * CP * H)) * 2;
+        size_t linear_elems = H * FC + L * (QKV * H + (quantize_to_fp8 ? (2 * KV * H) : 0) + H * Q + 2 * I * H + H * I);
+        size_t linear_bytes = quantize_to_fp8 ? (linear_elems + linear_elems / 6) : (linear_elems * 2);
+        dst.arena.init(bf16_fixed + linear_bytes + 128ULL * 1024 * 1024);
+
+        size_t max_mat = std::max({H * FC, 2 * I * H, QKV * H, V * R});
+        GpuArena tmp_raw;
+        tmp_raw.init(std::max<size_t>(max_mat * 2 + 16ULL * 1024 * 1024, 64ULL * 1024 * 1024));
+        float* d_tmp_f32 = nullptr;
+        __nv_bfloat16* d_tmp_bf16 = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_tmp_f32, max_mat * sizeof(float)));
+        if (quantize_to_fp8) CUDA_CHECK(cudaMalloc(&d_tmp_bf16, max_mat * sizeof(__nv_bfloat16)));
+
+        auto unpack_into = [&](const std::string& name, __nv_bfloat16* d_dst) {
+            const auto& rec = ff.require_known(name);
+            size_t numel = 1;
+            for (int64_t d : rec.shape) numel *= (size_t)d;
+            if (rec.kind == FitqKind::EXACT) {
+                CUDA_CHECK(cudaMemcpyAsync(d_dst, ff.part_ptr(rec, "data"), numel * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                return;
+            }
+            const int N = (int)rec.shape[0];
+            const int K = (int)rec.shape[1];
+            tmp_raw.reset();
+            const char* dp = (rec.kind == FitqKind::PACKED) ? "streams" : "u8";
+            size_t dnb = rec.part(dp).nbytes;
+            void* d_data = tmp_raw.alloc(dnb, 256);
+            CUDA_CHECK(cudaMemcpyAsync(d_data, ff.part_ptr(rec, dp), dnb, cudaMemcpyHostToDevice, stream));
+            const float* sr32 = reinterpret_cast<const float*>(ff.part_ptr(rec, "s_row"));
+            float mult = (rec.kind == FitqKind::PACKED) ? rec.unit : 1.0f;
+            std::vector<float> sr_eff((size_t)N);
+            for (int r = 0; r < N; ++r) sr_eff[(size_t)r] = mult * sr32[r];
+            float* d_sr = tmp_raw.alloc_typed<float>((size_t)N);
+            CUDA_CHECK(cudaMemcpyAsync(d_sr, sr_eff.data(), (size_t)N * sizeof(float), cudaMemcpyHostToDevice, stream));
+            const uint32_t* d_in_signs = nullptr;
+            if (rec.rot_in > 1) {
+                const auto& srec = ff.require_known(rec.sign_in);
+                size_t nb = srec.part("bits").nbytes;
+                uint32_t* p = tmp_raw.alloc_typed<uint32_t>(nb / 4);
+                CUDA_CHECK(cudaMemcpyAsync(p, ff.part_ptr(srec, "bits"), nb, cudaMemcpyHostToDevice, stream));
+                d_in_signs = p;
+            }
+            const uint32_t* d_out_signs = nullptr;
+            if (rec.rot_out > 1) {
+                size_t nb = rec.part("out_signs").nbytes;
+                uint32_t* p = tmp_raw.alloc_typed<uint32_t>(nb / 4);
+                CUDA_CHECK(cudaMemcpyAsync(p, ff.part_ptr(rec, "out_signs"), nb, cudaMemcpyHostToDevice, stream));
+                d_out_signs = p;
+            }
+            FitqLinearWeight w;
+            w.data = d_data; w.s_row_eff = d_sr; w.in_signs = d_in_signs; w.out_signs = d_out_signs;
+            w.N = N; w.K = K; w.rot_in = (uint16_t)rec.rot_in; w.rot_out = (uint16_t)rec.rot_out;
+            w.a8_block_size = (uint16_t)ff.a8_block_size();
+            w.code_id = (rec.kind == FitqKind::PACKED) ? (uint8_t)rec.code : (uint8_t)FitqCode::PLAIN8;
+            fitq_dequant_unrotate_to_bf16_launch(w, d_dst, d_tmp_f32, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+        auto load_bf16 = [&](const std::string& name) -> __nv_bfloat16* {
+            size_t ne = 1;
+            for (int64_t d : ff.require_known(name).shape) ne *= (size_t)d;
+            auto* d = dst.arena.alloc_typed<__nv_bfloat16>(ne);
+            unpack_into(name, d);
+            return d;
+        };
+        auto load_fused_bf16 = [&](const std::vector<std::string>& names) -> __nv_bfloat16* {
+            size_t tot = 0;
+            for (const auto& n : names) {
+                size_t ne = 1; for (int64_t d : ff.require_known(n).shape) ne *= (size_t)d;
+                tot += ne;
+            }
+            auto* d = dst.arena.alloc_typed<__nv_bfloat16>(tot);
+            size_t off = 0;
+            for (const auto& n : names) {
+                size_t ne = 1; for (int64_t d : ff.require_known(n).shape) ne *= (size_t)d;
+                unpack_into(n, d + off);
+                off += ne;
+            }
+            return d;
+        };
+        auto load_fused_fp8 = [&](const std::vector<std::string>& names, int rows, int cols, QuantLinearWeight& out_q) {
+            size_t off = 0;
+            for (const auto& n : names) {
+                size_t ne = 1; for (int64_t d : ff.require_known(n).shape) ne *= (size_t)d;
+                unpack_into(n, d_tmp_bf16 + off);
+                off += ne;
+            }
+            fp8_backend->quantize_from_bf16_device(d_tmp_bf16, rows, cols, dst.arena, out_q, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+
+        try {
+            if (quantize_to_fp8) load_fused_fp8({"fc.weight"}, spec.hidden_size, spec.fc_in_dim(), dst.fc_fp8);
+            else dst.fc_bf16 = load_bf16("fc.weight");
+            dst.hidden_norm = load_bf16("hidden_norm.weight");
+            dst.final_norm = load_bf16("norm.weight");
+            dst.pred_codebook = load_bf16("candidate_selector.predecessor_codebook");
+            dst.succ_codebook = load_bf16("candidate_selector.successor_codebook");
+            dst.selector_hidden_proj = load_bf16("candidate_selector.hidden_projection.weight");
+            for (int l = 0; l < spec.num_layers; ++l) {
+                auto& lw = dst.layers[l];
+                std::string p = "layers." + std::to_string(l) + ".";
+                lw.input_layernorm = load_bf16(p + "input_layernorm.weight");
+                lw.post_attention_layernorm = load_bf16(p + "post_attention_layernorm.weight");
+                lw.q_norm = load_bf16(p + "self_attn.q_norm.weight");
+                lw.k_norm = load_bf16(p + "self_attn.k_norm.weight");
+                lw.attn_conv_base = load_bf16(p + "attention_conv.base_kernel");
+                lw.attn_conv_proj = load_bf16(p + "attention_conv.kernel_projection.weight");
+                lw.mlp_conv_base = load_bf16(p + "mlp_conv.base_kernel");
+                lw.mlp_conv_proj = load_bf16(p + "mlp_conv.kernel_projection.weight");
+                if (quantize_to_fp8) {
+                    load_fused_fp8({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"},
+                                   spec.qkv_dim(), spec.hidden_size, lw.qkv_fp8);
+                    load_fused_fp8({p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"},
+                                   spec.kv_dim() * 2, spec.hidden_size, lw.kv_only_fp8);
+                    load_fused_fp8({p + "self_attn.o_proj.weight"}, spec.hidden_size, spec.q_dim(), lw.o_fp8);
+                    load_fused_fp8({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"},
+                                   spec.intermediate_size * 2, spec.hidden_size, lw.gate_up_fp8);
+                    load_fused_fp8({p + "mlp.down_proj.weight"}, spec.hidden_size, spec.intermediate_size, lw.down_fp8);
+                } else {
+                    lw.qkv_bf16 = load_fused_bf16({p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"});
+                    lw.kv_only_bf16 = lw.qkv_bf16 + (size_t)spec.q_dim() * spec.hidden_size;
+                    lw.o_bf16 = load_bf16(p + "self_attn.o_proj.weight");
+                    lw.gate_up_bf16 = load_fused_bf16({p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"});
+                    lw.down_bf16 = load_bf16(p + "mlp.down_proj.weight");
+                }
+            }
+        } catch (...) {
+            if (d_tmp_bf16) cudaFree(d_tmp_bf16);
+            cudaFree(d_tmp_f32);
+            tmp_raw.release();
+            throw;
+        }
+        if (d_tmp_bf16) cudaFree(d_tmp_bf16);
+        cudaFree(d_tmp_f32);
+        tmp_raw.release();
+        double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        fprintf(stderr, "[loader] DFlash2 FITQ2 draft loaded (%s, H=%d, %dL, %dQ/%dKV, b=%d) in %.2f s (%.2f GB VRAM)\n",
+                quantize_to_fp8 ? "FITQ2->FP8" : "FITQ2->BF16", spec.hidden_size, spec.num_layers,
+                spec.num_q_heads, spec.num_kv_heads, spec.block_size, elapsed, dst.arena.used() / 1e9);
+        return;
+    }
 
     SafetensorsFile sf;
     sf.open(draft_dir + "/model.safetensors");

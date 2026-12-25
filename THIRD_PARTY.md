@@ -6,6 +6,12 @@ Model math reference, Gated DeltaNet recurrence ordering, DFlash2 speculative de
 (`2^120`) BF16 dequantization technique were verified against and inspired by SGLang 0.5.20
 (Copyright SGLang Team, Apache License 2.0) and Flash Linear Attention (FLA, MIT License).
 
+## FITQ 2.0 (Apache-2.0 / CC-BY-4.0)
+The FITQ 2.0 container v2 reader (`cpp/loader/fitq.*`), 15-code trellis codebook (`fq0p5`–`fq6`),
+block-A8 quantization, and `sm_80+` INT8 Tensor Core kernels (`cpp/kernels/fitq_kernels.*`) are
+implemented from and verified against the FITQ 2.0 specification and reference vectors by
+Morrowmake ([github.com/Morrowmake/fitq](https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0).
+
 ## minja (MIT)
 Vendored under `third_party/minja/` (Copyright 2024 Google LLC, MIT License,
 [third_party/minja/LICENSE](third_party/minja/LICENSE)) for native C++ Jinja2 chat-template execution.

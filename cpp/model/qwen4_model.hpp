@@ -139,6 +139,14 @@ struct Qwen4Workspace {
     float* d_fp8_splitk_scratch = nullptr;
     __nv_bfloat16* d_fp8_bf16_scratch = nullptr;
 
+    // Optional FITQ 2.0 block-A8 activation & MoE scratch (allocated only when weights.is_fitq == true)
+    FitqActScratch fitq_act;
+    __nv_bfloat16* moe_fitq_w13_out = nullptr; // [max_tokens * 8, 1024]
+    int8_t* moe_fitq_mid_i8 = nullptr;         // [max_tokens * 8, 512]
+    float* moe_fitq_mid_scale = nullptr;       // [max_tokens * 8, 32] (block-A8 scales for I=512, b_a8>=16)
+    float* moe_fitq_mid_wsum = nullptr;        // [max_tokens * 8]
+    int32_t* moe_fitq_expert_sorted = nullptr; // [max_tokens * 8]
+
     // Non-destructive spec verify staging (committed selectively by commit_verify!)
     __nv_bfloat16* gdn_ver_conv_out[Qwen4Config::NUM_GDN_LAYERS] = {};
     __nv_bfloat16* gdn_ver_ba[Qwen4Config::NUM_GDN_LAYERS] = {};
@@ -213,7 +221,8 @@ public:
         const std::string& model_dir,
         const std::string& ple_offload = "auto",
         const std::string& embed_offload = "auto",
-        const std::string& dense_fp8_mode = "auto");
+        const std::string& dense_fp8_mode = "auto",
+        const std::string& ple_fp8_mode = "auto");
     void init_workspace_and_pools(
         int max_prefill_chunk,
         int max_state_slots,

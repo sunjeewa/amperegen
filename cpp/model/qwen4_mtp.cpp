@@ -211,7 +211,9 @@ void Qwen4MTPModel::init(
     const char* lm_mode_env = std::getenv("AMPEREGEN_QWEN4_MTP_LM_HEAD");
     std::string lm_mode = (lm_mode_env && lm_mode_env[0]) ? std::string(lm_mode_env) : std::string("int4");
     const char* draft_lm_label = "bf16";
-    if (target.weights.lm_head == nullptr && target.weights.lm_head_fp8.valid()) {
+    if (target.weights.lm_head == nullptr && target.weights.lm_head_fitq.valid()) {
+        draft_lm_label = "shared-fitq2";
+    } else if (target.weights.lm_head == nullptr && target.weights.lm_head_fp8.valid()) {
         draft_lm_label = "shared-fp8";
     } else if (lm_mode != "bf16" && target.weights.lm_head != nullptr) {
         const char* want_id = (lm_mode == "fp8") ? "qwen_fp8" : "redhat_int4";
@@ -316,7 +318,11 @@ void Qwen4MTPModel::materialize_prefill(
             }
 
             // 1) MTP Input Fusion
-            launch_embed_lookup(tok_base + off, target.weights.embed_tokens, ws.pf_emb, slen, H, stream);
+            if (target.weights.embed_int8row.valid()) {
+                fitq_embed_int8row_lookup_launch(tok_base + off, target.weights.embed_int8row, ws.pf_emb, slen, stream);
+            } else {
+                launch_embed_lookup(tok_base + off, target.weights.embed_tokens, ws.pf_emb, slen, H, stream);
+            }
             qwen4_group_rmsnorm_plus1_launch(
                 ws.pf_emb, weights.pre_fc_norm_embedding, ws.pf_emb_n, slen, H, H, Qwen4Config::RMS_EPS, stream);
             gemm_bf16_tn_mtp(target.ctx.cublas, ws.pf_emb_n, weights.fc_embedding, ws.pf_e_proj, slen, H, H, stream);
@@ -413,9 +419,15 @@ void Qwen4MTPModel::propose_candidates(
         // 1) MTP Input Fusion (fused embed+rmsnorm + fused fuse_add+attn_hc_rmsnorm + zero cur_hc memcpy!)
         const __nv_bfloat16* cur_hc_ptr = (step == 0) ? ws.cur_hc : ws.pf_fused;
         { cudaEvent_t ev = m_begin();
-          qwen4_embed_rmsnorm_plus1_launch(
-              ws.cur_tok, target.weights.embed_tokens, weights.pre_fc_norm_embedding,
-              ws.pf_emb_n, B, Qwen4Config::RMS_EPS, stream);
+          if (target.weights.embed_int8row.valid()) {
+              fitq_embed_int8row_lookup_launch(ws.cur_tok, target.weights.embed_int8row, ws.pf_emb, B, stream);
+              qwen4_group_rmsnorm_plus1_launch(
+                  ws.pf_emb, weights.pre_fc_norm_embedding, ws.pf_emb_n, B, H, H, Qwen4Config::RMS_EPS, stream);
+          } else {
+              qwen4_embed_rmsnorm_plus1_launch(
+                  ws.cur_tok, target.weights.embed_tokens, weights.pre_fc_norm_embedding,
+                  ws.pf_emb_n, B, Qwen4Config::RMS_EPS, stream);
+          }
           gemm_bf16_tn_mtp(target.ctx.cublas, ws.pf_emb_n, weights.fc_embedding, ws.pf_e_proj, B, H, H, stream);
 
           qwen4_group_rmsnorm_plus1_launch(
@@ -623,6 +635,9 @@ void Qwen4MTPModel::propose_candidates(
               if (draft_lm_head.valid()) {
                   launch_quant_linear(target.ctx.cublas, ws.final_mixed, draft_lm_head, ws.step_logits,
                                       nullptr, nullptr, B, stream);
+              } else if (target.weights.lm_head_fitq.valid()) {
+                  fitq_linear_launch(ws.final_mixed, target.weights.lm_head_fitq, ws.step_logits,
+                                     target.ws.fitq_act, B, stream, 0, target.ctx.cublas);
               } else if (target.weights.lm_head_fp8.valid()) {
                   launch_quant_linear(target.ctx.cublas, ws.final_mixed, target.weights.lm_head_fp8, ws.step_logits,
                                       nullptr, nullptr, B, stream);
@@ -682,7 +697,11 @@ void Qwen4MTPModel::commit_verify(
         B, block_size, max_blocks_per_seq, stream);
 
     // 2) KV-only MTP layer-0 prefix masked to active_lens[b] = commit_lens[b] - 1
-    launch_embed_lookup(ws.commit_tok_ids, target.weights.embed_tokens, ws.pf_emb, total_tok, H, stream);
+    if (target.weights.embed_int8row.valid()) {
+        fitq_embed_int8row_lookup_launch(ws.commit_tok_ids, target.weights.embed_int8row, ws.pf_emb, total_tok, stream);
+    } else {
+        launch_embed_lookup(ws.commit_tok_ids, target.weights.embed_tokens, ws.pf_emb, total_tok, H, stream);
+    }
     qwen4_group_rmsnorm_plus1_launch(
         ws.pf_emb, weights.pre_fc_norm_embedding, ws.pf_emb_n, total_tok, H, H, Qwen4Config::RMS_EPS, stream);
     gemm_bf16_tn_mtp(target.ctx.cublas, ws.pf_emb_n, weights.fc_embedding, ws.pf_e_proj, total_tok, H, H, stream);

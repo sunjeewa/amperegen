@@ -296,7 +296,9 @@ void DFlash2Model::init_for_qwen4(
         ? ((lm_mode_env && lm_mode_env[0]) ? std::string(lm_mode_env) : std::string("int4"))
         : std::string("bf16");
     const char* draft_lm_label = "bf16";
-    if (target.weights.lm_head == nullptr && target.weights.lm_head_fp8.valid()) {
+    if (target.weights.lm_head == nullptr && target.weights.lm_head_fitq.valid()) {
+        draft_lm_label = "shared-fitq2";
+    } else if (target.weights.lm_head == nullptr && target.weights.lm_head_fp8.valid()) {
         draft_lm_label = "shared-fp8";
     } else if (lm_mode != "bf16" && target.weights.lm_head != nullptr) {
         const char* want_id = (lm_mode == "fp8") ? "qwen_fp8" : "redhat_int4";
@@ -457,10 +459,14 @@ void DFlash2Model::materialize_context_kv(
     DFlash2TargetView tv;
     tv.cublas = target.ctx.cublas;
     tv.embed_tokens = target.weights.embed_tokens;
+    tv.embed_int8row = target.weights.embed_int8row.valid() ? &target.weights.embed_int8row : nullptr;
     tv.lm_head_bf16 = target.weights.lm_head;
     tv.lm_head_quant = draft_lm_head.valid()
         ? &draft_lm_head
         : (target.weights.lm_head_fp8.valid() ? &target.weights.lm_head_fp8 : nullptr);
+    tv.lm_head_fitq = (!draft_lm_head.valid() && target.weights.lm_head_fitq.valid())
+        ? &target.weights.lm_head_fitq : nullptr;
+    tv.fitq_act = target.weights.is_fitq ? &target.ws.fitq_act : nullptr;
     tv.d_splitk_scratch = ws.d_splitk_scratch;
     tv.d_bf16_w_scratch = ws.d_bf16_w_scratch;
     materialize_context_kv_impl(tv, d_aux_hidden, d_positions, d_draft_slots, num_tokens, stream, d_commit_lens, block_size);
@@ -514,7 +520,10 @@ void DFlash2Model::propose_candidates_impl(
         B, block_size, spec.mask_token_id, stream);
 
     // 2) Embed using shared target embed_tokens!
-    if (tv.embed_u8 != nullptr) {
+    if (tv.embed_int8row != nullptr && tv.embed_int8row->valid()) {
+        fitq_embed_int8row_lookup_launch(
+            d_draft_block_ids_scratch, *tv.embed_int8row, ws.residual, total_T, stream);
+    } else if (tv.embed_u8 != nullptr) {
         launch_muse_nvfp4_embed_lookup(
             d_draft_block_ids_scratch, tv.embed_u8, tv.embed_scale, tv.embed_scale2,
             ws.residual, total_T, H, VOCAB, tv.norm_embed, tv.embed_rms_eps, stream);
@@ -617,6 +626,9 @@ void DFlash2Model::propose_candidates_impl(
         dflash_nvfp4_linear(
             tv.cublas, *tv.lm_head_nvfp4, ws.pred_hidden, ws.cand_logits, pred_T,
             tv.lm_head_nvfp4_normal_scales, tv.d_bf16_w_scratch, tv.d_bf16_w_scratch_bytes, stream);
+    } else if (tv.lm_head_fitq != nullptr && tv.lm_head_fitq->valid() && tv.fitq_act != nullptr) {
+        fitq_linear_launch(
+            ws.pred_hidden, *tv.lm_head_fitq, ws.cand_logits, *tv.fitq_act, pred_T, stream, 0, tv.cublas);
     } else if (tv.lm_head_quant && tv.lm_head_quant->valid() && pred_T <= 64) {
         launch_quant_linear(
             tv.cublas, ws.pred_hidden, *tv.lm_head_quant, ws.cand_logits,
@@ -693,10 +705,14 @@ void DFlash2Model::propose_candidates(
     DFlash2TargetView tv;
     tv.cublas = target.ctx.cublas;
     tv.embed_tokens = target.weights.embed_tokens;
+    tv.embed_int8row = target.weights.embed_int8row.valid() ? &target.weights.embed_int8row : nullptr;
     tv.lm_head_bf16 = target.weights.lm_head;
     tv.lm_head_quant = draft_lm_head.valid()
         ? &draft_lm_head
         : (target.weights.lm_head_fp8.valid() ? &target.weights.lm_head_fp8 : nullptr);
+    tv.lm_head_fitq = (!draft_lm_head.valid() && target.weights.lm_head_fitq.valid())
+        ? &target.weights.lm_head_fitq : nullptr;
+    tv.fitq_act = target.weights.is_fitq ? &target.ws.fitq_act : nullptr;
     tv.d_splitk_scratch = ws.d_splitk_scratch;
     tv.d_bf16_w_scratch = ws.d_bf16_w_scratch;
     propose_candidates_impl(

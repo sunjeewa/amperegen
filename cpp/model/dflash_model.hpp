@@ -1,4 +1,5 @@
 #pragma once
+#include "kernels/fitq_kernels.cuh"
 #include "kernels/kernels.cuh"
 #include "loader/model_loader.hpp"
 #include "model/model_config.hpp"
@@ -65,6 +66,7 @@ struct DraftWorkspace {
 struct DFlash2TargetView {
     cublasHandle_t cublas = nullptr;
     const __nv_bfloat16* embed_tokens = nullptr;
+    const FitqInt8RowTable* embed_int8row = nullptr;
     const uint8_t* embed_u8 = nullptr;
     const uint8_t* embed_scale = nullptr;
     float embed_scale2 = 0.0f;
@@ -73,6 +75,8 @@ struct DFlash2TargetView {
 
     const __nv_bfloat16* lm_head_bf16 = nullptr;
     const QuantLinearWeight* lm_head_quant = nullptr;
+    const FitqLinearWeight* lm_head_fitq = nullptr;
+    FitqActScratch* fitq_act = nullptr;
     const MuseGlimmerNvfp4Fused* lm_head_nvfp4 = nullptr;
     bool lm_head_nvfp4_normal_scales = false;
     float lm_output_multiplier = 1.0f;

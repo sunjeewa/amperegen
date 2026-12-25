@@ -7,6 +7,8 @@
 #include <gtest/gtest.h>
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -282,6 +284,85 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<bool>& info) {
         return info.param ? "ArrayMerges" : "StringMerges";
     });
+
+TEST(NativeTokenizerTiktokenTest, LoadsTiktokenModelAndChatFallback) {
+    auto b64_enc = [](const std::string& in) -> std::string {
+        static constexpr char kB64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        int val = 0, valb = -6;
+        for (unsigned char c : in) {
+            val = (val << 8) + c;
+            valb += 8;
+            while (valb >= 0) {
+                out.push_back(kB64[(val >> valb) & 0x3F]);
+                valb -= 6;
+            }
+        }
+        if (valb > -6) out.push_back(kB64[((val << 8) >> (valb + 8)) & 0x3F]);
+        while (out.size() % 4) out.push_back('=');
+        return out;
+    };
+
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "amperegen_tiktoken_unit_test";
+    fs::create_directories(dir);
+
+    {
+        std::ofstream mf(dir / "tiktoken.model", std::ios::binary);
+        for (int b = 0; b < 256; ++b) {
+            std::string s(1, static_cast<char>(b));
+            mf << b64_enc(s) << " " << b << "\n";
+        }
+        mf << b64_enc("he") << " 256\n";
+        mf << b64_enc("ll") << " 257\n";
+        mf << b64_enc("hell") << " 258\n";
+        mf << b64_enc("hello") << " 259\n";
+    }
+    {
+        std::ofstream cf(dir / "tokenizer_config.json", std::ios::binary);
+        cf << R"JSON({
+            "eos_token": "<|im_end|>",
+            "clean_up_tokenization_spaces": false,
+            "added_tokens_decoder": {
+                "300": {"content": "<|im_start|>", "special": true},
+                "301": {"content": "<|im_end|>", "special": true},
+                "302": {"content": "<|vision_start|>", "special": true},
+                "303": {"content": "<|image_pad|>", "special": true},
+                "304": {"content": "<|vision_end|>", "special": true}
+            }
+        })JSON";
+    }
+
+    NativeTokenizer tok;
+    std::string err;
+    ASSERT_TRUE(tok.load_from_model_dir(dir.string(), &err)) << err;
+    EXPECT_TRUE(tok.loaded());
+    EXPECT_TRUE(tok.has_chat_template());
+
+    auto ids = tok.encode("<|im_start|>hello<|im_end|>");
+    ASSERT_EQ(ids.size(), 3u);
+    EXPECT_EQ(ids[0], 300);
+    EXPECT_EQ(ids[1], 259);
+    EXPECT_EQ(ids[2], 301);
+    EXPECT_EQ(tok.decode(ids, true), "hello");
+    EXPECT_EQ(tok.decode(ids, false), "<|im_start|>hello<|im_end|>");
+
+    Json msgs = Json::parse(R"([{"role":"user","content":"hello"}])");
+    auto cr = tok.render_chat(msgs, nullptr, nullptr, true);
+    EXPECT_NE(cr.rendered_text.find("<|im_start|>user\nhello<|im_end|>"), std::string::npos);
+    EXPECT_NE(cr.rendered_text.find("<|im_start|>assistant\n"), std::string::npos);
+
+    Json mm_msgs = Json::parse(R"([{"role":"user","content":[{"type":"image_url"},{"type":"text","text":"hello"}]}])");
+    auto mm_cr = tok.render_chat(mm_msgs, nullptr, nullptr, true);
+    EXPECT_NE(mm_cr.rendered_text.find("<|vision_start|><|image_pad|><|vision_end|>hello"), std::string::npos);
+    int img_pad_count = 0;
+    for (int32_t id : mm_cr.token_ids) {
+        if (id == 303) ++img_pad_count;
+    }
+    EXPECT_EQ(img_pad_count, 1);
+
+    fs::remove_all(dir);
+}
 
 int run_parity_server(const std::string& model_dir) {
     NativeTokenizer tok;

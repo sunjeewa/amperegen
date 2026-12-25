@@ -2,11 +2,13 @@
 // Labeled "gpu" in CTest; gracefully skips if no supported sm_80+ CUDA GPU is available.
 
 #include "kernels/bf16_gemm.cuh"
+#include "kernels/fitq_kernels.cuh"
 #include "kernels/kernels.cuh"
 #include "kernels/muse_glimmer_kernels.cuh"
 #include "kernels/muse_glimmer_vision.cuh"
 #include "kernels/qwen4_kernels.cuh"
 #include "kernels/qwen4_vision.cuh"
+#include "loader/fitq.hpp"
 #include "runtime/cuda_utils.cuh"
 #include "weights/weight_backend.hpp"
 
@@ -15,7 +17,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -2217,6 +2221,801 @@ TEST(Qwen4KernelTest, MoeOutlierFp16AndNanRouterSafety) {
         cudaFree(d_w); cudaFree(d_w_sorted); cudaFree(d_partial);
         cudaFree(d_ids); cudaFree(d_cur); cudaFree(d_num_tiles);
         cudaFree(d_tok_idx); cudaFree(d_src2dst); cudaFree(d_grp); cudaFree(d_tile_meta);
+    }
+
+    ctx.destroy();
+}
+
+// ============================================================================
+// FITQ 2.0 GPU Kernel Verification:
+//   - All 15 unified fq0p5..fq6 codes + plain8 in canonical input_major [K/16, N/16, W] order
+//   - Normative block-128 dynamic INT8 activation quantization + rot_in=128 + rot_out=128
+//   - BM=8 decode, BM=32 prefill, SPLIT_K, and load-time GPU unpack+unrotate to BF16
+//   - Mixed-code 256-expert Qwen4 MoE decode (inside CUDA Graph!) + grouped prefill
+// ============================================================================
+TEST(Fitq2KernelTest, All15CodesAndPlain8GemmBlock128A8AndUnpack) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    auto det_u32 = [](uint64_t seed) -> uint32_t {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>((seed >> 16) ^ (seed >> 40));
+    };
+
+    constexpr int N = 256;
+    constexpr int K = 512;
+    constexpr int ROT_IN = 128;
+    constexpr int ROT_OUT = 128;
+    constexpr int B_A8 = 128;
+    constexpr int N_BLKS = K / B_A8; // 4
+
+    // Deterministic input signs [K/32] and output signs [N/32]
+    std::vector<uint32_t> h_in_signs(K / 32), h_out_signs(N / 32);
+    for (size_t i = 0; i < h_in_signs.size(); ++i)  h_in_signs[i]  = det_u32(101 + i);
+    for (size_t i = 0; i < h_out_signs.size(); ++i) h_out_signs[i] = det_u32(202 + i);
+
+    uint32_t *d_in_signs = nullptr, *d_out_signs = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_in_signs, h_in_signs.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_signs, h_out_signs.size() * 4));
+    CUDA_CHECK(cudaMemcpy(d_in_signs, h_in_signs.data(), h_in_signs.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_out_signs, h_out_signs.data(), h_out_signs.size() * 4, cudaMemcpyHostToDevice));
+
+    // Deterministic X [M_MAX, K] BF16 (M_MAX = 32 exercises both BM=8 and BM=32!)
+    constexpr int M_MAX = 32;
+    std::vector<__nv_bfloat16> h_x_bf16((size_t)M_MAX * K);
+    std::vector<float> h_x_f32((size_t)M_MAX * K);
+    for (int m = 0; m < M_MAX; ++m) {
+        for (int k = 0; k < K; ++k) {
+            float v = 0.75f * sinf((float)(m * 131 + k) * 0.073f) + 0.25f * cosf((float)(k * 19 + m) * 0.11f);
+            h_x_bf16[(size_t)m * K + k] = __float2bfloat16(v);
+            h_x_f32[(size_t)m * K + k]  = __bfloat162float(h_x_bf16[(size_t)m * K + k]);
+        }
+    }
+
+    // Normative CPU block-128 A8 quantization of X
+    std::vector<int8_t> ref_a((size_t)M_MAX * K);
+    std::vector<float> ref_sc((size_t)M_MAX * N_BLKS);
+    std::vector<int32_t> ref_bsum((size_t)M_MAX * N_BLKS);
+    for (int m = 0; m < M_MAX; ++m) {
+        std::vector<double> xr(K);
+        for (int k = 0; k < K; ++k) xr[k] = static_cast<double>(h_x_f32[(size_t)m * K + k]);
+        fitq_apply_signs_f64(xr.data(), K, h_in_signs.data());
+        fitq_hadamard_blocks_f64(xr.data(), K, ROT_IN);
+        std::vector<float> xrf(K);
+        for (int k = 0; k < K; ++k) xrf[k] = static_cast<float>(xr[k]);
+        fitq_quantize_a8_block(
+            xrf.data(), K, B_A8,
+            ref_a.data() + (size_t)m * K,
+            ref_sc.data() + (size_t)m * N_BLKS,
+            ref_bsum.data() + (size_t)m * N_BLKS);
+    }
+
+    // Verify GPU fitq_rot_in_quant_a8_launch matches CPU block-128 A8!
+    __nv_bfloat16* d_x = nullptr;
+    int8_t* d_a = nullptr;
+    float *d_sc = nullptr, *d_wsum = nullptr, *d_y_f32 = nullptr, *d_tmp_f32 = nullptr, *d_splitk = nullptr;
+    __nv_bfloat16 *d_y_bf16 = nullptr, *d_w_bf16 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x_bf16.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_a, (size_t)M_MAX * K));
+    CUDA_CHECK(cudaMalloc(&d_sc, (size_t)M_MAX * N_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_wsum, (size_t)M_MAX * 4));
+    CUDA_CHECK(cudaMalloc(&d_y_f32, (size_t)M_MAX * N * 4));
+    CUDA_CHECK(cudaMalloc(&d_y_bf16, (size_t)M_MAX * N * 2));
+    CUDA_CHECK(cudaMalloc(&d_w_bf16, (size_t)N * K * 2));
+    CUDA_CHECK(cudaMalloc(&d_tmp_f32, (size_t)N * K * 4));
+    CUDA_CHECK(cudaMalloc(&d_splitk, 524288ULL * 4));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x_bf16.data(), h_x_bf16.size() * 2, cudaMemcpyHostToDevice));
+
+    fitq_rot_in_quant_a8_launch(d_x, d_in_signs, d_a, d_sc, d_wsum, M_MAX, K, ROT_IN, B_A8, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    std::vector<int8_t> got_a((size_t)M_MAX * K);
+    std::vector<float> got_sc((size_t)M_MAX * N_BLKS), got_wsum(M_MAX);
+    CUDA_CHECK(cudaMemcpy(got_a.data(), d_a, got_a.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_sc.data(), d_sc, got_sc.size() * 4, cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_wsum.data(), d_wsum, got_wsum.size() * 4, cudaMemcpyDeviceToHost));
+    int max_a_diff = 0;
+    for (size_t i = 0; i < got_a.size(); ++i) {
+        max_a_diff = std::max(max_a_diff, std::abs((int)got_a[i] - (int)ref_a[i]));
+    }
+    EXPECT_LE(max_a_diff, 1); // FP32 vs FP64 Hadamard rounding at half-way ties <= 1 LSB
+
+    // Now verify ALL 15 fq0p5..fq6 codes + plain8 (16 codes total!) on GPU!
+    std::vector<float> h_srow(N);
+    for (int r = 0; r < N; ++r) h_srow[r] = 0.04f + 0.0005f * r;
+    float* d_sr = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_sr, N * 4));
+
+    for (int cid = 0; cid < FITQ_NUM_CODES; ++cid) {
+        const bool is_p8 = (cid == static_cast<int>(FitqCode::PLAIN8));
+        const FitqCodeSpec* spec = is_p8 ? nullptr : fitq_code_spec(static_cast<FitqCode>(cid));
+        float unit = is_p8 ? 1.0f : [&]() {
+            float u; std::memcpy(&u, &spec->default_unit_u32, 4); return u;
+        }();
+        std::vector<float> h_sr_eff(N);
+        for (int r = 0; r < N; ++r) h_sr_eff[r] = unit * h_srow[r];
+        CUDA_CHECK(cudaMemcpy(d_sr, h_sr_eff.data(), N * 4, cudaMemcpyHostToDevice));
+
+        void* d_wdata = nullptr;
+        std::vector<float> ref_wt((size_t)N * K, 0.0f);
+        if (is_p8) {
+            std::vector<uint8_t> h_u8((size_t)N * K);
+            for (size_t i = 0; i < h_u8.size(); ++i) h_u8[i] = static_cast<uint8_t>(det_u32(100000 + i) & 0xFFu);
+            CUDA_CHECK(cudaMalloc(&d_wdata, h_u8.size()));
+            CUDA_CHECK(cudaMemcpy(d_wdata, h_u8.data(), h_u8.size(), cudaMemcpyHostToDevice));
+            for (int r = 0; r < N; ++r) {
+                for (int k = 0; k < K; ++k) {
+                    ref_wt[(size_t)r * K + k] = h_sr_eff[r] * static_cast<float>((int)h_u8[(size_t)r * K + k] - 128);
+                }
+            }
+        } else {
+            const int n_tiles = N / 16, k_tiles = K / 16, W = spec->W;
+            std::vector<uint32_t> h_streams((size_t)k_tiles * n_tiles * W);
+            for (size_t i = 0; i < h_streams.size(); ++i) {
+                h_streams[i] = det_u32((uint64_t)(cid + 1) * 1000000ULL + i);
+            }
+            CUDA_CHECK(cudaMalloc(&d_wdata, h_streams.size() * 4));
+            CUDA_CHECK(cudaMemcpy(d_wdata, h_streams.data(), h_streams.size() * 4, cudaMemcpyHostToDevice));
+            uint8_t q[256];
+            for (int kt = 0; kt < k_tiles; ++kt) {
+                for (int nt = 0; nt < n_tiles; ++nt) {
+                    const uint32_t* tw = h_streams.data() + ((size_t)kt * n_tiles + nt) * W;
+                    fitq_decode_tile(*spec, tw, q);
+                    for (int dr = 0; dr < 16; ++dr) {
+                        int r = nt * 16 + dr;
+                        for (int dc = 0; dc < 16; ++dc) {
+                            ref_wt[(size_t)r * K + kt * 16 + dc] =
+                                ((static_cast<float>(q[dr * 16 + dc]) - spec->centre) * unit) * h_srow[r];
+                        }
+                    }
+                }
+            }
+        }
+
+        // CPU exact block-128 A8 reference output using GPU's exact quantized (got_a, got_sc)
+        std::vector<float> ref_y((size_t)M_MAX * N, 0.0f);
+        for (int m = 0; m < M_MAX; ++m) {
+            std::vector<double> yr(N, 0.0);
+            for (int r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (int b = 0; b < N_BLKS; ++b) {
+                    double bdot = 0.0;
+                    for (int i = 0; i < B_A8; ++i) {
+                        int k = b * B_A8 + i;
+                        bdot += static_cast<double>(ref_wt[(size_t)r * K + k]) *
+                                static_cast<double>(got_a[(size_t)m * K + k]);
+                    }
+                    acc += bdot * static_cast<double>(got_sc[(size_t)m * N_BLKS + b]);
+                }
+                yr[r] = acc;
+            }
+            fitq_hadamard_blocks_f64(yr.data(), N, ROT_OUT);
+            fitq_apply_signs_f64(yr.data(), N, h_out_signs.data());
+            for (int r = 0; r < N; ++r) ref_y[(size_t)m * N + r] = static_cast<float>(yr[r]);
+        }
+
+        FitqLinearWeight W;
+        W.data = d_wdata; W.s_row_eff = d_sr; W.in_signs = d_in_signs; W.out_signs = d_out_signs;
+        W.N = N; W.K = K; W.rot_in = ROT_IN; W.rot_out = ROT_OUT; W.a8_block_size = B_A8;
+        W.code_id = static_cast<uint8_t>(cid);
+
+        // Test FP32 output (M=4, exact kernel check)
+        fitq_gemm_prequant_f32_launch(d_a, d_sc, d_wsum, W, d_y_f32, 4, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<float> got_y4((size_t)4 * N);
+        CUDA_CHECK(cudaMemcpy(got_y4.data(), d_y_f32, got_y4.size() * 4, cudaMemcpyDeviceToHost));
+        double max_abs_f32 = 0.0;
+        for (size_t i = 0; i < got_y4.size(); ++i) {
+            max_abs_f32 = std::max(max_abs_f32, std::fabs((double)got_y4[i] - (double)ref_y[i]));
+        }
+        EXPECT_LT(max_abs_f32, 1e-3) << "FP32 mismatch on code_id=" << cid;
+
+        // Test BF16 output across M=1 (decode), M=4, M=32 (BM=32 prefill), and rotated-basis cuBLAS BF16 prefill!
+        for (int M : {1, 4, 32}) {
+            fitq_gemm_prequant_launch(d_a, d_sc, d_wsum, W, d_y_bf16, d_splitk, M, st, N, 524288ULL);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::vector<__nv_bfloat16> got_y((size_t)M * N);
+            CUDA_CHECK(cudaMemcpy(got_y.data(), d_y_bf16, got_y.size() * 2, cudaMemcpyDeviceToHost));
+            double err2 = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < got_y.size(); ++i) {
+                double g = __bfloat162float(got_y[i]);
+                double r = ref_y[i];
+                ASSERT_TRUE(std::isfinite(g)) << "Non-finite on code_id=" << cid << " M=" << M;
+                err2 += (g - r) * (g - r);
+                ref2 += r * r;
+            }
+            EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "BF16 rel L2 mismatch on code_id=" << cid << " M=" << M;
+        }
+        {
+            // Verify rotated-basis cuBLAS BF16 prefill path matches CPU reference!
+            __nv_bfloat16* d_xrot = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_xrot, (size_t)M_MAX * K * 2));
+            fitq_rot_in_bf16_launch(d_x, d_in_signs, d_xrot, M_MAX, K, ROT_IN, st);
+            fitq_gemm_prefill_bf16_prerot_launch(ctx.cublas, d_xrot, W, d_y_bf16, d_w_bf16, M_MAX, st, N);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::vector<__nv_bfloat16> got_y((size_t)M_MAX * N);
+            CUDA_CHECK(cudaMemcpy(got_y.data(), d_y_bf16, got_y.size() * 2, cudaMemcpyDeviceToHost));
+            double err2 = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < got_y.size(); ++i) {
+                double g = __bfloat162float(got_y[i]);
+                double r = ref_y[i];
+                ASSERT_TRUE(std::isfinite(g));
+                err2 += (g - r) * (g - r);
+                ref2 += r * r;
+            }
+            EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 2e-2) << "Rotated BF16 cuBLAS prefill mismatch on code_id=" << cid;
+            cudaFree(d_xrot);
+        }
+
+        // Test load-time GPU unpack + unrotate to BF16 matches CPU unrotated weight!
+        fitq_dequant_unrotate_to_bf16_launch(W, d_w_bf16, d_tmp_f32, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<__nv_bfloat16> got_w((size_t)N * K);
+        CUDA_CHECK(cudaMemcpy(got_w.data(), d_w_bf16, got_w.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> ref_w_orig((size_t)N * K);
+        for (size_t i = 0; i < ref_w_orig.size(); ++i) ref_w_orig[i] = ref_wt[i];
+        for (int r = 0; r < N; ++r) {
+            fitq_hadamard_blocks_f64(ref_w_orig.data() + (size_t)r * K, K, ROT_IN);
+            fitq_apply_signs_f64(ref_w_orig.data() + (size_t)r * K, K, h_in_signs.data());
+        }
+        std::vector<double> col(N);
+        for (int k = 0; k < K; ++k) {
+            for (int r = 0; r < N; ++r) col[r] = ref_w_orig[(size_t)r * K + k];
+            fitq_hadamard_blocks_f64(col.data(), N, ROT_OUT);
+            fitq_apply_signs_f64(col.data(), N, h_out_signs.data());
+            for (int r = 0; r < N; ++r) ref_w_orig[(size_t)r * K + k] = col[r];
+        }
+        double werr2 = 0.0, wref2 = 0.0;
+        for (size_t i = 0; i < got_w.size(); ++i) {
+            double g = __bfloat162float(got_w[i]);
+            double r = ref_w_orig[i];
+            werr2 += (g - r) * (g - r);
+            wref2 += r * r;
+        }
+        EXPECT_LT(std::sqrt(werr2 / (wref2 + 1e-12)), 1e-2) << "Unpack+unrotate mismatch on code_id=" << cid;
+
+        cudaFree(d_wdata);
+    }
+
+    cudaFree(d_sr); cudaFree(d_in_signs); cudaFree(d_out_signs);
+    cudaFree(d_x); cudaFree(d_a); cudaFree(d_sc); cudaFree(d_wsum);
+    cudaFree(d_y_f32); cudaFree(d_y_bf16); cudaFree(d_w_bf16); cudaFree(d_tmp_f32); cudaFree(d_splitk);
+    ctx.destroy();
+}
+
+TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    auto det_u32 = [](uint64_t seed) -> uint32_t {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>((seed >> 16) ^ (seed >> 40));
+    };
+
+    constexpr int E = Qwen4Config::NUM_EXPERTS; // 256
+    constexpr int H = Qwen4Config::HIDDEN_SIZE; // 2048
+    constexpr int I = Qwen4Config::MOE_INTER;   // 512
+    constexpr int W13_N = Qwen4Config::MOE_W13_ROWS; // 1024
+    constexpr int T_PF = 144; // exercises BOTH BM=8 (24) and BM=32 (144 >= 128)!
+    constexpr int T_DEC = 4;
+
+    // Create 16 distinct synthetic experts (1 per code_id 0..15!) and tile across all 256 slots
+    std::vector<uint32_t> h_sig_in(H / 32, 0x5A3C96A5u);
+    std::vector<uint32_t> h_sig_out(H / 32, 0xA5C3695Au);
+    uint32_t *d_sig_in = nullptr, *d_sig_out = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_sig_in, h_sig_in.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_sig_out, h_sig_out.size() * 4));
+    CUDA_CHECK(cudaMemcpy(d_sig_in, h_sig_in.data(), h_sig_in.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_sig_out, h_sig_out.data(), h_sig_out.size() * 4, cudaMemcpyHostToDevice));
+
+    std::vector<void*> allocs;
+    std::vector<FitqExpertDesc> h_w13(E), h_w2(E);
+    for (int cid = 0; cid < FITQ_NUM_CODES; ++cid) {
+        const bool is_p8 = (cid == static_cast<int>(FitqCode::PLAIN8));
+        const FitqCodeSpec* spec = is_p8 ? nullptr : fitq_code_spec(static_cast<FitqCode>(cid));
+        float unit = is_p8 ? 1.0f : [&]() { float u; std::memcpy(&u, &spec->default_unit_u32, 4); return u; }();
+
+        auto mk_mat = [&](int N, int K, uint64_t salt, void*& out_data, float*& out_sr) {
+            size_t nb = is_p8 ? (size_t)N * K : (size_t)(N / 16) * (K / 16) * spec->W * 4ULL;
+            std::vector<uint32_t> buf((nb + 3) / 4);
+            for (size_t i = 0; i < buf.size(); ++i) buf[i] = det_u32(salt + i);
+            CUDA_CHECK(cudaMalloc(&out_data, nb));
+            CUDA_CHECK(cudaMemcpy(out_data, buf.data(), nb, cudaMemcpyHostToDevice));
+            allocs.push_back(out_data);
+
+            std::vector<float> sr(N, 0.01f * unit);
+            CUDA_CHECK(cudaMalloc(&out_sr, N * 4));
+            CUDA_CHECK(cudaMemcpy(out_sr, sr.data(), N * 4, cudaMemcpyHostToDevice));
+            allocs.push_back(out_sr);
+        };
+
+        void *d13 = nullptr, *d2 = nullptr;
+        float *sr13 = nullptr, *sr2 = nullptr;
+        mk_mat(W13_N, H, (uint64_t)(cid + 1) * 10000000ULL, d13, sr13);
+        mk_mat(H, I,     (uint64_t)(cid + 1) * 20000000ULL, d2,  sr2);
+        for (int e = cid; e < E; e += FITQ_NUM_CODES) {
+            h_w13[e] = {d13, sr13, d_sig_in, d_sig_out, 128, 128, static_cast<uint8_t>(cid), {0, 0, 0}};
+            h_w2[e]  = {d2,  sr2,  d_sig_in, d_sig_out, 128, 128, static_cast<uint8_t>(cid), {0, 0, 0}};
+        }
+    }
+
+    FitqExpertDesc *d_w13 = nullptr, *d_w2 = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_w13, E * sizeof(FitqExpertDesc)));
+    CUDA_CHECK(cudaMalloc(&d_w2,  E * sizeof(FitqExpertDesc)));
+    CUDA_CHECK(cudaMemcpy(d_w13, h_w13.data(), E * sizeof(FitqExpertDesc), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_w2,  h_w2.data(),  E * sizeof(FitqExpertDesc), cudaMemcpyHostToDevice));
+
+    std::vector<__nv_bfloat16> h_x((size_t)T_PF * H);
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = __float2bfloat16(0.5f * sinf((float)i * 0.031f));
+    std::vector<int32_t> h_ids((size_t)T_PF * 8);
+    std::vector<float> h_wts((size_t)T_PF * 8, 0.125f);
+    for (int t = 0; t < T_PF; ++t) {
+        for (int k = 0; k < 8; ++k) h_ids[t * 8 + k] = (t * 5 + k * 2) % E; // hits all 16 codes!
+    }
+
+    __nv_bfloat16 *d_x = nullptr, *d_w13_out = nullptr, *d_out_sorted = nullptr, *d_out_pf = nullptr, *d_out_dec = nullptr;
+    int8_t *d_x_i8 = nullptr, *d_mid_i8 = nullptr;
+    float *d_x_sc = nullptr, *d_x_ws = nullptr, *d_mid_sc = nullptr, *d_mid_ws = nullptr, *d_partial = nullptr, *d_wts = nullptr, *d_w_sorted = nullptr;
+    int32_t *d_ids = nullptr, *d_grp = nullptr, *d_cur = nullptr, *d_nt = nullptr, *d_tok = nullptr, *d_s2d = nullptr, *d_esort = nullptr;
+    int4* d_tmeta = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_w13_out, (size_t)T_PF * 8 * W13_N * 2));
+    CUDA_CHECK(cudaMalloc(&d_out_sorted, (size_t)T_PF * 8 * H * 2));
+    CUDA_CHECK(cudaMalloc(&d_out_pf, (size_t)T_PF * H * 2));
+    CUDA_CHECK(cudaMalloc(&d_out_dec, (size_t)T_DEC * H * 2));
+    CUDA_CHECK(cudaMalloc(&d_x_i8, (size_t)T_PF * H));
+    CUDA_CHECK(cudaMalloc(&d_mid_i8, (size_t)T_PF * 8 * I));
+    CUDA_CHECK(cudaMalloc(&d_x_sc, (size_t)T_PF * 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_x_ws, (size_t)T_PF * 4));
+    CUDA_CHECK(cudaMalloc(&d_mid_sc, (size_t)T_PF * 8 * 4 * 4));
+    CUDA_CHECK(cudaMalloc(&d_mid_ws, (size_t)T_PF * 8 * 4));
+    CUDA_CHECK(cudaMalloc(&d_partial, (size_t)T_DEC * 8 * H * 4));
+    CUDA_CHECK(cudaMalloc(&d_wts, h_wts.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_w_sorted, h_wts.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_ids, h_ids.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_grp, (size_t)T_DEC * 8 * 6 * 4));
+    CUDA_CHECK(cudaMalloc(&d_cur, E * 4));
+    CUDA_CHECK(cudaMalloc(&d_nt, 4));
+    CUDA_CHECK(cudaMalloc(&d_tok, (size_t)T_PF * 8 * 4));
+    CUDA_CHECK(cudaMalloc(&d_s2d, (size_t)T_PF * 8 * 4));
+    CUDA_CHECK(cudaMalloc(&d_esort, (size_t)T_PF * 8 * 4));
+    CUDA_CHECK(cudaMalloc(&d_tmeta, ((size_t)T_PF * 8 + E) * sizeof(int4)));
+
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_wts, h_wts.data(), h_wts.size() * 4, cudaMemcpyHostToDevice));
+
+    // Run prefill at BOTH T=24 (BM=8) and T=144 (BM=32), and compare against graphed decode (T=4)!
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t graph_exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    qwen4_moe_fitq_decode_launch(
+        d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
+        d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
+        d_partial, d_grp, d_out_dec, T_DEC, st, false);
+    CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(graph_exec, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    std::vector<__nv_bfloat16> got_dec((size_t)T_DEC * H);
+    CUDA_CHECK(cudaMemcpy(got_dec.data(), d_out_dec, got_dec.size() * 2, cudaMemcpyDeviceToHost));
+
+    for (int t_test : {24, T_PF}) {
+        qwen4_moe_fitq_prefill_launch(
+            d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
+            d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
+            d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
+            d_out_sorted, d_out_pf, t_test, st, nullptr, nullptr, d_esort);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> got_pf((size_t)T_DEC * H);
+        CUDA_CHECK(cudaMemcpy(got_pf.data(), d_out_pf, got_pf.size() * 2, cudaMemcpyDeviceToHost));
+        double err2 = 0.0, ref2 = 0.0;
+        for (size_t i = 0; i < got_dec.size(); ++i) {
+            double a = __bfloat162float(got_pf[i]);
+            double b = __bfloat162float(got_dec[i]);
+            ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+            err2 += (a - b) * (a - b);
+            ref2 += a * a;
+        }
+        EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE prefill T=" << t_test << " vs graphed decode mismatch";
+    }
+
+    cudaGraphExecDestroy(graph_exec);
+    cudaGraphDestroy(graph);
+    cudaFree(d_x); cudaFree(d_w13_out); cudaFree(d_out_sorted); cudaFree(d_out_pf); cudaFree(d_out_dec);
+    cudaFree(d_x_i8); cudaFree(d_mid_i8); cudaFree(d_x_sc); cudaFree(d_x_ws);
+    cudaFree(d_mid_sc); cudaFree(d_mid_ws); cudaFree(d_partial); cudaFree(d_wts); cudaFree(d_w_sorted);
+    cudaFree(d_ids); cudaFree(d_grp); cudaFree(d_cur); cudaFree(d_nt);
+    cudaFree(d_tok); cudaFree(d_s2d); cudaFree(d_esort); cudaFree(d_tmeta);
+    cudaFree(d_w13); cudaFree(d_w2); cudaFree(d_sig_in); cudaFree(d_sig_out);
+    for (void* p : allocs) cudaFree(p);
+    ctx.destroy();
+}
+
+TEST(Fitq2KernelTest, PleGatherModesEmbedInt8RowAndOfficialE2eVectors) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    auto f32_to_f16_bits = [](float f) -> uint16_t {
+        __half h = __float2half(f);
+        uint16_t bits = 0;
+        std::memcpy(&bits, &h, 2);
+        return bits;
+    };
+
+    // 1) int8row embedding lookup + 4x HC repeat
+    {
+        constexpr int V = 32, H = 2048, T = 4;
+        std::vector<uint8_t> h_u8((size_t)V * H);
+        std::vector<uint16_t> h_s(V);
+        for (int v = 0; v < V; ++v) {
+            h_s[v] = f32_to_f16_bits(0.02f * (1 + v));
+            for (int c = 0; c < H; ++c) h_u8[(size_t)v * H + c] = static_cast<uint8_t>((v * 17 + c * 3) & 0xFF);
+        }
+        std::vector<int32_t> h_toks = {0, 7, 19, 31};
+        uint8_t* d_u8 = nullptr;
+        uint16_t* d_s = nullptr;
+        int32_t* d_toks = nullptr;
+        __nv_bfloat16 *d_single = nullptr, *d_hc = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_u8, h_u8.size()));
+        CUDA_CHECK(cudaMalloc(&d_s, h_s.size() * 2));
+        CUDA_CHECK(cudaMalloc(&d_toks, h_toks.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_single, (size_t)T * H * 2));
+        CUDA_CHECK(cudaMalloc(&d_hc, (size_t)T * 4 * H * 2));
+        CUDA_CHECK(cudaMemcpy(d_u8, h_u8.data(), h_u8.size(), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_s, h_s.data(), h_s.size() * 2, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_toks, h_toks.data(), h_toks.size() * 4, cudaMemcpyHostToDevice));
+
+        FitqInt8RowTable emb{d_u8, d_s, V, H};
+        fitq_embed_int8row_lookup_launch(d_toks, emb, d_single, T, st);
+        qwen4_fitq_embed_int8row_repeat_hc_launch(d_toks, emb, d_hc, T, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<__nv_bfloat16> got_s((size_t)T * H), got_hc((size_t)T * 4 * H);
+        CUDA_CHECK(cudaMemcpy(got_s.data(), d_single, got_s.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_hc.data(), d_hc, got_hc.size() * 2, cudaMemcpyDeviceToHost));
+        for (int t = 0; t < T; ++t) {
+            int tid = h_toks[t];
+            float sc = fitq_f16_to_f32(h_s[tid]);
+            for (int c = 0; c < H; ++c) {
+                float ref = __bfloat162float(__float2bfloat16(static_cast<float>((int)h_u8[(size_t)tid * H + c] - 128) * sc));
+                EXPECT_FLOAT_EQ(__bfloat162float(got_s[(size_t)t * H + c]), ref);
+                for (int r = 0; r < 4; ++r) {
+                    EXPECT_FLOAT_EQ(__bfloat162float(got_hc[(size_t)(t * 4 + r) * H + c]), ref);
+                }
+            }
+        }
+        cudaFree(d_u8); cudaFree(d_s); cudaFree(d_toks); cudaFree(d_single); cudaFree(d_hc);
+    }
+
+    // 2) All 3 FITQ 2.0 PLE n-gram gather kernels: exact BF16, int8row, and packedrow (fq4 & fq6)
+    {
+        constexpr int NUM_HEADS = 16;
+        constexpr int HEAD_DIM = 128;
+        constexpr int ROWS_PER_HEAD = 256;
+        constexpr int TOTAL_ROWS = NUM_HEADS * ROWS_PER_HEAD;
+        constexpr int B = 1, T_PF = 4, Q_DEC = 2;
+        constexpr int32_t EOS = Qwen4Config::EOS_TOKEN_0;
+
+        std::vector<int64_t> h_mult = {1000003LL, 2000003LL, 3000017LL};
+        std::vector<int64_t> h_offs(NUM_HEADS), h_vs(NUM_HEADS);
+        for (int h = 0; h < NUM_HEADS; ++h) {
+            h_offs[h] = h * ROWS_PER_HEAD;
+            h_vs[h] = ROWS_PER_HEAD;
+        }
+        std::vector<int32_t> h_pf_toks = {11, 22, 33, 44};
+        std::vector<int32_t> h_cu = {0, T_PF};
+        std::vector<int32_t> h_slots = {0};
+        std::vector<int32_t> h_dec_toks = {55, 66};
+        std::vector<int32_t> h_init_hist = {EOS, EOS};
+
+        int64_t *d_mult = nullptr, *d_offs = nullptr, *d_vs = nullptr;
+        int32_t *d_pf_toks = nullptr, *d_cu = nullptr, *d_slots = nullptr, *d_dec_toks = nullptr;
+        int32_t *d_hist = nullptr, *d_hist_inter = nullptr;
+        __nv_bfloat16 *d_emb_pf = nullptr, *d_emb_dec = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_mult, h_mult.size() * 8));
+        CUDA_CHECK(cudaMalloc(&d_offs, h_offs.size() * 8));
+        CUDA_CHECK(cudaMalloc(&d_vs, h_vs.size() * 8));
+        CUDA_CHECK(cudaMalloc(&d_pf_toks, h_pf_toks.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_cu, h_cu.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_slots, h_slots.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_dec_toks, h_dec_toks.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_hist, 2 * 4));
+        CUDA_CHECK(cudaMalloc(&d_hist_inter, Q_DEC * 2 * 4));
+        CUDA_CHECK(cudaMalloc(&d_emb_pf, (size_t)T_PF * NUM_HEADS * HEAD_DIM * 2));
+        CUDA_CHECK(cudaMalloc(&d_emb_dec, (size_t)Q_DEC * NUM_HEADS * HEAD_DIM * 2));
+        CUDA_CHECK(cudaMemcpy(d_mult, h_mult.data(), h_mult.size() * 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_offs, h_offs.data(), h_offs.size() * 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_vs, h_vs.data(), h_vs.size() * 8, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_pf_toks, h_pf_toks.data(), h_pf_toks.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_cu, h_cu.data(), h_cu.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_dec_toks, h_dec_toks.data(), h_dec_toks.size() * 4, cudaMemcpyHostToDevice));
+
+        auto cpu_row_idx = [&](int tok_pos, int h) -> int64_t {
+            const int32_t seq[6] = {11, 22, 33, 44, 55, 66};
+            int32_t s0 = seq[tok_pos];
+            int32_t p1 = (tok_pos >= 1) ? seq[tok_pos - 1] : EOS;
+            int32_t p2 = (tok_pos >= 2) ? seq[tok_pos - 2] : EOS;
+            int32_t s1 = p1;
+            int32_t s2 = (p1 == EOS) ? EOS : p2;
+            int64_t m2 = ((int64_t)s0 * h_mult[0]) ^ ((int64_t)s1 * h_mult[1]);
+            int64_t m = (h < 8) ? m2 : (m2 ^ ((int64_t)s2 * h_mult[2]));
+            int64_t r = m % h_vs[h];
+            if (r < 0) r += h_vs[h];
+            return h_offs[h] + r;
+        };
+
+        // 2a) exact BF16 PLE table
+        {
+            std::vector<__nv_bfloat16> h_tbl((size_t)TOTAL_ROWS * HEAD_DIM);
+            for (size_t i = 0; i < h_tbl.size(); ++i) h_tbl[i] = __float2bfloat16(0.25f * sinf((float)i * 0.013f));
+            __nv_bfloat16* d_tbl = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_tbl, h_tbl.size() * 2));
+            CUDA_CHECK(cudaMemcpy(d_tbl, h_tbl.data(), h_tbl.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_hist, h_init_hist.data(), 8, cudaMemcpyHostToDevice));
+
+            qwen4_fitq_ple_ngram_gather_bf16_prefill_launch(
+                d_pf_toks, d_cu, d_slots, d_hist, d_mult, d_offs, d_vs, d_tbl, d_emb_pf, B, T_PF, st);
+            qwen4_fitq_ple_ngram_gather_bf16_decode_verify_launch(
+                d_dec_toks, d_slots, d_hist, d_hist_inter, d_mult, d_offs, d_vs, d_tbl, d_emb_dec, B, Q_DEC, true, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            std::vector<__nv_bfloat16> got_pf((size_t)T_PF * NUM_HEADS * HEAD_DIM);
+            std::vector<__nv_bfloat16> got_dec((size_t)Q_DEC * NUM_HEADS * HEAD_DIM);
+            CUDA_CHECK(cudaMemcpy(got_pf.data(), d_emb_pf, got_pf.size() * 2, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(got_dec.data(), d_emb_dec, got_dec.size() * 2, cudaMemcpyDeviceToHost));
+            for (int t = 0; t < T_PF; ++t) {
+                for (int h = 0; h < NUM_HEADS; ++h) {
+                    int64_t row = cpu_row_idx(t, h);
+                    for (int c = 0; c < HEAD_DIM; ++c) {
+                        EXPECT_FLOAT_EQ(__bfloat162float(got_pf[((size_t)t * NUM_HEADS + h) * HEAD_DIM + c]),
+                                        __bfloat162float(h_tbl[(size_t)row * HEAD_DIM + c]));
+                    }
+                }
+            }
+            for (int q = 0; q < Q_DEC; ++q) {
+                for (int h = 0; h < NUM_HEADS; ++h) {
+                    int64_t row = cpu_row_idx(T_PF + q, h);
+                    for (int c = 0; c < HEAD_DIM; ++c) {
+                        EXPECT_FLOAT_EQ(__bfloat162float(got_dec[((size_t)q * NUM_HEADS + h) * HEAD_DIM + c]),
+                                        __bfloat162float(h_tbl[(size_t)row * HEAD_DIM + c]));
+                    }
+                }
+            }
+            cudaFree(d_tbl);
+        }
+
+        // 2b) int8row PLE table
+        {
+            std::vector<uint8_t> h_u8((size_t)TOTAL_ROWS * HEAD_DIM);
+            std::vector<uint16_t> h_s(TOTAL_ROWS);
+            for (int r = 0; r < TOTAL_ROWS; ++r) {
+                h_s[r] = f32_to_f16_bits(0.005f * (1 + (r % 17)));
+                for (int c = 0; c < HEAD_DIM; ++c) h_u8[(size_t)r * HEAD_DIM + c] = static_cast<uint8_t>((r * 13 + c * 7) & 0xFF);
+            }
+            uint8_t* d_u8 = nullptr;
+            uint16_t* d_s = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_u8, h_u8.size()));
+            CUDA_CHECK(cudaMalloc(&d_s, h_s.size() * 2));
+            CUDA_CHECK(cudaMemcpy(d_u8, h_u8.data(), h_u8.size(), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_s, h_s.data(), h_s.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_hist, h_init_hist.data(), 8, cudaMemcpyHostToDevice));
+
+            FitqInt8RowTable tbl{d_u8, d_s, TOTAL_ROWS, HEAD_DIM};
+            qwen4_fitq_ple_ngram_gather_prefill_launch(
+                d_pf_toks, d_cu, d_slots, d_hist, d_mult, d_offs, d_vs, tbl, d_emb_pf, B, T_PF, st);
+            qwen4_fitq_ple_ngram_gather_decode_verify_launch(
+                d_dec_toks, d_slots, d_hist, d_hist_inter, d_mult, d_offs, d_vs, tbl, d_emb_dec, B, Q_DEC, true, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            std::vector<__nv_bfloat16> got_dec((size_t)Q_DEC * NUM_HEADS * HEAD_DIM);
+            CUDA_CHECK(cudaMemcpy(got_dec.data(), d_emb_dec, got_dec.size() * 2, cudaMemcpyDeviceToHost));
+            for (int q = 0; q < Q_DEC; ++q) {
+                for (int h = 0; h < NUM_HEADS; ++h) {
+                    int64_t row = cpu_row_idx(T_PF + q, h);
+                    float sc = fitq_f16_to_f32(h_s[row]);
+                    for (int c = 0; c < HEAD_DIM; ++c) {
+                        float ref = __bfloat162float(__float2bfloat16(static_cast<float>((int)h_u8[(size_t)row * HEAD_DIM + c] - 128) * sc));
+                        EXPECT_FLOAT_EQ(__bfloat162float(got_dec[((size_t)q * NUM_HEADS + h) * HEAD_DIM + c]), ref);
+                    }
+                }
+            }
+            cudaFree(d_u8); cudaFree(d_s);
+        }
+
+        // 2c) packedrow PLE table (fq4 and fq6)
+        for (FitqCode code : {FitqCode::FQ4, FitqCode::FQ6}) {
+            const FitqCodeSpec* sp = fitq_code_spec(code);
+            ASSERT_NE(sp, nullptr);
+            float unit = 0.0f;
+            std::memcpy(&unit, &sp->default_unit_u32, 4);
+            const int w_row = fitq_row_words(*sp, HEAD_DIM);
+            std::vector<uint32_t> h_data((size_t)TOTAL_ROWS * w_row);
+            std::vector<uint16_t> h_s(TOTAL_ROWS);
+            for (int r = 0; r < TOTAL_ROWS; ++r) {
+                h_s[r] = f32_to_f16_bits(0.02f * (1 + (r % 9)));
+                for (int w = 0; w < w_row; ++w) h_data[(size_t)r * w_row + w] = (uint32_t)((r * 2654435761u) ^ (w * 2246822519u));
+            }
+            uint32_t* d_data = nullptr;
+            uint16_t* d_s = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_data, h_data.size() * 4));
+            CUDA_CHECK(cudaMalloc(&d_s, h_s.size() * 2));
+            CUDA_CHECK(cudaMemcpy(d_data, h_data.data(), h_data.size() * 4, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_s, h_s.data(), h_s.size() * 2, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_hist, h_init_hist.data(), 8, cudaMemcpyHostToDevice));
+
+            FitqPackedRowTable tbl{d_data, d_s, TOTAL_ROWS, HEAD_DIM, w_row, unit, static_cast<uint8_t>(code)};
+            qwen4_fitq_ple_ngram_gather_packedrow_prefill_launch(
+                d_pf_toks, d_cu, d_slots, d_hist, d_mult, d_offs, d_vs, tbl, d_emb_pf, B, T_PF, st);
+            qwen4_fitq_ple_ngram_gather_packedrow_decode_verify_launch(
+                d_dec_toks, d_slots, d_hist, d_hist_inter, d_mult, d_offs, d_vs, tbl, d_emb_dec, B, Q_DEC, true, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            std::vector<__nv_bfloat16> got_dec((size_t)Q_DEC * NUM_HEADS * HEAD_DIM);
+            CUDA_CHECK(cudaMemcpy(got_dec.data(), d_emb_dec, got_dec.size() * 2, cudaMemcpyDeviceToHost));
+            std::vector<uint8_t> qrow(HEAD_DIM);
+            for (int q = 0; q < Q_DEC; ++q) {
+                for (int h = 0; h < NUM_HEADS; ++h) {
+                    int64_t row = cpu_row_idx(T_PF + q, h);
+                    fitq_decode_ring(*sp, h_data.data() + (size_t)row * w_row, HEAD_DIM, qrow.data());
+                    float u_eff = unit * fitq_f16_to_f32(h_s[row]);
+                    for (int c = 0; c < HEAD_DIM; ++c) {
+                        float ref = __bfloat162float(__float2bfloat16((static_cast<float>(qrow[c]) - sp->centre) * u_eff));
+                        EXPECT_FLOAT_EQ(__bfloat162float(got_dec[((size_t)q * NUM_HEADS + h) * HEAD_DIM + c]), ref);
+                    }
+                }
+            }
+            cudaFree(d_data); cudaFree(d_s);
+        }
+
+        cudaFree(d_mult); cudaFree(d_offs); cudaFree(d_vs);
+        cudaFree(d_pf_toks); cudaFree(d_cu); cudaFree(d_slots); cudaFree(d_dec_toks);
+        cudaFree(d_hist); cudaFree(d_hist_inter); cudaFree(d_emb_pf); cudaFree(d_emb_dec);
+    }
+
+    // 3) Official Morrowmake vectors_v2/e2e_256x512/ GPU conformance across ALL 15 fq0p5..fq6 codes!
+    if (const char* vdir = std::getenv("FITQ2_VECTORS_DIR"); vdir && *vdir) {
+        const std::string e2e_dir = std::string(vdir) + "/e2e_256x512";
+        FitqFile ff;
+        ff.open(e2e_dir, /*verify_sha256=*/true);
+
+        constexpr int M = 4, N = 256, K = 512, ROT = 128, B_A8 = 128;
+        std::vector<float> h_x((size_t)M * K);
+        const char* rdir = std::getenv("FITQ2_E2E_REF_DIR");
+        bool has_golden = false;
+        if (rdir && *rdir) {
+            std::ifstream f(std::string(rdir) + "/X.f32", std::ios::binary);
+            if (f.good()) {
+                f.read(reinterpret_cast<char*>(h_x.data()), (std::streamsize)(h_x.size() * 4));
+                has_golden = (f.gcount() == (std::streamsize)(h_x.size() * 4));
+            }
+        }
+        if (!has_golden) {
+            for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.6f * sinf((float)i * 0.037f) + 0.2f * cosf((float)i * 0.019f);
+        }
+
+        const FitqRecord& sin_rec = ff.require_known("L0.in.x");
+        std::vector<uint32_t> h_sin(K / 32);
+        ASSERT_EQ(sin_rec.part("bits").nbytes, h_sin.size() * 4);
+        std::memcpy(h_sin.data(), ff.part_ptr(sin_rec, "bits"), h_sin.size() * 4);
+
+        uint32_t* d_sin = nullptr;
+        float *d_x = nullptr, *d_sc = nullptr, *d_ws = nullptr, *d_y = nullptr;
+        int8_t* d_a = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_sin, h_sin.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * 4));
+        CUDA_CHECK(cudaMalloc(&d_a, (size_t)M * K));
+        CUDA_CHECK(cudaMalloc(&d_sc, (size_t)M * (K / B_A8) * 4));
+        CUDA_CHECK(cudaMalloc(&d_ws, (size_t)M * 4));
+        CUDA_CHECK(cudaMalloc(&d_y, (size_t)M * N * 4));
+        CUDA_CHECK(cudaMemcpy(d_sin, h_sin.data(), h_sin.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 4, cudaMemcpyHostToDevice));
+
+        fitq_rot_in_quant_a8_f32_launch(d_x, d_sin, d_a, d_sc, d_ws, M, K, ROT, B_A8, st);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        if (has_golden) {
+            std::vector<int8_t> got_a((size_t)M * K), ref_a((size_t)M * K);
+            CUDA_CHECK(cudaMemcpy(got_a.data(), d_a, got_a.size(), cudaMemcpyDeviceToHost));
+            std::ifstream fa(std::string(rdir) + "/X_q.i8", std::ios::binary);
+            if (fa.good()) {
+                fa.read(reinterpret_cast<char*>(ref_a.data()), (std::streamsize)ref_a.size());
+                int mismatches = 0;
+                for (size_t i = 0; i < ref_a.size(); ++i) {
+                    if (got_a[i] != ref_a[i]) ++mismatches;
+                    EXPECT_LE(std::abs((int)got_a[i] - (int)ref_a[i]), 1);
+                }
+                EXPECT_LE(mismatches, 2) << "Too many X_q mismatches vs official e2e_reference.npz";
+            }
+        }
+
+        for (int cid = 0; cid < 15; ++cid) {
+            const FitqCodeSpec* sp = fitq_code_spec(static_cast<FitqCode>(cid));
+            ASSERT_NE(sp, nullptr);
+            const std::string tname = std::string("model.language_model.layers.0.proj_") + sp->name + ".weight";
+            const FitqRecord& rec = ff.require_known(tname);
+
+            const uint64_t q_bytes = rec.part("streams").nbytes;
+            const uint8_t* q_ptr = ff.part_ptr(rec, "streams");
+            const uint8_t* s_ptr = ff.part_ptr(rec, "s_row");
+            std::vector<float> h_sr(N);
+            std::memcpy(h_sr.data(), s_ptr, N * 4);
+            for (int r = 0; r < N; ++r) h_sr[r] *= rec.unit;
+
+            void* d_q = nullptr;
+            float* d_sr = nullptr;
+            uint32_t* d_sout = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_q, q_bytes));
+            CUDA_CHECK(cudaMalloc(&d_sr, N * 4));
+            CUDA_CHECK(cudaMemcpy(d_q, q_ptr, q_bytes, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_sr, h_sr.data(), N * 4, cudaMemcpyHostToDevice));
+            if (rec.has_part("out_signs")) {
+                const uint64_t os_bytes = rec.part("out_signs").nbytes;
+                CUDA_CHECK(cudaMalloc(&d_sout, os_bytes));
+                CUDA_CHECK(cudaMemcpy(d_sout, ff.part_ptr(rec, "out_signs"), os_bytes, cudaMemcpyHostToDevice));
+            }
+
+            FitqLinearWeight W;
+            W.data = d_q; W.s_row_eff = d_sr; W.in_signs = d_sin; W.out_signs = d_sout;
+            W.N = N; W.K = K; W.rot_in = static_cast<uint16_t>(rec.rot_in); W.rot_out = static_cast<uint16_t>(rec.rot_out);
+            W.a8_block_size = static_cast<uint16_t>(ff.a8_block_size()); W.code_id = static_cast<uint8_t>(cid);
+
+            fitq_gemm_prequant_f32_launch(d_a, d_sc, d_ws, W, d_y, M, st);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::vector<float> got_y((size_t)M * N);
+            CUDA_CHECK(cudaMemcpy(got_y.data(), d_y, got_y.size() * 4, cudaMemcpyDeviceToHost));
+
+            if (has_golden) {
+                std::vector<float> ref_y((size_t)M * N);
+                std::ifstream fy(std::string(rdir) + "/y_a8__" + sp->name + ".f32", std::ios::binary);
+                ASSERT_TRUE(fy.good()) << "Missing golden y_a8__" << sp->name;
+                fy.read(reinterpret_cast<char*>(ref_y.data()), (std::streamsize)(ref_y.size() * 4));
+                double max_abs = 0.0, err2 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < got_y.size(); ++i) {
+                    double d = std::fabs((double)got_y[i] - (double)ref_y[i]);
+                    max_abs = std::max(max_abs, d);
+                    err2 += d * d;
+                    ref2 += (double)ref_y[i] * ref_y[i];
+                }
+                double rel = std::sqrt(err2 / (ref2 + 1e-12));
+                EXPECT_LT(rel, 1e-4) << "Golden e2e_reference.npz y_a8 mismatch on " << sp->name
+                                     << " (max_abs=" << max_abs << ", rel=" << rel << ")";
+            } else {
+                std::vector<float> dec_w = ff.decode_tensor_f32(tname);
+                double err2 = 0.0, ref2 = 0.0;
+                for (int m = 0; m < M; ++m) {
+                    for (int r = 0; r < N; ++r) {
+                        double acc = 0.0;
+                        for (int k = 0; k < K; ++k) acc += (double)dec_w[(size_t)r * K + k] * (double)h_x[(size_t)m * K + k];
+                        double d = (double)got_y[(size_t)m * N + r] - acc;
+                        err2 += d * d;
+                        ref2 += acc * acc;
+                    }
+                }
+                EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 2e-2) << "e2e mismatch on " << sp->name;
+            }
+            cudaFree(d_q); cudaFree(d_sr); if (d_sout) cudaFree(d_sout);
+        }
+
+        cudaFree(d_sin); cudaFree(d_x); cudaFree(d_a); cudaFree(d_sc); cudaFree(d_ws); cudaFree(d_y);
     }
 
     ctx.destroy();

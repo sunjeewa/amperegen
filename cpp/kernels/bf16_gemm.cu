@@ -46,6 +46,7 @@ bf16_tc_gemm_tn_kernel(
     int M,
     int N,
     int K,
+    int ld_c,
     int split_k,
     int batch_count,
     bool accumulate,
@@ -227,8 +228,8 @@ bf16_tc_gemm_tn_kernel(
             }
         }
     } else {
-        __nv_bfloat16* c_bf16_b = C_bf16 ? (C_bf16 + (size_t)b * M * N) : nullptr;
-        float* c_f32_b = C_f32 ? (C_f32 + (size_t)b * M * N) : nullptr;
+        __nv_bfloat16* c_bf16_b = C_bf16 ? (C_bf16 + (size_t)b * M * ld_c) : nullptr;
+        float* c_f32_b = C_f32 ? (C_f32 + (size_t)b * M * ld_c) : nullptr;
         auto store_val = [&](size_t idx, float v) {
             if (accumulate) {
                 if (c_f32_b) v += c_f32_b[idx];
@@ -248,12 +249,12 @@ bf16_tc_gemm_tn_kernel(
                 int m0 = mt * 8 + 2 * t;
                 int m1 = m0 + 1;
                 if (m0 < M) {
-                    if (n0 < N) store_val((size_t)m0 * N + n0, c0[nt][mt]);
-                    if (n1 < N) store_val((size_t)m0 * N + n1, c2[nt][mt]);
+                    if (n0 < N) store_val((size_t)m0 * ld_c + n0, c0[nt][mt]);
+                    if (n1 < N) store_val((size_t)m0 * ld_c + n1, c2[nt][mt]);
                 }
                 if (m1 < M) {
-                    if (n0 < N) store_val((size_t)m1 * N + n0, c1[nt][mt]);
-                    if (n1 < N) store_val((size_t)m1 * N + n1, c3[nt][mt]);
+                    if (n0 < N) store_val((size_t)m1 * ld_c + n0, c1[nt][mt]);
+                    if (n1 < N) store_val((size_t)m1 * ld_c + n1, c3[nt][mt]);
                 }
             }
         }
@@ -274,6 +275,7 @@ bf16_tc_gemm_warpk_kernel(
     int M,
     int N,
     int K,
+    int ld_c,
     bool accumulate,
     float softcap,
     float inv_softcap
@@ -430,8 +432,8 @@ bf16_tc_gemm_warpk_kernel(
     }
     __syncthreads();
 
-    __nv_bfloat16* c_bf16_b = C_bf16 ? (C_bf16 + (size_t)b * M * N) : nullptr;
-    float* c_f32_b = C_f32 ? (C_f32 + (size_t)b * M * N) : nullptr;
+    __nv_bfloat16* c_bf16_b = C_bf16 ? (C_bf16 + (size_t)b * M * ld_c) : nullptr;
+    float* c_f32_b = C_f32 ? (C_f32 + (size_t)b * M * ld_c) : nullptr;
     const int total_out = M * BN;
     for (int idx = tid; idx < total_out; idx += THREADS) {
         int m = idx / BN;
@@ -441,7 +443,7 @@ bf16_tc_gemm_warpk_kernel(
             float v = 0.0f;
             #pragma unroll
             for (int w = 0; w < WARPS_K; ++w) v += sh.sRed[w][nr][m];
-            size_t out_idx = (size_t)m * N + n;
+            size_t out_idx = (size_t)m * ld_c + n;
             if (accumulate) {
                 if (c_f32_b) v += c_f32_b[out_idx];
                 else if (c_bf16_b) v += __bfloat162float(c_bf16_b[out_idx]);
@@ -458,6 +460,8 @@ __global__ void bf16_splitk_reduce_kernel(
     __nv_bfloat16* __restrict__ C_bf16,
     float* __restrict__ C_f32,
     size_t total_elems,
+    int N,
+    int ld_c,
     int split_k,
     bool accumulate,
     float softcap,
@@ -469,13 +473,14 @@ __global__ void bf16_splitk_reduce_kernel(
     for (int s = 0; s < split_k; ++s) {
         sum += Y_split[(size_t)s * total_elems + idx];
     }
+    size_t dst_idx = (ld_c == N) ? idx : ((idx / (size_t)N) * (size_t)ld_c + (idx % (size_t)N));
     if (accumulate) {
-        if (C_f32) sum += C_f32[idx];
-        else if (C_bf16) sum += __bfloat162float(C_bf16[idx]);
+        if (C_f32) sum += C_f32[dst_idx];
+        else if (C_bf16) sum += __bfloat162float(C_bf16[dst_idx]);
     }
     sum = apply_softcap(sum, softcap, inv_softcap);
-    if (C_bf16) C_bf16[idx] = __float2bfloat16(sum);
-    if (C_f32) C_f32[idx] = sum;
+    if (C_bf16) C_bf16[dst_idx] = __float2bfloat16(sum);
+    if (C_f32) C_f32[dst_idx] = sum;
 }
 
 template <int M_TILES>
@@ -490,8 +495,10 @@ void dispatch_bf16_tc_mt(
     cudaStream_t stream,
     bool accumulate,
     float softcap,
-    int batch_count
+    int batch_count,
+    int ld_c
 ) {
+    const int stride_c = (ld_c > 0) ? ld_c : N;
     const float inv_softcap = (softcap > 0.0f) ? (1.0f / softcap) : 0.0f;
     const int sm = gpu_sm_count();
     const int total_kt = K >> 6;
@@ -501,7 +508,7 @@ void dispatch_bf16_tc_mt(
         int n_blocks = (N + 127) / 128;
         dim3 grid(n_blocks, 1, batch_count);
         bf16_tc_gemm_tn_kernel<4, 2, M_TILES, false><<<grid, 128, 0, stream>>>(
-            A, B, C_bf16, C_f32, nullptr, M, N, K, 1, batch_count, accumulate, softcap, inv_softcap);
+            A, B, C_bf16, C_f32, nullptr, M, N, K, stride_c, 1, batch_count, accumulate, softcap, inv_softcap);
         return;
     }
 
@@ -513,7 +520,7 @@ void dispatch_bf16_tc_mt(
             int n_blocks = (N + 31) / 32;
             dim3 grid(n_blocks, 1, batch_count);
             bf16_tc_gemm_warpk_kernel<4, 2, M_TILES><<<grid, 128, 0, stream>>>(
-                A, B, C_bf16, C_f32, M, N, K, accumulate, softcap, inv_softcap);
+                A, B, C_bf16, C_f32, M, N, K, stride_c, accumulate, softcap, inv_softcap);
             return;
         }
         int n_blocks = (N + 63) / 64;
@@ -533,13 +540,13 @@ void dispatch_bf16_tc_mt(
         dim3 grid(n_blocks, split_k, batch_count);
         if (split_k == 1) {
             bf16_tc_gemm_tn_kernel<2, 2, M_TILES, false><<<grid, 64, 0, stream>>>(
-                A, B, C_bf16, C_f32, nullptr, M, N, K, 1, batch_count, accumulate, softcap, inv_softcap);
+                A, B, C_bf16, C_f32, nullptr, M, N, K, stride_c, 1, batch_count, accumulate, softcap, inv_softcap);
         } else {
             bf16_tc_gemm_tn_kernel<2, 2, M_TILES, true><<<grid, 64, 0, stream>>>(
-                A, B, nullptr, nullptr, scratch, M, N, K, split_k, batch_count, false, 0.0f, 0.0f);
+                A, B, nullptr, nullptr, scratch, M, N, K, stride_c, split_k, batch_count, false, 0.0f, 0.0f);
             int r_blocks = (int)((total_out + 255) / 256);
             bf16_splitk_reduce_kernel<<<r_blocks, 256, 0, stream>>>(
-                scratch, C_bf16, C_f32, total_out, split_k, accumulate, softcap, inv_softcap);
+                scratch, C_bf16, C_f32, total_out, N, stride_c, split_k, accumulate, softcap, inv_softcap);
         }
         return;
     }
@@ -551,12 +558,12 @@ void dispatch_bf16_tc_mt(
     if constexpr (M_TILES == 1) {
         if (total_kt >= 8) {
             bf16_tc_gemm_warpk_kernel<8, 1, 1><<<grid, 256, 0, stream>>>(
-                A, B, C_bf16, C_f32, M, N, K, accumulate, softcap, inv_softcap);
+                A, B, C_bf16, C_f32, M, N, K, stride_c, accumulate, softcap, inv_softcap);
             return;
         }
     }
     bf16_tc_gemm_warpk_kernel<4, 1, M_TILES><<<grid, 128, 0, stream>>>(
-        A, B, C_bf16, C_f32, M, N, K, accumulate, softcap, inv_softcap);
+        A, B, C_bf16, C_f32, M, N, K, stride_c, accumulate, softcap, inv_softcap);
 }
 
 // ============================================================================
@@ -1142,13 +1149,14 @@ void bf16_tc_gemm_tn_launch(
     cudaStream_t stream,
     bool accumulate,
     float softcap,
-    int batch_count
+    int batch_count,
+    int ld_c
 ) {
     if (M <= 0 || N <= 0 || K <= 0 || batch_count <= 0) return;
     if (M <= 8) {
-        dispatch_bf16_tc_mt<1>(A, B, C_bf16, C_f32, M, N, K, stream, accumulate, softcap, batch_count);
+        dispatch_bf16_tc_mt<1>(A, B, C_bf16, C_f32, M, N, K, stream, accumulate, softcap, batch_count, ld_c);
     } else {
-        dispatch_bf16_tc_mt<2>(A, B, C_bf16, C_f32, M, N, K, stream, accumulate, softcap, batch_count);
+        dispatch_bf16_tc_mt<2>(A, B, C_bf16, C_f32, M, N, K, stream, accumulate, softcap, batch_count, ld_c);
     }
 }
 

@@ -7,31 +7,48 @@
 namespace amperegen {
 
 enum class DType {
+    BOOL,
     BF16,
     FP16,
     FP32,
+    FP64,
     F8_E4M3,
-    INT32,
-    INT64,
+    F8_E5M2,
+    INT8,
     U8,
+    INT16,
+    U16,
+    INT32,
+    U32,
+    INT64,
+    U64,
     UNKNOWN
 };
 
 inline size_t dtype_size(DType dt) {
     switch (dt) {
+        case DType::BOOL:
         case DType::F8_E4M3:
+        case DType::F8_E5M2:
+        case DType::INT8:
         case DType::U8: return 1;
         case DType::BF16:
-        case DType::FP16: return 2;
+        case DType::FP16:
+        case DType::INT16:
+        case DType::U16: return 2;
         case DType::FP32:
-        case DType::INT32: return 4;
-        case DType::INT64: return 8;
+        case DType::INT32:
+        case DType::U32: return 4;
+        case DType::FP64:
+        case DType::INT64:
+        case DType::U64: return 8;
         default: return 0;
     }
 }
 
 struct TensorInfo {
     std::string name;
+    std::string dtype_str;
     DType dtype = DType::UNKNOWN;
     std::vector<int64_t> shape;
     uint64_t data_offset_begin = 0; // relative to data section start
@@ -64,6 +81,9 @@ public:
     const uint8_t* data_ptr(const std::string& name) const;
     const std::unordered_map<std::string, TensorInfo>& tensors() const { return tensors_; }
     const std::string& path() const { return path_; }
+    size_t file_size() const { return file_size_; }
+    uint64_t data_base_offset() const { return data_base_offset_; }
+    const uint8_t* raw_bytes() const { return static_cast<const uint8_t*>(mapped_); }
 
 private:
     std::string path_;

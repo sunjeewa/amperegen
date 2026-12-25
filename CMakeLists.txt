@@ -176,6 +176,16 @@ target_include_directories(amperegen_safetensors PUBLIC
 target_compile_options(amperegen_safetensors PRIVATE ${AMPEREGEN_CXX_FLAGS})
 target_link_libraries(amperegen_safetensors PUBLIC Threads::Threads)
 
+# CPU-only FITQ 2.0 sharded safetensors container reader & normative decoder
+add_library(amperegen_fitq STATIC
+    cpp/loader/fitq.cpp
+)
+target_include_directories(amperegen_fitq PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpp
+)
+target_compile_options(amperegen_fitq PRIVATE ${AMPEREGEN_CXX_FLAGS})
+target_link_libraries(amperegen_fitq PUBLIC amperegen_safetensors Threads::Threads)
+
 # CPU-only vision image preprocessors (Qwen4 + Muse-Glimmer), base64/data-URI decoder, and grid/M-RoPE builders
 add_library(amperegen_vision_cpu STATIC
     cpp/vision/qwen4_image_processor.cpp
@@ -280,6 +290,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         ${AMPEREGEN_WEIGHT_SOURCES}
         cpp/kernels/norms_rope.cu
         cpp/kernels/bf16_gemm.cu
+        cpp/kernels/fitq_kernels.cu
         cpp/kernels/flash_attn.cu
         cpp/kernels/gdn_kernels.cu
         cpp/kernels/dflash_kernels.cu
@@ -323,6 +334,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
     if(AMPEREGEN_STATIC_DEPS)
         if(WIN32)
             target_link_libraries(amperegen_core PUBLIC
+                amperegen_fitq
                 amperegen_safetensors
                 amperegen_vision_cpu
                 CUDA::cudart_static
@@ -332,6 +344,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
             )
         else()
             target_link_libraries(amperegen_core PUBLIC
+                amperegen_fitq
                 amperegen_safetensors
                 amperegen_vision_cpu
                 CUDA::cudart_static
@@ -344,6 +357,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         endif()
     else()
         target_link_libraries(amperegen_core PUBLIC
+            amperegen_fitq
             amperegen_safetensors
             amperegen_vision_cpu
             CUDA::cudart
@@ -674,6 +688,17 @@ if(AMPEREGEN_BUILD_TESTS)
     target_compile_options(amperegen_core_cpu_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
     target_link_libraries(amperegen_core_cpu_tests PRIVATE amperegen_safetensors GTest::gtest_main)
     gtest_discover_tests(amperegen_core_cpu_tests
+        PROPERTIES LABELS "cpu"
+    )
+
+    # CPU-only FITQ 2.0 specification conformance & sharded safetensors reader tests
+    add_executable(amperegen_fitq_tests
+        tests/test_fitq.cpp
+    )
+    target_include_directories(amperegen_fitq_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/cpp)
+    target_compile_options(amperegen_fitq_tests PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_link_libraries(amperegen_fitq_tests PRIVATE amperegen_fitq GTest::gtest_main)
+    gtest_discover_tests(amperegen_fitq_tests
         PROPERTIES LABELS "cpu"
     )
 

@@ -2989,6 +2989,9 @@ int run_test_qwen4_dflash(
             if (draft.draft_lm_head.valid()) {
                 launch_quant_linear(model.ctx.cublas, draft.ws.pred_hidden, draft.draft_lm_head, draft.ws.cand_logits,
                                     draft.ws.d_splitk_scratch, draft.ws.d_bf16_w_scratch, block_size - 1, st);
+            } else if (model.weights.lm_head_fitq.valid()) {
+                fitq_linear_launch(draft.ws.pred_hidden, model.weights.lm_head_fitq, draft.ws.cand_logits,
+                                   model.ws.fitq_act, block_size - 1, st);
             } else if (model.weights.lm_head_fp8.valid()) {
                 launch_quant_linear(model.ctx.cublas, draft.ws.pred_hidden, model.weights.lm_head_fp8, draft.ws.cand_logits,
                                     draft.ws.d_splitk_scratch, draft.ws.d_bf16_w_scratch, block_size - 1, st);

@@ -45,6 +45,13 @@ int main(int argc, char** argv) {
         else if (a == "--chunked-prefill-size" && i + 1 < argc) { cfg.chunked_prefill_size = atoi(argv[++i]); cfg.explicit_chunk_size = true; }
         else if (a == "--block-size" && i + 1 < argc) { cfg.block_size = atoi(argv[++i]); cfg.explicit_block_size = true; }
         else if (a == "--ple-offload" && i + 1 < argc) cfg.ple_offload = argv[++i];
+        else if (a == "--ple-fp8") {
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.ple_fp8 = argv[++i];
+            } else {
+                cfg.ple_fp8 = "on";
+            }
+        }
         else if (a == "--muse-nvfp4-dequant") cfg.muse_nvfp4_bf16_dequant = true;
         else if (a == "--embed-offload" && i + 1 < argc) cfg.embed_offload = argv[++i];
         else if (a == "--dense-fp8") {
@@ -82,13 +89,14 @@ int main(int argc, char** argv) {
         else if (a == "--no-cuda-graph") cfg.enable_cuda_graph = false;
         else if (a == "--no-auto-truncate") cfg.allow_auto_truncate = false;
         else if (a == "-h" || a == "--help") {
-            printf("amperegen - Bare-metal C++20/CUDA inference engine (sm_80+: Qwen4-35B-A3B-NVFP4, Muse-Glimmer-1.5-30B, Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
+            printf("amperegen - Bare-metal C++20/CUDA inference engine (sm_80+: Qwen4-35B-A3B NVFP4/FITQ2, Muse-Glimmer-1.5-30B, Qwen3.8-27B + DFlash2, Inkling-2-Mini)\n"
                    "Options:\n"
                    "  --model-path PATH           Target checkpoint (auto-detects Muse-Glimmer-1.5, Qwen4, Inkling-2-Mini, or Qwen3.8; default: %s)\n"
                    "  --draft-path PATH           DFlash2 draft checkpoint (Qwen3.8 default: %s; optional for Qwen4 / Muse-Glimmer-1.5)\n"
                    "  --served-model-name NAME    Model name in API (default: basename of --model-path)\n"
                    "  --weight-backend ID         Curated Qwen3.8 weight plugin: auto | %s (default: auto)\n"
                    "  --ple-offload MODE          Qwen4 PLE n-gram table placement: auto | gpu | cpu (default: auto; GPU on >=56GB, pinned host on <56GB)\n"
+                   "  --ple-fp8 [MODE]            Qwen4 FITQ2 BF16 PLE -> scaled FP8 E4M3 (41GB->20.5GB): auto | on | off (default: auto = on on <52GB RAM)\n"
                    "  --embed-offload MODE        Qwen4 embed_tokens placement: auto | gpu | cpu (default: auto; GPU on >=28GB, pinned host on <28GB)\n"
                    "  --dense-fp8 [MODE]          Qwen4 load-time FP8 E4M3 dense linears: auto | on | full | off (default: auto = on for <28GB GPUs)\n"
                    "  --muse-nvfp4-dequant        MuseGlimmer NVFP4: force host BF16 dequant fallback instead of packed NVFP4\n"

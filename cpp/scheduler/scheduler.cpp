@@ -211,7 +211,7 @@ void Scheduler::init(const EngineConfig& config) {
             cfg.block_size = 1;
         }
         qwen4.init_context();
-        qwen4.load_weights(cfg.model_dir, cfg.ple_offload, cfg.embed_offload, cfg.dense_fp8);
+        qwen4.load_weights(cfg.model_dir, cfg.ple_offload, cfg.embed_offload, cfg.dense_fp8, cfg.ple_fp8);
 
         // Optional Qwen4 ViT vision encoder (~0.89 GB BF16): auto-enabled on >= 26 GiB GPUs if model.visual.* exists.
         {
@@ -274,17 +274,20 @@ void Scheduler::init(const EngineConfig& config) {
             size_t ws_est = (size_t)cfg.chunked_prefill_size * 360000ULL +
                             (size_t)cfg.max_running_requests * std::max(1, cfg.block_size) * 3200000ULL +
                             (ultra_compact ? (192ULL * 1024 * 1024) : (256ULL * 1024 * 1024)) +
-                            (qwen4.weights.dense_fp8 ? (64ULL * 1024 * 1024) : 0ULL);
+                            (qwen4.weights.dense_fp8 ? (64ULL * 1024 * 1024) : 0ULL) +
+                            (qwen4.weights.is_fitq ? ((size_t)cfg.chunked_prefill_size * 30000ULL + 54ULL * 1024 * 1024) : 0ULL);
             size_t spec_fixed = 0;
             if (enable_qwen4_dflash_) {
-                if (qwen4.weights.lm_head == nullptr && qwen4.weights.lm_head_fp8.valid()) {
-                    // Shares target's FP8 lm_head -> 0 extra VRAM for draft_lm_head!
+                if (qwen4.weights.lm_head == nullptr &&
+                    (qwen4.weights.lm_head_fp8.valid() || qwen4.weights.lm_head_fitq.valid())) {
+                    // Shares target's FP8/FITQ lm_head -> 0 extra VRAM for draft_lm_head!
                     spec_fixed = (cfg.draft_fp8 ? (ultra_compact ? 768ULL : 920ULL) : 1220ULL) * 1024 * 1024;
                 } else {
                     spec_fixed = (cfg.draft_fp8 ? 1400ULL : 1700ULL) * 1024 * 1024;
                 }
             } else if (enable_qwen4_mtp_) {
-                spec_fixed = (qwen4.weights.lm_head == nullptr && qwen4.weights.lm_head_fp8.valid())
+                spec_fixed = (qwen4.weights.lm_head == nullptr &&
+                              (qwen4.weights.lm_head_fp8.valid() || qwen4.weights.lm_head_fitq.valid()))
                     ? (1050ULL * 1024 * 1024)
                     : (1400ULL * 1024 * 1024);
             }

@@ -122,6 +122,7 @@ struct EngineConfig {
     std::string served_model_name = "Qwen3.8-27B-FP8";
     std::string weight_backend = "auto"; // "auto" or explicit compiled plugin ID (e.g. "qwen_fp8", "redhat_int4")
     std::string ple_offload = "auto";    // Qwen4 PLE table placement: "auto", "gpu", "cpu"
+    std::string ple_fp8 = "auto";        // Qwen4 FITQ2 exact BF16 PLE -> scaled FP8 E4M3 (20.5 GB): "auto", "on", "off"
     std::string embed_offload = "auto";  // Qwen4 embed_tokens placement: "auto" (cpu on <28GB), "gpu", "cpu"
     std::string dense_fp8 = "auto";      // Qwen4 load-time FP8 dense linears: "auto" (on on <28GB), "on", "off"
     bool muse_nvfp4_bf16_dequant = false; // MuseGlimmer NVFP4: host-dequant to BF16 at load (fallback; packed is default)
@@ -271,7 +272,12 @@ public:
     }
     std::string weight_backend_id() const {
         if (is_muse_glimmer()) return muse_glimmer.weights.nvfp4_packed ? "muse_glimmer_nvfp4" : "muse_glimmer_bf16";
-        if (is_qwen4()) return qwen4.weights.ple.on_gpu ? "qwen4_nvfp4_ple_gpu" : "qwen4_nvfp4_ple_cpu";
+        if (is_qwen4()) {
+            if (qwen4.weights.is_fitq) {
+                return qwen4.weights.ple.on_gpu ? "qwen4_fitq2_ple_gpu" : "qwen4_fitq2_ple_cpu";
+            }
+            return qwen4.weights.ple.on_gpu ? "qwen4_nvfp4_ple_gpu" : "qwen4_nvfp4_ple_cpu";
+        }
         if (is_inkling2()) return "inkling2_nvfp4_mxfp8";
         return target.weights.backend ? target.weights.backend->id() : "unknown";
     }
@@ -282,6 +288,11 @@ public:
                 : "Muse-Glimmer-1.5-30B BF16 Dense (39 SWA-2048 + 13 Global NoPE, BF16 KV)";
         }
         if (is_qwen4()) {
+            if (qwen4.weights.is_fitq) {
+                return qwen4.weights.ple.on_gpu
+                    ? "Qwen4-35B-A3B FITQ 2.0 (Mixed-Code INT8 TC + Block-128 A8 + PLE GPU VRAM)"
+                    : "Qwen4-35B-A3B FITQ 2.0 (Mixed-Code INT8 TC + Block-128 A8 + PLE Pinned Host)";
+            }
             return qwen4.weights.ple.on_gpu
                 ? "Qwen4-35B-A3B NVFP4 MoE + BF16 GDN/QSA/HC + FP8 PLE (GPU VRAM)"
                 : "Qwen4-35B-A3B NVFP4 MoE + BF16 GDN/QSA/HC + FP8 PLE (Pinned Host Zero-Copy)";
