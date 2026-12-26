@@ -12,6 +12,12 @@ block-A8 quantization, and `sm_80+` INT8 Tensor Core kernels (`cpp/kernels/fitq_
 implemented from and verified against the FITQ 2.0 specification and reference vectors by
 Morrowmake ([github.com/Morrowmake/fitq](https://github.com/Morrowmake/fitq), Apache-2.0 / CC-BY-4.0).
 
+## sparkinfer-glmrt (Apache-2.0)
+The `Q2` SWAR nibble-fold IMAD shortcut (`A + hi * 0xFFFFFFF1u`), hoisted low-bit FITQ 2.0
+(`fq0p5`–`fq1p5`) lane-constant decoder layout, and bank-conflict-free shared-memory padding
+in `cpp/kernels/fitq_kernels.cu` are adapted from
+[github.com/tpurtell/sparkinfer-glmrt](https://github.com/tpurtell/sparkinfer-glmrt) (Apache License 2.0).
+
 ## minja (MIT)
 Vendored under `third_party/minja/` (Copyright 2024 Google LLC, MIT License,
 [third_party/minja/LICENSE](third_party/minja/LICENSE)) for native C++ Jinja2 chat-template execution.
