@@ -306,6 +306,12 @@ void Scheduler::init(const EngineConfig& config) {
             }
             size_t headroom_b = ultra_compact ? (320ULL * 1024 * 1024)
                               : (compact_vram ? (1024ULL * 1024 * 1024) : (1280ULL * 1024 * 1024));
+#ifdef _WIN32
+            // Windows WDDM needs extra breathing room on 16-24 GB cards to avoid silent CUDA Sysmem Fallback.
+            if (ultra_compact && total_b >= (16ULL * 1024 * 1024 * 1024)) {
+                headroom_b = 1536ULL * 1024 * 1024;
+            }
+#endif
             size_t base_fixed = ws_est + spec_fixed + (size_t)active_slots * bytes_per_slot + headroom_b;
             size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
 

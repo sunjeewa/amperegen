@@ -361,6 +361,28 @@ TEST(NativeTokenizerTiktokenTest, LoadsTiktokenModelAndChatFallback) {
     }
     EXPECT_EQ(img_pad_count, 1);
 
+    // Fallback Qwen4 template must also render tools, assistant tool_calls, tool responses, and thinking controls
+    Json tool_msgs = Json::parse(R"JSON([
+        {"role":"system","content":"You are a coding agent."},
+        {"role":"user","content":"Read /etc/hostname"},
+        {"role":"assistant","reasoning_content":"Need read_file","content":null,
+         "tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"/etc/hostname\"}"}}]},
+        {"role":"tool","tool_call_id":"c1","content":"myhost"}
+    ])JSON");
+    Json tools = Json::parse(R"JSON([{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}])JSON");
+    auto tool_cr = tok.render_chat(tool_msgs, &tools, nullptr, true);
+    EXPECT_TRUE(tool_cr.in_think);
+    EXPECT_NE(tool_cr.rendered_text.find("<tools>"), std::string::npos);
+    EXPECT_NE(tool_cr.rendered_text.find("\"read_file\""), std::string::npos);
+    EXPECT_NE(tool_cr.rendered_text.find("<tool_call>\n<function=read_file>\n<parameter=path>\n/etc/hostname\n</parameter>\n</function>\n</tool_call>"), std::string::npos);
+    EXPECT_NE(tool_cr.rendered_text.find("<|im_start|>tool\nmyhost\n<|im_end|>\n"), std::string::npos);
+
+    Json kw_off = Json::parse(R"({"enable_thinking": false})");
+    auto nothink_cr = tok.render_chat(msgs, &tools, &kw_off, true);
+    EXPECT_FALSE(nothink_cr.in_think);
+    EXPECT_NE(nothink_cr.rendered_text.find("Reasoning effort is set to off."), std::string::npos);
+    EXPECT_NE(nothink_cr.rendered_text.find("<|im_start|>assistant\n<think></think>"), std::string::npos);
+
     fs::remove_all(dir);
 }
 
