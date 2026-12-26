@@ -404,7 +404,10 @@ void HttpServer::handle_metrics(SocketFd fd) {
     double mean_acc_rate = recent_acc_rate > 0.0 ? recent_acc_rate : (prop > 0 ? (double)corr / (double)prop : 0.0);
 
     double pp_tps = sched_.metrics.recent_prefill_tps.load();
+    double peak_pp_tps = sched_.metrics.peak_prefill_tps.load();
     double tg_tps = sched_.metrics.recent_decode_tps.load();
+    double peak_tg_tps = sched_.metrics.peak_decode_tps.load();
+    GpuTelemetrySample gpu_tel = sched_.gpu_telemetry();
     double ttft_sum = sched_.metrics.total_ttft_sec.load();
     uint64_t ttft_cnt = sched_.metrics.total_ttft_count.load();
     double e2e_sum = sched_.metrics.total_e2e_sec.load();
@@ -431,8 +434,12 @@ void HttpServer::handle_metrics(SocketFd fd) {
         << "amperegen_prefix_cache_hits_total" << lbl << " " << pc_hits << "\n"
         << "# TYPE amperegen_prefill_throughput_toks_per_sec gauge\n"
         << "amperegen_prefill_throughput_toks_per_sec" << lbl << " " << pp_tps << "\n"
+        << "# TYPE amperegen_peak_prefill_throughput_toks_per_sec gauge\n"
+        << "amperegen_peak_prefill_throughput_toks_per_sec" << lbl << " " << peak_pp_tps << "\n"
         << "# TYPE amperegen_gen_throughput_toks_per_sec gauge\n"
         << "amperegen_gen_throughput_toks_per_sec" << lbl << " " << tg_tps << "\n"
+        << "# TYPE amperegen_peak_gen_throughput_toks_per_sec gauge\n"
+        << "amperegen_peak_gen_throughput_toks_per_sec" << lbl << " " << peak_tg_tps << "\n"
         << "# TYPE amperegen_spec_accept_length gauge\n"
         << "amperegen_spec_accept_length" << lbl << " " << mean_acc_len << "\n"
         << "# TYPE amperegen_spec_accept_rate gauge\n"
@@ -478,6 +485,42 @@ void HttpServer::handle_metrics(SocketFd fd) {
         << "sglang:e2e_request_latency_seconds_sum" << lbl << " " << e2e_sum << "\n"
         << "# TYPE sglang:e2e_request_latency_seconds_count counter\n"
         << "sglang:e2e_request_latency_seconds_count" << lbl << " " << reqs_tot << "\n";
+    if (gpu_tel.available) {
+        if (gpu_tel.power_w >= 0.0) {
+            oss << "# TYPE amperegen_gpu_power_watts gauge\n"
+                << "amperegen_gpu_power_watts" << lbl << " " << gpu_tel.power_w << "\n";
+        }
+        if (gpu_tel.power_limit_w >= 0.0) {
+            oss << "# TYPE amperegen_gpu_power_limit_watts gauge\n"
+                << "amperegen_gpu_power_limit_watts" << lbl << " " << gpu_tel.power_limit_w << "\n";
+        }
+        if (gpu_tel.temp_c >= 0) {
+            oss << "# TYPE amperegen_gpu_temperature_celsius gauge\n"
+                << "amperegen_gpu_temperature_celsius" << lbl << " " << gpu_tel.temp_c << "\n";
+        }
+        if (gpu_tel.fan_pct >= 0) {
+            oss << "# TYPE amperegen_gpu_fan_percent gauge\n"
+                << "amperegen_gpu_fan_percent" << lbl << " " << gpu_tel.fan_pct << "\n";
+        }
+        if (gpu_tel.gpu_util_pct >= 0) {
+            oss << "# TYPE amperegen_gpu_utilization_percent gauge\n"
+                << "amperegen_gpu_utilization_percent" << lbl << " " << gpu_tel.gpu_util_pct << "\n";
+        }
+        if (gpu_tel.mem_util_pct >= 0) {
+            oss << "# TYPE amperegen_gpu_memory_utilization_percent gauge\n"
+                << "amperegen_gpu_memory_utilization_percent" << lbl << " " << gpu_tel.mem_util_pct << "\n";
+        }
+        if (gpu_tel.sm_clock_mhz >= 0) {
+            oss << "# TYPE amperegen_gpu_clock_mhz gauge\n"
+                << "amperegen_gpu_clock_mhz" << lbl << " " << gpu_tel.sm_clock_mhz << "\n";
+        }
+        if (gpu_tel.vram_total_bytes > 0) {
+            oss << "# TYPE amperegen_gpu_vram_used_bytes gauge\n"
+                << "amperegen_gpu_vram_used_bytes" << lbl << " " << gpu_tel.vram_used_bytes << "\n"
+                << "# TYPE amperegen_gpu_vram_total_bytes gauge\n"
+                << "amperegen_gpu_vram_total_bytes" << lbl << " " << gpu_tel.vram_total_bytes << "\n";
+        }
+    }
     send_response(fd, 200, "OK", "text/plain; version=0.0.4", oss.str());
 }
 
@@ -491,15 +534,27 @@ void HttpServer::handle_server_info(SocketFd fd) {
     uint64_t corr = sched_.metrics.total_spec_correct_drafts.load();
     uint64_t prop = sched_.metrics.total_spec_proposed_drafts.load();
 
+    GpuTelemetrySample gpu_tel = sched_.gpu_telemetry();
+
     Json mem;
     mem["token_capacity"] = sched_.active_num_kv_blocks() * sched_.active_kv_block_size();
     mem["weight"] = (double)sched_.active_weight_bytes() / 1e9;
+    mem["target_weight"] = (double)sched_.active_target_weight_bytes() / 1e9;
+    mem["draft_weight"] = (double)sched_.active_draft_weight_bytes() / 1e9;
+    mem["vision_weight"] = (double)sched_.active_vision_weight_bytes() / 1e9;
     mem["kvcache"] = (double)sched_.active_kv_cache_bytes() / 1e9;
+    mem["host_ple"] = (double)sched_.active_host_ple_bytes() / 1e9;
+    if (gpu_tel.vram_total_bytes > 0) {
+        mem["vram_used"] = (double)gpu_tel.vram_used_bytes / 1e9;
+        mem["vram_total"] = (double)gpu_tel.vram_total_bytes / 1e9;
+    }
 
     Json st;
     st["memory_usage"] = std::move(mem);
     st["last_prefill_throughput"] = sched_.metrics.recent_prefill_tps.load();
+    st["peak_prefill_throughput"] = sched_.metrics.peak_prefill_tps.load();
     st["last_gen_throughput"] = sched_.metrics.recent_decode_tps.load();
+    st["peak_gen_throughput"] = sched_.metrics.peak_decode_tps.load();
     st["avg_spec_accept_length"] = steps > 0 ? (double)comm / (double)steps : 0.0;
     st["avg_spec_accept_rate"] = prop > 0 ? (double)corr / (double)prop : 0.0;
     st["num_running_reqs"] = sched_.metrics.running_requests.load();
@@ -507,6 +562,35 @@ void HttpServer::handle_server_info(SocketFd fd) {
     st["total_prompt_tokens"] = (int64_t)sched_.metrics.total_prompt_tokens.load();
     st["total_gen_tokens"] = (int64_t)sched_.metrics.total_gen_tokens.load();
     st["total_requests"] = (int64_t)sched_.metrics.total_requests_completed.load();
+
+    Json tel;
+    tel["available"] = gpu_tel.available;
+    if (gpu_tel.power_w >= 0.0) tel["power_w"] = gpu_tel.power_w;
+    if (gpu_tel.power_limit_w >= 0.0) tel["power_limit_w"] = gpu_tel.power_limit_w;
+    if (gpu_tel.temp_c >= 0) tel["temp_c"] = gpu_tel.temp_c;
+    if (gpu_tel.fan_pct >= 0) tel["fan_pct"] = gpu_tel.fan_pct;
+    if (gpu_tel.gpu_util_pct >= 0) tel["gpu_util_pct"] = gpu_tel.gpu_util_pct;
+    if (gpu_tel.mem_util_pct >= 0) tel["mem_util_pct"] = gpu_tel.mem_util_pct;
+    if (gpu_tel.sm_clock_mhz >= 0) tel["sm_clock_mhz"] = gpu_tel.sm_clock_mhz;
+    if (gpu_tel.vram_total_bytes > 0) {
+        tel["vram_used_gb"] = (double)gpu_tel.vram_used_bytes / 1e9;
+        tel["vram_total_gb"] = (double)gpu_tel.vram_total_bytes / 1e9;
+    }
+
+    Json::Array recent_arr;
+    for (const auto& r : sched_.recent_requests_snapshot()) {
+        Json rj;
+        rj["id"] = (int64_t)r.id;
+        rj["prompt_tokens"] = r.prompt_tokens;
+        rj["cached_tokens"] = r.cached_tokens;
+        rj["gen_tokens"] = r.gen_tokens;
+        rj["pp_tps"] = r.pp_tps;
+        rj["tg_tps"] = r.tg_tps;
+        rj["ttft_ms"] = r.ttft_ms;
+        rj["accept_len"] = r.accept_len;
+        rj["finish_reason"] = r.finish_reason;
+        recent_arr.push_back(std::move(rj));
+    }
 
     Json::Array gpus_arr;
     for (const auto& g : sched_.detected_gpus()) {
@@ -525,12 +609,19 @@ void HttpServer::handle_server_info(SocketFd fd) {
 
     Json resp;
     resp["engine"] = "amperegen";
-    resp["version"] = "1.0.0";
+#ifdef AMPEREGEN_VERSION_STR
+    resp["version"] = AMPEREGEN_VERSION_STR;
+#else
+    resp["version"] = "0.5.1";
+#endif
     resp["model_family"] = sched_.model_family_name();
     resp["model_path"] = sched_.cfg.model_dir;
     resp["served_model_name"] = sched_.cfg.served_model_name;
     resp["context_length"] = sched_.cfg.context_length;
     resp["max_running_requests"] = sched_.cfg.max_running_requests;
+    resp["prefix_cache_slots"] = sched_.cfg.prefix_cache_slots;
+    resp["chunked_prefill_size"] = sched_.cfg.chunked_prefill_size;
+    resp["cuda_graph"] = sched_.cfg.enable_cuda_graph;
     resp["speculative_algorithm"] = sched_.spec_algorithm_name();
     resp["speculative_num_draft_tokens"] = (sched_.spec_algorithm_name() != "NONE") ? sched_.cfg.block_size : 0;
     resp["weight_backend"] = sched_.weight_backend_id();
@@ -540,6 +631,8 @@ void HttpServer::handle_server_info(SocketFd fd) {
     resp["chat_template"] = tok_.has_chat_template() ? "minja" : "none";
     resp["detokenizer"] = "native_cpp_bpe";
     resp["gpus"] = std::move(gpus_arr);
+    resp["gpu_telemetry"] = std::move(tel);
+    resp["recent_requests"] = std::move(recent_arr);
     resp["internal_states"] = Json::Array{std::move(st)};
     send_response(fd, 200, "OK", "application/json", resp.dump());
 }

@@ -28,6 +28,11 @@ inline void atomic_add_double(std::atomic<double>& target, double delta) {
     while (!target.compare_exchange_weak(cur, cur + delta, std::memory_order_relaxed)) {}
 }
 
+inline void atomic_max_double(std::atomic<double>& target, double val) {
+    double cur = target.load(std::memory_order_relaxed);
+    while (val > cur && !target.compare_exchange_weak(cur, val, std::memory_order_relaxed)) {}
+}
+
 inline std::string local_timestamp() {
     auto now = std::chrono::system_clock::now();
     std::time_t tt = std::chrono::system_clock::to_time_t(now);
@@ -47,6 +52,14 @@ inline std::string local_timestamp() {
 void Scheduler::init(const EngineConfig& config) {
     cfg = config;
     detected_gpus_ = enumerate_gpus(/*query_free_vram=*/false);
+    if (!detected_gpus_.empty()) {
+        int cur_dev = 0;
+        if (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 ||
+            static_cast<size_t>(cur_dev) >= detected_gpus_.size()) {
+            cur_dev = 0;
+        }
+        nvml_.init(detected_gpus_[static_cast<size_t>(cur_dev)].pci_bus_id);
+    }
 
     auto muse_probe = probe_muse_glimmer_checkpoint(cfg.model_dir);
     auto q4_probe = muse_probe.is_muse_glimmer ? Qwen4ProbeResult{} : probe_qwen4_checkpoint(cfg.model_dir);
@@ -1002,10 +1015,28 @@ void Scheduler::finish_request(const std::shared_ptr<Request>& req, const std::s
     atomic_add_double(metrics.total_e2e_sec, e2e_sec);
     if (tg_tps > 0.0) {
         metrics.recent_decode_tps.store(tg_tps);
+        if (gen_toks >= 8) {
+            atomic_max_double(metrics.peak_decode_tps, tg_tps);
+        }
     }
     if (req->spec_steps > 0) {
         metrics.recent_accept_len.store(acc_len);
         metrics.recent_accept_rate.store(acc_rate);
+    }
+    {
+        CompletedRequestTelemetry rec;
+        rec.id = req->id;
+        rec.prompt_tokens = prompt_toks;
+        rec.cached_tokens = req->cached_tokens;
+        rec.gen_tokens = gen_toks;
+        rec.pp_tps = pp_tps;
+        rec.tg_tps = tg_tps;
+        rec.ttft_ms = ttft * 1000.0;
+        rec.accept_len = acc_len;
+        rec.finish_reason = reason;
+        std::lock_guard<std::mutex> lk(recent_req_mu_);
+        recent_requests_.push_front(std::move(rec));
+        while (recent_requests_.size() > 8) recent_requests_.pop_back();
     }
 
     std::string ts = local_timestamp();
@@ -1479,6 +1510,12 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
         double chunk_pp_tps = (dt > 1e-6) ? ((double)chunk / dt) : 0.0;
         double full_pp_tps = (req->prefill_sec > 1e-6) ? ((double)new_total / req->prefill_sec) : chunk_pp_tps;
         metrics.recent_prefill_tps.store(full_pp_tps);
+        if (new_total >= 64) {
+            atomic_max_double(metrics.peak_prefill_tps, full_pp_tps);
+        }
+        if (chunk >= 256) {
+            atomic_max_double(metrics.peak_prefill_tps, chunk_pp_tps);
+        }
 
         double kv_usage = (double)metrics.kv_blocks_used.load() / std::max(1, metrics.kv_blocks_total.load());
         std::string ts = local_timestamp();
@@ -1508,6 +1545,9 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
         req->prefill_sec += dt;
         double chunk_pp_tps = (dt > 1e-6) ? ((double)chunk / dt) : 0.0;
         metrics.recent_prefill_tps.store(chunk_pp_tps);
+        if (chunk >= 256) {
+            atomic_max_double(metrics.peak_prefill_tps, chunk_pp_tps);
+        }
 
         double kv_usage = (double)metrics.kv_blocks_used.load() / std::max(1, metrics.kv_blocks_total.load());
         std::string ts = local_timestamp();
@@ -1873,7 +1913,11 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         win_decode_sec_ += dt;
 
         if (win_decode_sec_ > 1e-6) {
-            metrics.recent_decode_tps.store((double)win_decode_tokens_ / win_decode_sec_);
+            double cur_tps = (double)win_decode_tokens_ / win_decode_sec_;
+            metrics.recent_decode_tps.store(cur_tps);
+            if (decode_log_steps_ >= 4 && win_decode_tokens_ >= 8) {
+                atomic_max_double(metrics.peak_decode_tps, cur_tps);
+            }
         }
         if (win_spec_steps_ > 0) {
             metrics.recent_accept_len.store((double)win_spec_committed_ / (double)win_spec_steps_);
@@ -2020,7 +2064,11 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         win_decode_tokens_ += B;
         win_decode_sec_ += dt;
         if (win_decode_sec_ > 1e-6) {
-            metrics.recent_decode_tps.store((double)win_decode_tokens_ / win_decode_sec_);
+            double cur_tps = (double)win_decode_tokens_ / win_decode_sec_;
+            metrics.recent_decode_tps.store(cur_tps);
+            if (decode_log_steps_ >= 4 && win_decode_tokens_ >= 8) {
+                atomic_max_double(metrics.peak_decode_tps, cur_tps);
+            }
         }
         if (cfg.decode_log_interval > 0 && decode_log_steps_ >= cfg.decode_log_interval) {
             double win_tps = (win_decode_sec_ > 1e-6) ? ((double)win_decode_tokens_ / win_decode_sec_) : 0.0;

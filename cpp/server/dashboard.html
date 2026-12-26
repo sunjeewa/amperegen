@@ -7,22 +7,22 @@
 <title>amperegen dashboard</title>
 <style>
   :root {
-    --bg: #080c11;
-    --bg-elev: #0d131b;
-    --panel: #111822;
-    --panel-2: #17212e;
-    --border: rgba(148, 174, 208, 0.13);
-    --border-strong: rgba(148, 174, 208, 0.24);
-    --text: #eef3f8;
-    --text-2: #b9c5d4;
-    --muted: #7f8fa3;
-    --cyan: #38bdf8;
-    --emerald: #34d399;
-    --amber: #f59e0b;
-    --coral: #fb7185;
-    --red: #f87171;
+    --bg: #04070a;
+    --panel: #090f15;
+    --panel-2: #0d161f;
+    --line: rgba(118, 185, 0, 0.28);
+    --line-dim: rgba(148, 174, 208, 0.14);
+    --line-strong: rgba(148, 174, 208, 0.26);
+    --text: #e6f1ee;
+    --text-2: #b4c5d4;
+    --muted: #6f8699;
+    --nv: #76b900;
+    --green: #22c55e;
+    --cyan: #22d3ee;
+    --sky: #38bdf8;
     --violet: #a78bfa;
-    --radius: 12px;
+    --amber: #f59e0b;
+    --red: #fb7185;
     --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   }
@@ -30,984 +30,952 @@
   * { box-sizing: border-box; }
   html, body { margin: 0; padding: 0; }
   body {
-    background: var(--bg);
+    background-color: var(--bg);
+    background-image: radial-gradient(rgba(118, 185, 0, 0.08) 1px, transparent 1px);
+    background-size: 20px 20px;
     color: var(--text);
-    font: 14px/1.45 var(--sans);
+    font: 13px/1.4 var(--mono);
     -webkit-font-smoothing: antialiased;
     min-block-size: 100dvb;
+    padding: 14px 18px 24px;
   }
 
-  /* ---------- Sticky Header ---------- */
-  header {
-    position: sticky;
-    top: 0;
-    z-index: 10;
-    border-bottom: 1px solid var(--border);
-    background: var(--bg-elev);
-  }
-  .header-inner {
-    max-inline-size: 1480px;
+  .hud {
+    max-inline-size: 1460px;
     margin-inline: auto;
-    padding: 12px 22px;
+    display: grid;
+    gap: 11px;
+  }
+
+  .banner {
+    display: none;
+    padding: 9px 14px;
+    border-radius: 8px;
+    border: 1px solid rgba(251, 113, 133, 0.45);
+    background: rgba(251, 113, 133, 0.10);
+    color: #fecdd3;
+    font-weight: 600;
+    font-size: 12px;
+  }
+  body.disconnected .banner { display: block; }
+  body.disconnected .live-zone { opacity: 0.56; transition: opacity 0.2s; }
+
+  /* ---------- Top Spec Bar ---------- */
+  .specbar {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px 14px;
     display: flex;
     flex-wrap: wrap;
     align-items: safe center;
-    gap: 12px 20px;
+    gap: 8px 18px;
   }
-  .brand-text {
-    display: flex;
-    flex-direction: column;
-    min-inline-size: 0;
-    gap: 2px;
-  }
-  .brand-text h1 {
-    margin: 0;
-    font-size: 18px;
-    font-weight: 700;
-    letter-spacing: -0.015em;
-    color: var(--text);
-    line-height: 1.2;
-  }
-  .header-gpus {
-    font-size: 12px;
-    color: var(--text-2);
-    font-variant-numeric: tabular-nums;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-inline-size: 54ch;
-  }
-  .header-right {
-    margin-inline-start: auto;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px 14px;
-  }
-  .model-pill {
-    display: none;
-    align-items: center;
-    gap: 6px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-2);
-    max-inline-size: 36ch;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .model-pill.ready { display: inline-flex; }
-  .status {
+  .logo {
+    font-weight: 800;
+    font-size: 15px;
+    color: var(--nv);
+    letter-spacing: 0.04em;
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 4px 11px;
-    border-radius: 999px;
-    border: 1px solid var(--border);
-    background: var(--panel);
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text);
+    white-space: nowrap;
   }
-  .dot {
-    inline-size: 8px;
-    block-size: 8px;
-    border-radius: 50%;
-    background: var(--muted);
+  .logo-sq {
+    display: inline-block;
+    inline-size: 9px;
+    block-size: 9px;
+    border-radius: 2px;
+    background: var(--nv);
+    box-shadow: 0 0 10px var(--nv);
     flex: 0 0 auto;
   }
-  .status.ok { border-color: rgba(52, 211, 153, 0.28); }
-  .status.ok .dot { background: var(--emerald); }
-  .status.down { border-color: rgba(248, 113, 113, 0.42); color: #fecaca; }
-  .status.down .dot { background: var(--red); }
-  .meta {
+  .spec-item {
+    font-size: 11.5px;
     color: var(--muted);
-    font-size: 12px;
-    font-variant-numeric: tabular-nums;
+    min-inline-size: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-inline-size: 46ch;
   }
-
-  /* ---------- Main Layout ---------- */
-  main {
-    max-inline-size: 1480px;
-    margin-inline: auto;
-    padding: 18px 22px 36px;
+  .spec-item strong { color: var(--text); font-weight: 700; }
+  .spec-item strong.hi { color: var(--cyan); }
+  .spec-right {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
   }
-  .banner {
-    display: none;
-    margin-block-end: 16px;
-    padding: 10px 14px;
-    border-radius: 10px;
-    border: 1px solid rgba(248, 113, 113, 0.45);
-    background: rgba(248, 113, 113, 0.10);
-    color: #fecaca;
-    font-weight: 500;
-  }
-  body.disconnected .banner { display: block; }
-  body.disconnected .live { opacity: 0.58; transition: opacity 0.2s; }
-
-  .sec-head {
-    display: flex;
-    align-items: baseline;
-    justify-content: space-between;
-    gap: 12px;
-    margin: 22px 0 10px;
-  }
-  .sec-head:first-of-type { margin-top: 2px; }
-  .sec-head h2 {
-    margin: 0;
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    background: rgba(34, 197, 94, 0.08);
+    color: var(--green);
     font-size: 11px;
     font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.10em;
-    color: var(--muted);
+    letter-spacing: 0.04em;
+    font-variant-numeric: tabular-nums;
   }
-  .sec-head .hint {
-    font-size: 12px;
-    color: var(--muted);
+  .status-pill.down {
+    border-color: rgba(251, 113, 133, 0.45);
+    background: rgba(251, 113, 133, 0.10);
+    color: var(--red);
   }
-
-  .grid { display: grid; gap: 12px; }
-  .hero-grid { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
-  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .stats-grid { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
-  .detail-grid { grid-template-columns: 2fr 1fr; align-items: start; }
-
-  /* ---------- Cards ---------- */
-  .card {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 14px 16px;
-    min-inline-size: 0;
-    transition: border-color 0.15s ease;
+  .status-dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 8px var(--green);
   }
-  .card:hover { border-color: var(--border-strong); }
+  .status-pill.down .status-dot { background: var(--red); box-shadow: none; }
+  .btn-freeze {
+    appearance: none;
+    cursor: pointer;
+    font: 700 11px/1 var(--mono);
+    letter-spacing: 0.04em;
+    padding: 5px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--line-strong);
+    background: var(--panel-2);
+    color: var(--text-2);
+  }
+  .btn-freeze:hover { border-color: var(--nv); color: var(--text); }
+  .btn-freeze.paused { border-color: var(--amber); color: var(--amber); background: rgba(245, 158, 11, 0.10); }
+  .updated-ts { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
-  .hero-card {
-    padding: 15px 16px;
+  /* ---------- 6-Cell Primary Matrix ---------- */
+  .matrix {
     display: grid;
-    grid-template-rows: auto auto 1fr;
-    gap: 4px;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 10px;
   }
-  .kpi-head {
+  @media (max-width: 1120px) { .matrix { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 640px)  { .matrix { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+  .cell {
+    container-type: inline-size;
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    border-radius: 8px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-inline-size: 0;
+  }
+  .cell.hi {
+    border-color: rgba(118, 185, 0, 0.48);
+    background: linear-gradient(180deg, rgba(118, 185, 0, 0.10), var(--panel) 78%);
+  }
+  .cell.warn {
+    border-color: rgba(245, 158, 11, 0.38);
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.07), var(--panel) 78%);
+  }
+  .cell-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-  }
-  .label {
+    gap: 6px;
+    font-size: 10.5px;
     color: var(--muted);
-    font-size: 12px;
-    font-weight: 500;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
   }
-  .chip {
-    font-size: 11px;
-    font-weight: 600;
+  .mini-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 2px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--line-dim);
     color: var(--text-2);
     background: var(--panel-2);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 1px 6px;
+    white-space: nowrap;
+  }
+  .mini-tag.nv { border-color: rgba(118, 185, 0, 0.4); color: var(--nv); }
+  .mini-tag.cy { border-color: rgba(34, 211, 238, 0.4); color: var(--cyan); }
+  .mini-tag.am { border-color: rgba(245, 158, 11, 0.4); color: var(--amber); }
+  .num-val {
+    font-size: clamp(20px, 14cqi, 28px);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.06;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
-  .hero-card .value {
-    font-size: clamp(24px, 2.2vw, 31px);
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    font-variant-numeric: tabular-nums;
-    line-height: 1.15;
-    margin-block-start: 4px;
-  }
-  .hero-card .value small,
-  .stat-card .value small {
-    font-size: 13px;
+  .num-val small {
+    font-size: 11.5px;
+    font-weight: 600;
     color: var(--muted);
-    font-weight: 500;
-    margin-inline-start: 5px;
+    margin-inline-start: 4px;
     letter-spacing: 0;
   }
-  .sub {
+  .cell-sub {
+    font-size: 11px;
     color: var(--muted);
-    font-size: 12px;
-    margin-block-start: 4px;
     font-variant-numeric: tabular-nums;
-    min-block-size: 1.2em;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .bar {
-    block-size: 6px;
-    border-radius: 999px;
-    background: var(--panel-2);
-    margin-block-start: 10px;
-    overflow: hidden;
-  }
-  .bar > i {
-    display: block;
-    block-size: 100%;
-    inline-size: 0;
-    border-radius: 999px;
-    background: var(--cyan);
-    transition: inline-size 0.3s ease, background-color 0.25s ease;
-  }
+  .cell-sub strong { color: var(--text); font-weight: 700; }
 
-  .stat-card {
+  /* ---------- VRAM + NVML Silicon Strip ---------- */
+  .silicon-bar {
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    border-radius: 8px;
+    padding: 12px 14px;
     display: grid;
-    grid-template-rows: auto auto 1fr;
-    gap: 2px;
+    grid-template-columns: 1.45fr 1fr;
+    gap: 12px 20px;
+    align-items: center;
   }
-  .stat-card .value {
-    font-size: 22px;
-    font-weight: 650;
-    letter-spacing: -0.015em;
-    font-variant-numeric: tabular-nums;
-    line-height: 1.2;
-    margin-block-start: 2px;
-  }
+  @media (max-width: 980px) { .silicon-bar { grid-template-columns: 1fr; } }
 
-  /* ---------- Charts ---------- */
-  .chart-card { padding: 14px 16px 12px; }
-  .chart-head {
+  .vram-head {
     display: flex;
     flex-wrap: wrap;
-    align-items: baseline;
     justify-content: space-between;
+    align-items: baseline;
     gap: 6px 12px;
-    margin-block-end: 8px;
-  }
-  .chart-head .title {
-    font-size: 13px;
-    font-weight: 650;
-    color: var(--text);
-  }
-  .legend {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 4px 12px;
-    font-size: 12px;
-    color: var(--text-2);
-    font-variant-numeric: tabular-nums;
-  }
-  .legend span::before {
-    content: "";
-    display: inline-block;
-    inline-size: 10px;
-    block-size: 3px;
-    border-radius: 2px;
-    margin-inline-end: 6px;
-    vertical-align: middle;
-    background: var(--c, var(--cyan));
-  }
-  canvas {
-    display: block;
-    inline-size: 100%;
-    block-size: 196px;
-  }
-
-  /* ---------- Bottom Server & Hardware Specs ---------- */
-  .spec-list {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-    gap: 10px 18px;
-  }
-  .spec-item {
-    min-inline-size: 0;
-    padding-block: 4px;
-    border-bottom: 1px solid rgba(148, 174, 208, 0.08);
-  }
-  .spec-item.wide { grid-column: 1 / -1; border-bottom: 0; padding-block-end: 0; }
-  .spec-item .k {
     font-size: 11px;
     color: var(--muted);
     text-transform: uppercase;
     letter-spacing: 0.05em;
   }
-  .spec-item .v {
-    margin-block-start: 2px;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text);
-    overflow-wrap: anywhere;
-  }
-  .spec-item.wide .v {
-    font-family: var(--mono);
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--text-2);
-  }
-
-  .gpu-stack {
-    display: grid;
-    gap: 10px;
-  }
-  .gpu-card .gpu-title {
+  .vram-head strong { color: var(--text); font-weight: 700; text-transform: none; letter-spacing: 0; }
+  .vram-track {
+    block-size: 14px;
+    border-radius: 4px;
+    background: var(--panel-2);
+    border: 1px solid var(--line-dim);
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-block-end: 10px;
+    gap: 2px;
+    padding: 2px;
+    margin-block: 7px 6px;
+    overflow: clip;
   }
-  .gpu-card .name {
-    font-weight: 650;
-    font-size: 14px;
-    overflow-wrap: anywhere;
+  .vseg { block-size: 100%; border-radius: 2px; transition: inline-size 0.35s ease; }
+  .vseg.tgt { background: var(--nv); }
+  .vseg.drf { background: var(--cyan); }
+  .vseg.vis { background: var(--violet); }
+  .vseg.kv  { background: var(--sky); }
+  .vseg.ws  { background: var(--amber); }
+  .vram-leg {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    font-size: 11px;
+    color: var(--text-2);
+    font-variant-numeric: tabular-nums;
   }
-  .gpu-kv {
+  .vleg { display: inline-flex; align-items: center; gap: 5px; }
+  .vsw { inline-size: 8px; block-size: 8px; border-radius: 2px; flex: 0 0 auto; }
+
+  .nvml-pills {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px 14px;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  @media (max-width: 520px) { .nvml-pills { grid-template-columns: repeat(2, 1fr); } }
+  .np {
+    background: var(--panel-2);
+    border: 1px solid var(--line-dim);
+    border-radius: 6px;
+    padding: 8px 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .np .k { font-size: 10px; color: var(--muted); letter-spacing: 0.05em; text-transform: uppercase; }
+  .np .v { font-size: 16px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.15; }
+  .np .s { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  /* ---------- Lower Split: Oscilloscope + Recent Requests ---------- */
+  .lower {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 11px;
+  }
+  @media (max-width: 980px) { .lower { grid-template-columns: 1fr; } }
+
+  .box {
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    min-inline-size: 0;
+  }
+  .box-head {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px 12px;
     font-size: 11px;
     color: var(--muted);
     text-transform: uppercase;
-    letter-spacing: 0.04em;
+    letter-spacing: 0.06em;
   }
-  .gpu-kv b {
-    display: block;
-    margin-block-start: 2px;
-    color: var(--text);
-    font-size: 14px;
-    font-weight: 650;
+  .trace-leg {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    font-size: 11px;
     text-transform: none;
     letter-spacing: 0;
     font-variant-numeric: tabular-nums;
   }
+  canvas {
+    display: block;
+    inline-size: 100%;
+    block-size: 205px;
+  }
 
-  footer {
+  .tbl-wrap {
+    overflow-x: auto;
+    min-block-size: 168px;
+  }
+  table {
+    inline-size: 100%;
+    border-collapse: collapse;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+  th {
+    text-align: start;
     color: var(--muted);
-    font-size: 12px;
-    margin-block-start: 24px;
-    padding-block-start: 14px;
-    border-top: 1px solid var(--border);
+    font-weight: 600;
+    padding: 5px 6px;
+    border-block-end: 1px solid var(--line-dim);
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
   }
-  footer code {
-    font-family: var(--mono);
-    font-size: 11px;
-    background: var(--panel-2);
-    padding: 2px 6px;
-    border-radius: 5px;
-    color: var(--text-2);
+  td {
+    padding: 7px 6px;
+    border-block-end: 1px solid rgba(148, 174, 208, 0.07);
+    color: var(--text);
+    white-space: nowrap;
   }
+  tr:last-child td { border-block-end: 0; }
+  .num { text-align: end; }
+  .req-id { color: var(--nv); font-weight: 700; }
+  .tg-hi { color: var(--nv); font-weight: 700; }
+  .cache-hi { color: var(--cyan); font-weight: 700; }
+  .empty-row td { color: var(--muted); text-align: center; padding: 36px 8px; }
 
-  @media (max-width: 960px) {
-    .detail-grid { grid-template-columns: 1fr; }
-    .charts { grid-template-columns: 1fr; }
+  /* ---------- Footer Session Totals Strip ---------- */
+  .footer-strip {
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    border-radius: 8px;
+    padding: 9px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px 18px;
+    font-size: 11.5px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
   }
-  @media (max-width: 600px) {
-    .header-inner { padding: 10px 14px; }
-    main { padding: 14px 14px 28px; }
-    .hero-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .header-gpus { max-inline-size: 36ch; }
-  }
+  .footer-strip strong { color: var(--text); font-weight: 700; }
+  .foot-group { display: inline-flex; flex-wrap: wrap; gap: 6px 16px; }
 </style>
 </head>
 <body>
-<header>
-  <div class="header-inner">
-    <div class="brand-text">
-      <h1>amperegen</h1>
-      <div class="header-gpus" id="header-gpus">Detecting GPU...</div>
-    </div>
-    <div class="header-right">
-      <div class="model-pill" id="model-pill"></div>
-      <div class="status" id="status"><span class="dot"></span><span id="status-text">Connecting...</span></div>
-      <div class="meta" id="last-update">waiting for first sample</div>
-    </div>
-  </div>
-</header>
-
-<main>
-  <div class="banner" id="banner">Disconnected from the server. Retrying every second...</div>
-
-  <div class="sec-head">
-    <h2>Telemetry</h2>
-    <span class="hint">1s polling</span>
-  </div>
-  <div class="grid hero-grid live" id="hero-tiles"></div>
-
-  <div class="sec-head">
-    <h2>Throughput &amp; Utilization (Last 5 Minutes)</h2>
-    <span class="hint">solid: counter delta rate · dashed: last reported</span>
-  </div>
-  <div class="grid charts live">
-    <div class="card chart-card">
-      <div class="chart-head"><span class="title">Decode throughput</span><span class="legend" id="lg-decode"></span></div>
-      <canvas id="ch-decode"></canvas>
-    </div>
-    <div class="card chart-card">
-      <div class="chart-head"><span class="title">Prefill throughput</span><span class="legend" id="lg-prefill"></span></div>
-      <canvas id="ch-prefill"></canvas>
-    </div>
-    <div class="card chart-card">
-      <div class="chart-head"><span class="title">Active &amp; queued requests</span><span class="legend" id="lg-reqs"></span></div>
-      <canvas id="ch-reqs"></canvas>
-    </div>
-    <div class="card chart-card">
-      <div class="chart-head"><span class="title">KV cache usage</span><span class="legend" id="lg-kv"></span></div>
-      <canvas id="ch-kv"></canvas>
-    </div>
+<div class="hud">
+  <div class="banner" id="banner" role="alert">
+    Disconnected from amperegen server — retrying every second...
   </div>
 
-  <div class="sec-head">
-    <h2>Cache, Memory &amp; Totals</h2>
-  </div>
-  <div class="grid stats-grid live" id="stat-tiles"></div>
+  <header class="specbar">
+    <span class="logo"><span class="logo-sq"></span><span id="hdr-brand">AMPEREGEN</span></span>
+    <span class="spec-item">GPU <strong id="hdr-gpu">detecting...</strong></span>
+    <span class="spec-item">MODEL <strong class="hi" id="hdr-model">—</strong></span>
+    <span class="spec-item">STACK <strong id="hdr-stack">—</strong></span>
+    <span class="spec-right">
+      <button type="button" class="btn-freeze" id="btn-freeze">LIVE</button>
+      <span class="status-pill" id="status-pill"><span class="status-dot"></span><span id="status-txt">CONNECTING</span></span>
+      <span class="updated-ts" id="updated-ts">—</span>
+    </span>
+  </header>
 
-  <div class="sec-head">
-    <h2>Model &amp; Server Configuration</h2>
-  </div>
-  <div class="grid detail-grid">
-    <div class="card">
-      <div class="spec-list" id="info"></div>
-    </div>
-    <div class="gpu-stack" id="gpus"></div>
-  </div>
+  <div class="live-zone" style="display:grid;gap:11px">
+    <section class="matrix" aria-label="Core performance telemetry">
+      <article class="cell hi">
+        <div class="cell-head">
+          <span>Decode TG</span>
+          <span class="mini-tag nv" id="tag-peak">PEAK —</span>
+        </div>
+        <div class="num-val" style="color:var(--nv)"><span id="v-tg">0.0</span><small>tok/s</small></div>
+        <div class="cell-sub" id="s-tg">rate <strong>0.0</strong> · gen <strong>0</strong></div>
+      </article>
 
-  <footer>
-    Polls <code>/metrics</code> and <code>/get_server_info</code> every second. Solid lines show rates from token counter
-    deltas; dashed lines show the engine's last reported throughput. History stays in this browser tab only.
-  </footer>
-</main>
+      <article class="cell">
+        <div class="cell-head">
+          <span>Prefill PP</span>
+          <span class="mini-tag cy" id="tag-pp-peak">PEAK —</span>
+        </div>
+        <div class="num-val" style="color:var(--cyan)"><span id="v-pp">0</span><small>tok/s</small></div>
+        <div class="cell-sub" id="s-pp">TTFT <strong>—</strong> · rate <strong>0</strong></div>
+      </article>
+
+      <article class="cell">
+        <div class="cell-head">
+          <span>Speculative</span>
+          <span class="mini-tag" id="tag-spec">NONE</span>
+        </div>
+        <div class="num-val"><span id="v-tau">—</span><small>τ</small></div>
+        <div class="cell-sub" id="s-tau">accept <strong>—</strong> · lossless</div>
+      </article>
+
+      <article class="cell warn">
+        <div class="cell-head">
+          <span>GPU Power</span>
+          <span class="mini-tag am" id="tag-eff">— tok/W</span>
+        </div>
+        <div class="num-val" style="color:var(--amber)"><span id="v-pwr">—</span><small>W</small></div>
+        <div class="cell-sub" id="s-pwr">limit <strong>—</strong> · NVML</div>
+      </article>
+
+      <article class="cell">
+        <div class="cell-head">
+          <span>Thermal</span>
+          <span class="mini-tag" id="tag-fan">NVML</span>
+        </div>
+        <div class="num-val" style="color:var(--red)"><span id="v-temp">—</span><small>°C</small></div>
+        <div class="cell-sub" id="s-temp">fan <strong>—</strong> · clk <strong>—</strong></div>
+      </article>
+
+      <article class="cell">
+        <div class="cell-head">
+          <span>KV &amp; Cache</span>
+          <span class="mini-tag" id="tag-req">0/0</span>
+        </div>
+        <div class="num-val"><span id="v-kv">0.0</span><small>%</small></div>
+        <div class="cell-sub" id="s-kv">pool <strong>—</strong> · hit <strong>0%</strong></div>
+      </article>
+    </section>
+
+    <section class="silicon-bar" aria-label="VRAM allocation and GPU silicon telemetry">
+      <div>
+        <div class="vram-head">
+          <span id="vram-title">VRAM ALLOCATION</span>
+          <strong id="vram-summary">—</strong>
+        </div>
+        <div class="vram-track" role="img" aria-label="VRAM allocation bar">
+          <span class="vseg tgt" id="seg-tgt" style="inline-size:0%"></span>
+          <span class="vseg drf" id="seg-drf" style="inline-size:0%"></span>
+          <span class="vseg vis" id="seg-vis" style="inline-size:0%"></span>
+          <span class="vseg kv"  id="seg-kv"  style="inline-size:0%"></span>
+          <span class="vseg ws"  id="seg-ws"  style="inline-size:0%"></span>
+        </div>
+        <div class="vram-leg" id="vram-leg">
+          <span class="vleg"><span class="vsw" style="background:var(--nv)"></span><span id="leg-tgt">Target —</span></span>
+          <span class="vleg" id="leg-drf-wrap"><span class="vsw" style="background:var(--cyan)"></span><span id="leg-drf">Draft —</span></span>
+          <span class="vleg" id="leg-vis-wrap" style="display:none"><span class="vsw" style="background:var(--violet)"></span><span id="leg-vis">Vision —</span></span>
+          <span class="vleg"><span class="vsw" style="background:var(--sky)"></span><span id="leg-kv">KV —</span></span>
+          <span class="vleg"><span class="vsw" style="background:var(--amber)"></span><span id="leg-ws">Runtime —</span></span>
+          <span class="vleg" id="leg-ple-wrap" style="display:none;margin-inline-start:auto;color:var(--muted)"><span id="leg-ple">Host PLE —</span></span>
+        </div>
+      </div>
+
+      <div class="nvml-pills">
+        <div class="np"><span class="k">Core Util</span><span class="v" style="color:var(--nv)" id="np-gpu">—</span><span class="s">compute</span></div>
+        <div class="np"><span class="k">Mem Ctrl</span><span class="v" style="color:var(--cyan)" id="np-mem">—</span><span class="s">bandwidth</span></div>
+        <div class="np"><span class="k">SM Clock</span><span class="v" id="np-clk">—</span><span class="s">MHz</span></div>
+        <div class="np"><span class="k">Perf/Watt</span><span class="v" style="color:var(--amber)" id="np-eff">—</span><span class="s">tok/s·W</span></div>
+      </div>
+    </section>
+
+    <section class="lower" aria-label="Live telemetry trace and recent requests">
+      <article class="box">
+        <div class="box-head">
+          <span>Live Telemetry Trace (5 min)</span>
+          <span class="trace-leg">
+            <span style="color:var(--nv)">■ TG tok/s</span>
+            <span style="color:var(--sky)">-- Last TG</span>
+            <span style="color:var(--amber)">■ Power W</span>
+            <span style="color:var(--red)">■ Temp °C</span>
+          </span>
+        </div>
+        <canvas id="hud-cv"></canvas>
+      </article>
+
+      <article class="box">
+        <div class="box-head">
+          <span>Recent Completed Requests</span>
+          <span style="color:var(--nv)" id="req-summary">0 completed</span>
+        </div>
+        <div class="tbl-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Req</th>
+                <th class="num">Prompt</th>
+                <th class="num">Cache</th>
+                <th class="num">PP</th>
+                <th class="num">TG</th>
+                <th class="num">τ</th>
+                <th class="num">TTFT</th>
+              </tr>
+            </thead>
+            <tbody id="req-tbody">
+              <tr class="empty-row"><td colspan="7">Waiting for completed requests...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <footer class="footer-strip">
+      <div class="foot-group">
+        <span>QUANT <strong id="ft-quant">—</strong></span>
+      </div>
+      <div class="foot-group">
+        <span>REQS <strong id="ft-reqs">0</strong></span>
+        <span>PROMPT <strong id="ft-in">0</strong></span>
+        <span>CACHED <strong id="ft-cached">0</strong></span>
+        <span>OUTPUT <strong id="ft-out">0</strong></span>
+        <span>QUEUE <strong id="ft-q">0/0</strong></span>
+      </div>
+    </footer>
+  </div>
+</div>
 
 <script>
 (function () {
-  "use strict";
-
-  var POLL_MS = 1000;
-  var WINDOW_MS = 5 * 60 * 1000;
   var API_BASE = window.location.pathname.replace(/\/dashboard\/?$/, "");
-  var history = [];          // {t, decodeRate, prefillRate, decodeGauge, prefillGauge, running, waiting, kvPct}
-  var prev = null;           // previous counters for delta rates
-  var lastOk = 0;
-  var lastInfoSig = null;
+  var MAX_PTS = 300;
+  var paused = false;
+  var prevGenTok = null, prevPromptTok = null, prevTs = null;
+  var peakClientTg = 0, peakClientPp = 0;
 
-  // ---------- helpers ----------
-  function $(id) { return document.getElementById(id); }
-  function isNum(v) { return typeof v === "number" && isFinite(v); }
-  function fmtInt(v) { return isNum(v) ? Math.round(v).toLocaleString() : "-"; }
-  function fmtNum(v, d) {
-    if (!isNum(v)) return "-";
-    if (Math.abs(v) >= 10000) return Math.round(v).toLocaleString();
-    return v.toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
-  }
-  function fmtCompact(v) {
-    if (!isNum(v)) return "-";
-    var a = Math.abs(v);
-    if (a >= 1e9) return (v / 1e9).toFixed(2) + "B";
-    if (a >= 1e6) return (v / 1e6).toFixed(2) + "M";
-    if (a >= 1e4) return (v / 1e3).toFixed(1) + "K";
-    return Math.round(v).toLocaleString();
-  }
-  function fmtPct(ratio) { return isNum(ratio) ? (ratio * 100).toFixed(1) : "-"; }
-  function str(v) { return (v === undefined || v === null || v === "") ? "-" : String(v); }
+  var hist = {
+    tgRate: [],
+    tgLast: [],
+    pwr: [],
+    temp: []
+  };
 
-  // Prometheus text parser: name{label="v",...} value [timestamp]
-  function parseProm(text) {
+  var btnFreeze = document.getElementById("btn-freeze");
+  btnFreeze.addEventListener("click", function () {
+    paused = !paused;
+    btnFreeze.textContent = paused ? "PAUSED" : "LIVE";
+    btnFreeze.classList.toggle("paused", paused);
+  });
+
+  function setText(id, val) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = val;
+  }
+
+  function fmtInt(n) {
+    if (!isFinite(n)) return "0";
+    return Math.round(n).toLocaleString();
+  }
+
+  function fmtCompact(n) {
+    if (!isFinite(n)) return "0";
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+    if (n >= 1e4) return (n / 1e3).toFixed(1) + "K";
+    if (n >= 1e3) return (n / 1e3).toFixed(2) + "K";
+    return String(Math.round(n));
+  }
+
+  function fmtNum(n, dec) {
+    if (!isFinite(n)) return "—";
+    return n.toFixed(dec);
+  }
+
+  function fmtTtft(sec) {
+    if (!isFinite(sec) || sec <= 0) return "—";
+    if (sec < 1) return Math.round(sec * 1000) + " ms";
+    return sec.toFixed(2) + " s";
+  }
+
+  function parsePrometheus(text) {
     var out = {};
     var lines = text.split("\n");
     for (var i = 0; i < lines.length; i++) {
       var line = lines[i].trim();
-      if (!line || line.charAt(0) === "#") continue;
-      var m = /^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([^\s]+)/.exec(line);
-      if (!m) continue;
-      var v = Number(m[3]);
-      if (m[3] === "+Inf") v = Infinity; else if (m[3] === "-Inf") v = -Infinity;
-      if (out[m[1]] === undefined) out[m[1]] = v;
+      if (!line || line.charCodeAt(0) === 35) continue;
+      var sp = line.lastIndexOf(" ");
+      if (sp < 0) continue;
+      var k = line.slice(0, sp);
+      var br = k.indexOf("{");
+      if (br >= 0) k = k.slice(0, br);
+      var v = parseFloat(line.slice(sp + 1));
+      if (isFinite(v)) out[k] = v;
     }
     return out;
   }
 
-  function fetchWithTimeout(url, ms) {
-    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
-    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, ms);
-    return fetch(url, { cache: "no-store", signal: ctrl ? ctrl.signal : undefined }).then(function (r) {
-      clearTimeout(timer);
-      if (!r.ok) throw new Error(url + " -> HTTP " + r.status);
-      return r;
-    }, function (e) { clearTimeout(timer); throw e; });
+  function pushPt(arr, v) {
+    arr.push(v);
+    if (arr.length > MAX_PTS) arr.shift();
   }
 
-  // ---------- Tile builders (textContent only, safe against HTML injection) ----------
-  var heroDefs = [
-    { key: "decode", label: "Decode throughput" },
-    { key: "prefill", label: "Prefill throughput" },
-    { key: "ttft", label: "Last TTFT" },
-    { key: "running", label: "Active requests" },
-    { key: "kv", label: "KV cache usage", bar: "usage" },
-    { key: "spec", label: "Speculative accept" }
-  ];
-
-  var statDefs = [
-    { key: "prefix", label: "Prefix cache hit ratio", bar: "good" },
-    { key: "weights", label: "Weight memory" },
-    { key: "kvmem", label: "KV cache memory" },
-    { key: "reqs", label: "Requests completed" },
-    { key: "prompttok", label: "Prompt tokens" },
-    { key: "gentok", label: "Generated tokens" }
-  ];
-
-  var tiles = {};
-
-  function buildTileGroup(containerId, defs, isHero) {
-    var box = $(containerId);
-    defs.forEach(function (d) {
-      var c = document.createElement("div");
-      c.className = "card " + (isHero ? "hero-card" : "stat-card");
-      var head = document.createElement("div");
-      head.className = "kpi-head";
-      var l = document.createElement("div");
-      l.className = "label";
-      l.textContent = d.label;
-      head.appendChild(l);
-      var chip = document.createElement("span");
-      chip.className = "chip";
-      chip.style.display = "none";
-      head.appendChild(chip);
-
-      var v = document.createElement("div");
-      v.className = "value";
-      v.textContent = "-";
-
-      var s = document.createElement("div");
-      s.className = "sub";
-
-      c.appendChild(head);
-      c.appendChild(v);
-      c.appendChild(s);
-
-      var bar = null;
-      if (d.bar) {
-        var bwrap = document.createElement("div");
-        bwrap.className = "bar";
-        bar = document.createElement("i");
-        bwrap.appendChild(bar);
-        c.appendChild(bwrap);
-      }
-      box.appendChild(c);
-      tiles[d.key] = { value: v, sub: s, chip: chip, bar: bar, barMode: d.bar || null };
-    });
-  }
-
-  buildTileGroup("hero-tiles", heroDefs, true);
-  buildTileGroup("stat-tiles", statDefs, false);
-
-  function setTile(key, value, unit, sub, ratio, chipText) {
-    var t = tiles[key];
-    if (!t) return;
-    t.value.textContent = "";
-    t.value.appendChild(document.createTextNode(value));
-    if (unit) {
-      var sm = document.createElement("small");
-      sm.textContent = unit;
-      t.value.appendChild(sm);
-    }
-    t.sub.textContent = sub || "";
-    if (chipText) {
-      t.chip.textContent = chipText;
-      t.chip.style.display = "";
-    } else {
-      t.chip.style.display = "none";
-    }
-    if (t.bar) {
-      var r = isNum(ratio) ? Math.max(0, Math.min(1, ratio)) : 0;
-      t.bar.style.inlineSize = (r * 100).toFixed(1) + "%";
-      if (t.barMode === "good") {
-        t.bar.style.background = r >= 0.5 ? "var(--emerald)" : "var(--cyan)";
-      } else {
-        t.bar.style.background = r > 0.9 ? "var(--red)" : (r > 0.75 ? "var(--amber)" : "var(--cyan)");
-      }
-    }
-  }
-
-  // ---------- Static Server & GPU info (re-renders only on change) ----------
-  function infoSignature(info) {
-    return JSON.stringify([
-      info.model_family, info.served_model_name, info.weight_backend, info.weight_quant,
-      info.speculative_algorithm, info.speculative_num_draft_tokens, info.context_length,
-      info.max_running_requests, info.vision, info.model_path, info.gpus
-    ]);
-  }
-
-  function renderInfo(info) {
-    var sig = infoSignature(info);
-    if (sig === lastInfoSig) return;
-    lastInfoSig = sig;
-
-    var gpus = Array.isArray(info.gpus) ? info.gpus : [];
-    var headerGpus = $("header-gpus");
-    if (gpus.length) {
-      var names = gpus.map(function (g) {
-        var nm = str(g.name);
-        if (isNum(g.total_vram_gb)) nm += " (" + fmtNum(g.total_vram_gb, 0) + " GB)";
-        return nm;
-      });
-      headerGpus.textContent = names.join(" · ");
-      headerGpus.title = names.join(" · ");
-    } else {
-      headerGpus.textContent = "No GPU reported";
-    }
-
-    var pill = $("model-pill");
-    if (info.served_model_name) {
-      pill.textContent = String(info.served_model_name);
-      pill.title = String(info.served_model_name);
-      pill.classList.add("ready");
-    } else {
-      pill.classList.remove("ready");
-    }
-
-    var spec = str(info.speculative_algorithm);
-    if (spec !== "NONE" && spec !== "-" && isNum(info.speculative_num_draft_tokens) && info.speculative_num_draft_tokens > 0) {
-      spec += " (b=" + info.speculative_num_draft_tokens + ")";
-    }
-
-    var rows = [
-      ["Served name", str(info.served_model_name), false],
-      ["Model family", str(info.model_family), false],
-      ["Quantization", str(info.weight_quant), false],
-      ["Weight backend", str(info.weight_backend), false],
-      ["Speculative decoding", spec, false],
-      ["Context length", isNum(info.context_length) ? fmtInt(info.context_length) + " tok" : "-", false],
-      ["Max running requests", fmtInt(info.max_running_requests), false],
-      ["Vision", info.vision === true ? "enabled" : (info.vision === false ? "off" : "-"), false],
-      ["Model path", str(info.model_path), true]
-    ];
-
-    var box = $("info");
-    box.textContent = "";
-    rows.forEach(function (r) {
-      var item = document.createElement("div");
-      item.className = "spec-item" + (r[2] ? " wide" : "");
-      var k = document.createElement("div"); k.className = "k"; k.textContent = r[0];
-      var v = document.createElement("div"); v.className = "v"; v.textContent = r[1];
-      item.appendChild(k); item.appendChild(v);
-      box.appendChild(item);
-    });
-
-    renderGpus(gpus);
-  }
-
-  function renderGpus(gpus) {
-    var box = $("gpus");
-    box.textContent = "";
-    if (!gpus.length) {
-      var empty = document.createElement("div");
-      empty.className = "card";
-      empty.textContent = "No GPU information reported.";
-      box.appendChild(empty);
+  function renderRequests(list) {
+    var tbody = document.getElementById("req-tbody");
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    if (!list || list.length === 0) {
+      var tr0 = document.createElement("tr");
+      tr0.className = "empty-row";
+      var td0 = document.createElement("td");
+      td0.colSpan = 7;
+      td0.textContent = "Waiting for completed requests...";
+      tr0.appendChild(td0);
+      tbody.appendChild(tr0);
       return;
     }
-    gpus.forEach(function (g) {
-      var c = document.createElement("div");
-      c.className = "card gpu-card";
-      var top = document.createElement("div");
-      top.className = "gpu-title";
-      var n = document.createElement("div");
-      n.className = "name";
-      n.textContent = str(g.name);
-      var idx = document.createElement("span");
-      idx.className = "chip";
-      idx.textContent = isNum(g.index) ? "GPU " + g.index : "GPU";
-      top.appendChild(n);
-      top.appendChild(idx);
-      c.appendChild(top);
+    var n = Math.min(list.length, 6);
+    for (var i = 0; i < n; i++) {
+      var r = list[i];
+      var tr = document.createElement("tr");
+      var cachePct = (r.prompt_tokens > 0) ? (100 * (r.cached_tokens || 0) / r.prompt_tokens) : 0;
 
-      var kv = document.createElement("div");
-      kv.className = "gpu-kv";
-      var items = [
-        ["Arch", str(g.arch)],
-        ["SMs", fmtInt(g.sm_count)],
-        ["VRAM", isNum(g.total_vram_gb) ? fmtNum(g.total_vram_gb, 1) + " GB" : "-"],
-        ["Bandwidth", isNum(g.mem_bandwidth_gbs) && g.mem_bandwidth_gbs > 0 ? fmtInt(g.mem_bandwidth_gbs) + " GB/s" : "-"]
-      ];
-      items.forEach(function (it) {
-        var s = document.createElement("span");
-        s.textContent = it[0];
-        var b = document.createElement("b");
-        b.textContent = it[1];
-        s.appendChild(b);
-        kv.appendChild(s);
-      });
-      c.appendChild(kv);
-      box.appendChild(c);
-    });
+      var cId = document.createElement("td");
+      cId.className = "req-id";
+      cId.textContent = "#" + r.id;
+
+      var cPr = document.createElement("td");
+      cPr.className = "num";
+      cPr.textContent = fmtInt(r.prompt_tokens || 0);
+
+      var cCa = document.createElement("td");
+      cCa.className = cachePct >= 1 ? "num cache-hi" : "num";
+      cCa.textContent = Math.round(cachePct) + "%";
+
+      var cPp = document.createElement("td");
+      cPp.className = "num";
+      cPp.textContent = (r.pp_tps > 0) ? fmtInt(r.pp_tps) : "—";
+
+      var cTg = document.createElement("td");
+      cTg.className = "num tg-hi";
+      cTg.textContent = (r.tg_tps > 0) ? fmtNum(r.tg_tps, 1) : "—";
+
+      var cTau = document.createElement("td");
+      cTau.className = "num";
+      cTau.textContent = (r.accept_len > 0) ? fmtNum(r.accept_len, 2) : "—";
+
+      var cTtft = document.createElement("td");
+      cTtft.className = "num";
+      cTtft.textContent = fmtTtft((r.ttft_ms || 0) / 1000);
+
+      tr.appendChild(cId);
+      tr.appendChild(cPr);
+      tr.appendChild(cCa);
+      tr.appendChild(cPp);
+      tr.appendChild(cTg);
+      tr.appendChild(cTau);
+      tr.appendChild(cTtft);
+      tbody.appendChild(tr);
+    }
   }
 
-  function renderTiles(m, info, sample) {
-    var st = (info && Array.isArray(info.internal_states) && info.internal_states[0]) || {};
-    var mem = st.memory_usage || {};
-
-    setTile("decode", fmtNum(m.amperegen_gen_throughput_toks_per_sec, 1), "tok/s",
-            "now " + fmtNum(sample.decodeRate, 1) + " tok/s");
-    setTile("prefill", fmtNum(m.amperegen_prefill_throughput_toks_per_sec, 0), "tok/s",
-            "now " + fmtNum(sample.prefillRate, 0) + " tok/s");
-
-    var ttft = m.amperegen_ttft_seconds_last;
-    if (isNum(ttft) && ttft > 0 && ttft < 1) {
-      setTile("ttft", fmtNum(ttft * 1000, 0), "ms", "time to first token");
-    } else {
-      setTile("ttft", isNum(ttft) ? fmtNum(ttft, 2) : "-", isNum(ttft) ? "s" : "", "time to first token");
-    }
-
-    var run = m.amperegen_running_requests;
-    var wait = m.amperegen_waiting_requests;
-    var maxReq = isNum(info && info.max_running_requests) ? "/ " + fmtInt(info.max_running_requests) : "";
-    setTile("running", fmtInt(run), maxReq, "waiting " + fmtInt(wait), null,
-            isNum(wait) && wait > 0 ? fmtInt(wait) + " queued" : null);
-
-    var kv = m.amperegen_kv_cache_usage_ratio;
-    var capSub = isNum(mem.token_capacity) ? "capacity " + fmtCompact(mem.token_capacity) + " tok" : "";
-    setTile("kv", fmtPct(kv), "%", capSub, kv);
-
-    var specTag = null;
-    if (info && info.speculative_algorithm && info.speculative_algorithm !== "NONE") {
-      specTag = String(info.speculative_algorithm);
-      if (isNum(info.speculative_num_draft_tokens) && info.speculative_num_draft_tokens > 0) {
-        specTag += " b=" + info.speculative_num_draft_tokens;
-      }
-    }
-    setTile("spec", fmtNum(m.amperegen_spec_accept_length, 2), "tok/step",
-            "accept rate " + fmtPct(m.amperegen_spec_accept_rate) + "%", null, specTag);
-
-    var pc = m.amperegen_prefix_cache_hit_ratio;
-    setTile("prefix", fmtPct(pc), "%",
-            fmtInt(m.amperegen_prefix_cache_hits_total) + " hits · " + fmtInt(m.amperegen_prefix_cache_checkpoints) + " ckpts",
-            pc);
-    setTile("weights", fmtNum(mem.weight, 2), isNum(mem.weight) ? "GB" : "",
-            info && info.weight_quant ? String(info.weight_quant) : "");
-    setTile("kvmem", fmtNum(mem.kvcache, 2), isNum(mem.kvcache) ? "GB" : "",
-            isNum(mem.token_capacity) ? fmtCompact(mem.token_capacity) + " tok pool" : "");
-    setTile("reqs", fmtCompact(m.amperegen_requests_completed_total), "", "total finished");
-    setTile("prompttok", fmtCompact(m.amperegen_prompt_tokens_total), "",
-            "cached " + fmtCompact(m.amperegen_cached_tokens_total));
-    setTile("gentok", fmtCompact(m.amperegen_generation_tokens_total), "", "total output");
-  }
-
-  // ---------- Charts ----------
-  var css = getComputedStyle(document.documentElement);
-  function col(name) { return css.getPropertyValue(name).trim(); }
-
-  function drawChart(canvasId, legendId, series, opts) {
-    var cv = $(canvasId);
-    var dpr = window.devicePixelRatio || 1;
-    var w = cv.clientWidth, h = cv.clientHeight;
-    if (!w || !h) return;
-    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
-      cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
-    }
+  function drawTrace() {
+    var cv = document.getElementById("hud-cv");
+    if (!cv) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var w = cv.clientWidth || 600;
+    var h = cv.clientHeight || 205;
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
     var ctx = cv.getContext("2d");
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, w, h);
+    ctx.scale(dpr, dpr);
 
-    var padL = 50, padR = 10, padT = 10, padB = 24;
-    var pw = w - padL - padR, ph = h - padT - padB;
-    var now = Date.now();
-    var t0 = now - WINDOW_MS;
+    var pL = 42, pR = 42, pT = 12, pB = 20;
+    var pw = Math.max(40, w - pL - pR);
+    var ph = Math.max(40, h - pT - pB);
 
-    var ymax = opts.ymax || 0;
-    if (!opts.ymax) {
-      history.forEach(function (s) {
-        series.forEach(function (se) { var v = s[se.key]; if (isNum(v) && v > ymax) ymax = v; });
-      });
-      ymax = ymax <= 0 ? 1 : ymax * 1.15;
-      var mag = Math.pow(10, Math.floor(Math.log10(ymax)));
-      ymax = Math.ceil(ymax / mag * 2) / 2 * mag;
+    var maxTg = 60;
+    for (var i = 0; i < hist.tgRate.length; i++) {
+      if (hist.tgRate[i] > maxTg) maxTg = hist.tgRate[i];
+      if (hist.tgLast[i] > maxTg) maxTg = hist.tgLast[i];
     }
+    maxTg = Math.ceil((maxTg * 1.15) / 20) * 20;
 
-    ctx.font = "11px -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif";
+    var maxPwr = 120;
+    for (var j = 0; j < hist.pwr.length; j++) {
+      if (hist.pwr[j] > maxPwr) maxPwr = hist.pwr[j];
+    }
+    maxPwr = Math.ceil((maxPwr * 1.15) / 25) * 25;
+
+    ctx.strokeStyle = "rgba(118,185,0,0.10)";
     ctx.lineWidth = 1;
-    for (var i = 0; i <= 4; i++) {
-      var y = padT + ph - (ph * i / 4);
-      ctx.strokeStyle = i === 0 ? "rgba(148,174,208,0.14)" : "rgba(148,174,208,0.07)";
-      ctx.setLineDash(i === 0 ? [] : [3, 4]);
-      ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(padL + pw, y); ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = col("--muted");
+    ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+    for (var g = 0; g <= 4; g++) {
+      var gy = pT + (ph * g) / 4;
+      ctx.beginPath();
+      ctx.moveTo(pL, gy);
+      ctx.lineTo(w - pR, gy);
+      ctx.stroke();
+
+      ctx.fillStyle = "#6f8699";
+      ctx.textAlign = "left";
+      ctx.fillText(String(Math.round(maxTg * (1 - g / 4))), 4, gy + 3.5);
+
+      ctx.fillStyle = "rgba(245,158,11,0.75)";
       ctx.textAlign = "right";
-      ctx.textBaseline = "middle";
-      ctx.fillText(opts.fmtY(ymax * i / 4), padL - 8, y);
-    }
-    ctx.textBaseline = "top";
-    for (var k = 0; k <= 5; k++) {
-      var x = padL + pw * k / 5;
-      var mins = Math.round(5 - 5 * k / 5);
-      ctx.fillStyle = col("--muted");
-      ctx.textAlign = k === 0 ? "left" : (k === 5 ? "right" : "center");
-      ctx.fillText(mins === 0 ? "now" : "-" + mins + "m", x, padT + ph + 7);
+      ctx.fillText(Math.round(maxPwr * (1 - g / 4)) + "W", w - 3, gy + 3.5);
     }
 
-    function px(t) { return padL + pw * (t - t0) / WINDOW_MS; }
-    function py(v) { return padT + ph - ph * Math.max(0, Math.min(ymax, v)) / ymax; }
+    ctx.fillStyle = "#6f8699";
+    ctx.textAlign = "left";
+    ctx.fillText("-5m", pL, h - 4);
+    ctx.textAlign = "right";
+    ctx.fillText("now", w - pR, h - 4);
 
-    series.forEach(function (se) {
-      var segments = [];
-      var seg = [];
-      var lastT = null;
-      history.forEach(function (s) {
-        var v = s[se.key];
-        if (s.gap || !isNum(v) || s.t < t0) {
-          if (seg.length) { segments.push(seg); seg = []; }
-          lastT = null;
-          return;
-        }
-        if (lastT !== null && s.t - lastT > POLL_MS * 3) {
-          if (seg.length) { segments.push(seg); seg = []; }
-        }
-        seg.push({ x: px(s.t), y: py(v) });
-        lastT = s.t;
-      });
-      if (seg.length) segments.push(seg);
-
-      segments.forEach(function (pts) {
-        if (pts.length === 1) {
-          ctx.fillStyle = se.color;
-          ctx.beginPath();
-          ctx.arc(pts[0].x, pts[0].y, 2.2, 0, Math.PI * 2);
-          ctx.fill();
-          return;
-        }
-        if (se.fillTop) {
-          var grad = ctx.createLinearGradient(0, padT, 0, padT + ph);
-          grad.addColorStop(0, se.fillTop);
-          grad.addColorStop(1, "rgba(0,0,0,0)");
-          ctx.beginPath();
-          ctx.moveTo(pts[0].x, pts[0].y);
-          for (var p = 1; p < pts.length; p++) ctx.lineTo(pts[p].x, pts[p].y);
-          ctx.lineTo(pts[pts.length - 1].x, padT + ph);
-          ctx.lineTo(pts[0].x, padT + ph);
-          ctx.closePath();
-          ctx.fillStyle = grad;
-          ctx.fill();
-        }
-        ctx.strokeStyle = se.color;
-        ctx.lineWidth = se.width || 2;
-        ctx.lineJoin = "round";
-        ctx.lineCap = "round";
-        ctx.setLineDash(se.dash || []);
-        ctx.beginPath();
-        ctx.moveTo(pts[0].x, pts[0].y);
-        for (var q = 1; q < pts.length; q++) ctx.lineTo(pts[q].x, pts[q].y);
-        ctx.stroke();
-      });
-    });
-    ctx.setLineDash([]);
-
-    var lg = $(legendId);
-    lg.textContent = "";
-    var last = null;
-    for (var j = history.length - 1; j >= 0; j--) { if (!history[j].gap) { last = history[j]; break; } }
-    series.forEach(function (se) {
-      var sp = document.createElement("span");
-      sp.style.setProperty("--c", se.color);
-      sp.textContent = se.label + (last ? ": " + opts.fmtY(last[se.key]) : "");
-      lg.appendChild(sp);
-    });
-  }
-
-  function drawAll() {
-    var cyan = col("--cyan"), emerald = col("--emerald"), amber = col("--amber"), violet = col("--violet");
-    var tokY = function (v) { return isNum(v) ? (v >= 1000 ? (v / 1000).toFixed(v >= 10000 ? 0 : 1) + "K" : (v >= 100 ? v.toFixed(0) : v.toFixed(1))) : "-"; };
-    drawChart("ch-decode", "lg-decode", [
-      { key: "decodeRate", label: "counter rate", color: emerald, fillTop: "rgba(52, 211, 153, 0.22)" },
-      { key: "decodeGauge", label: "last reported", color: cyan, dash: [5, 4], width: 1.5 }
-    ], { fmtY: tokY });
-    drawChart("ch-prefill", "lg-prefill", [
-      { key: "prefillRate", label: "counter rate", color: violet, fillTop: "rgba(167, 139, 250, 0.22)" },
-      { key: "prefillGauge", label: "last reported", color: cyan, dash: [5, 4], width: 1.5 }
-    ], { fmtY: tokY });
-    drawChart("ch-reqs", "lg-reqs", [
-      { key: "running", label: "running", color: cyan, fillTop: "rgba(56, 189, 248, 0.18)" },
-      { key: "waiting", label: "waiting", color: amber, width: 1.8 }
-    ], { fmtY: function (v) { return isNum(v) ? (Math.round(v * 10) / 10).toString() : "-"; } });
-    drawChart("ch-kv", "lg-kv", [
-      { key: "kvPct", label: "used", color: amber, fillTop: "rgba(245, 158, 11, 0.22)" }
-    ], { ymax: 100, fmtY: function (v) { return isNum(v) ? v.toFixed(0) + "%" : "-"; } });
-  }
-
-  // ---------- Status ----------
-  function setStatus(cls, text) {
-    var s = $("status");
-    s.className = "status" + (cls ? " " + cls : "");
-    $("status-text").textContent = text;
-  }
-  function markDisconnected() {
-    document.body.classList.add("disconnected");
-    setStatus("down", "Disconnected");
-    if (lastOk) $("last-update").textContent = "last sample " + new Date(lastOk).toLocaleTimeString();
-  }
-
-  // ---------- Polling ----------
-  var inFlight = false;
-  function poll() {
-    if (inFlight) return;
-    inFlight = true;
-    var t = Date.now();
-    Promise.all([
-      fetchWithTimeout(API_BASE + "/metrics", 4000).then(function (r) { return r.text(); }),
-      fetchWithTimeout(API_BASE + "/get_server_info", 4000).then(function (r) { return r.json(); })
-    ]).then(function (res) {
-      var m = parseProm(res[0]);
-      var info = res[1] || {};
-      lastOk = t;
-      document.body.classList.remove("disconnected");
-      setStatus("ok", "Connected");
-      $("last-update").textContent = "updated " + new Date(t).toLocaleTimeString();
-
-      renderInfo(info);
-
-      var gen = m.amperegen_generation_tokens_total, prompt = m.amperegen_prompt_tokens_total;
-      var decodeRate = null, prefillRate = null;
-      if (prev && t > prev.t) {
-        var dt = (t - prev.t) / 1000;
-        if (isNum(gen) && isNum(prev.gen)) decodeRate = Math.max(0, gen - prev.gen) / dt;
-        if (isNum(prompt) && isNum(prev.prompt)) prefillRate = Math.max(0, prompt - prev.prompt) / dt;
+    function plot(arr, yMax, color, width, dashed, fill) {
+      var n = arr.length;
+      if (n < 2) return;
+      ctx.save();
+      ctx.beginPath();
+      var started = false;
+      var firstX = pL, lastX = pL;
+      for (var k = 0; k < n; k++) {
+        var v = arr[k];
+        if (v === null || !isFinite(v)) continue;
+        var x = pL + (pw * k) / (MAX_PTS - 1);
+        var y = pT + ph * (1 - Math.max(0, Math.min(v, yMax)) / yMax);
+        if (!started) { ctx.moveTo(x, y); firstX = x; started = true; }
+        else { ctx.lineTo(x, y); }
+        lastX = x;
       }
-      prev = { t: t, gen: gen, prompt: prompt };
+      if (!started) { ctx.restore(); return; }
+      if (dashed) ctx.setLineDash([4, 4]);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = width;
+      ctx.stroke();
+      if (fill) {
+        ctx.lineTo(lastX, pT + ph);
+        ctx.lineTo(firstX, pT + ph);
+        ctx.closePath();
+        var grad = ctx.createLinearGradient(0, pT, 0, pT + ph);
+        grad.addColorStop(0, fill);
+        grad.addColorStop(1, "rgba(0,0,0,0)");
+        ctx.fillStyle = grad;
+        ctx.fill();
+      }
+      ctx.restore();
+    }
 
-      var sample = {
-        t: t,
-        decodeRate: decodeRate,
-        prefillRate: prefillRate,
-        decodeGauge: m.amperegen_gen_throughput_toks_per_sec,
-        prefillGauge: m.amperegen_prefill_throughput_toks_per_sec,
-        running: m.amperegen_running_requests,
-        waiting: m.amperegen_waiting_requests,
-        kvPct: isNum(m.amperegen_kv_cache_usage_ratio) ? m.amperegen_kv_cache_usage_ratio * 100 : null
-      };
-      history.push(sample);
-      while (history.length && history[0].t < t - WINDOW_MS - 5000) history.shift();
+    plot(hist.tgLast, maxTg, "rgba(56,189,248,0.65)", 1.5, true, null);
+    plot(hist.tgRate, maxTg, "#76b900", 2.2, false, "rgba(118,185,0,0.20)");
+    plot(hist.pwr,    maxPwr, "#f59e0b", 1.7, false, null);
+    plot(hist.temp,   maxPwr, "#fb7185", 1.5, false, null);
+  }
 
-      renderTiles(m, info, sample);
-      drawAll();
+  function applyState(m, info) {
+    var running = m["amperegen_running_requests"] || 0;
+    var waiting = m["amperegen_waiting_requests"] || 0;
+    var kvRatio = m["amperegen_kv_cache_usage_ratio"] || 0;
+    var pcHit   = m["amperegen_prefix_cache_hit_ratio"] || 0;
+    var ppLast  = m["amperegen_prefill_throughput_toks_per_sec"] || 0;
+    var peakPp  = m["amperegen_peak_prefill_throughput_toks_per_sec"] || 0;
+    var tgLast  = m["amperegen_gen_throughput_toks_per_sec"] || 0;
+    var peakTg  = m["amperegen_peak_gen_throughput_toks_per_sec"] || 0;
+    var accLen  = m["amperegen_spec_accept_length"] || 0;
+    var accRate = m["amperegen_spec_accept_rate"] || 0;
+    var ttft    = m["amperegen_ttft_seconds_last"] || 0;
+    var genTot  = m["amperegen_generation_tokens_total"] || 0;
+    var prTot   = m["amperegen_prompt_tokens_total"] || 0;
+    var caTot   = m["amperegen_cached_tokens_total"] || 0;
+    var reqTot  = m["amperegen_requests_completed_total"] || 0;
+
+    var nowMs = Date.now();
+    var tgRate = 0, ppRate = 0;
+    if (prevTs !== null && nowMs > prevTs) {
+      var dt = (nowMs - prevTs) / 1000;
+      if (dt > 0.1) {
+        tgRate = Math.max(0, (genTot - prevGenTok) / dt);
+        ppRate = Math.max(0, (prTot - prevPromptTok) / dt);
+      }
+    }
+    prevGenTok = genTot;
+    prevPromptTok = prTot;
+    prevTs = nowMs;
+
+    var dispTg = (running > 0 && tgRate > 0.5) ? tgRate : tgLast;
+    if (dispTg > peakClientTg) peakClientTg = dispTg;
+    var dispPeak = Math.max(peakTg, peakClientTg);
+
+    // Header metadata
+    var ver = (info && info.version) ? ("v" + info.version) : "v0.5.1";
+    setText("hdr-brand", "AMPEREGEN // " + ver);
+
+    var gpuTotalGb = 0;
+    if (info && info.gpus && info.gpus.length > 0) {
+      var g = info.gpus[0];
+      gpuTotalGb = g.total_vram_gb || 0;
+      var bw = g.mem_bandwidth_gbs ? (" · " + Math.round(g.mem_bandwidth_gbs) + " GB/s") : "";
+      var sm = g.sm_count ? (" · " + g.sm_count + " SM") : "";
+      setText("hdr-gpu", g.name + " (" + (g.arch || "cuda") + sm + bw + ")");
+    }
+    if (info && info.served_model_name) {
+      setText("hdr-model", info.served_model_name);
+    }
+    if (info) {
+      var stackParts = [];
+      var wb = info.weight_backend || "";
+      if (wb.indexOf("fitq") >= 0) stackParts.push("FITQ 2.0 INT8-TC");
+      else if (wb.indexOf("nvfp4") >= 0) stackParts.push("NVFP4");
+      else if (wb) stackParts.push(wb.toUpperCase());
+      if (info.cuda_graph) stackParts.push("CUDA GRAPH");
+      if (info.vision) stackParts.push("VISION");
+      setText("hdr-stack", stackParts.join(" · ") || "CUDA");
+      setText("ft-quant", info.weight_quant || info.weight_backend || "—");
+    }
+
+    // Core 6 tiles
+    setText("v-tg", fmtNum(dispTg, 1));
+    setText("tag-peak", dispPeak > 0 ? ("PEAK " + fmtNum(dispPeak, 1)) : "PEAK —");
+    setText("s-tg", "now " + fmtNum(tgRate, 1) + " · last " + fmtNum(tgLast, 1) + " tok/s");
+
+    var dispPp = (ppRate > 10 && ppLast <= 0) ? ppRate : ppLast;
+    if (dispPp > peakClientPp) peakClientPp = dispPp;
+    var dispPeakPp = Math.max(peakPp, peakClientPp);
+    setText("v-pp", dispPp > 0 ? fmtInt(dispPp) : "0");
+    setText("tag-pp-peak", dispPeakPp > 0 ? ("PEAK " + fmtCompact(dispPeakPp)) : "PEAK —");
+    setText("s-pp", "TTFT " + fmtTtft(ttft) + " · now " + fmtInt(ppRate));
+
+    var specAlg = (info && info.speculative_algorithm) ? info.speculative_algorithm : "NONE";
+    var specB = (info && info.speculative_num_draft_tokens) ? info.speculative_num_draft_tokens : 0;
+    setText("tag-spec", specAlg !== "NONE" ? (specAlg + (specB ? (" b=" + specB) : "")) : "OFF");
+    setText("v-tau", (specAlg !== "NONE" && accLen > 0) ? fmtNum(accLen, 2) : "—");
+    setText("s-tau", (specAlg !== "NONE") ? ("accept " + fmtNum(accRate * 100, 1) + "% · lossless") : "standard decode");
+
+    // NVML telemetry (prefer Prometheus gauges, fallback to server_info.gpu_telemetry)
+    var tel = (info && info.gpu_telemetry) ? info.gpu_telemetry : {};
+    var pwrW = isFinite(m["amperegen_gpu_power_watts"]) ? m["amperegen_gpu_power_watts"] : (isFinite(tel.power_w) ? tel.power_w : null);
+    var pwrLim = isFinite(m["amperegen_gpu_power_limit_watts"]) ? m["amperegen_gpu_power_limit_watts"] : (isFinite(tel.power_limit_w) ? tel.power_limit_w : null);
+    var tempC = isFinite(m["amperegen_gpu_temperature_celsius"]) ? m["amperegen_gpu_temperature_celsius"] : (isFinite(tel.temp_c) ? tel.temp_c : null);
+    var fanPct = isFinite(m["amperegen_gpu_fan_percent"]) ? m["amperegen_gpu_fan_percent"] : (isFinite(tel.fan_pct) ? tel.fan_pct : null);
+    var gpuUtil = isFinite(m["amperegen_gpu_utilization_percent"]) ? m["amperegen_gpu_utilization_percent"] : (isFinite(tel.gpu_util_pct) ? tel.gpu_util_pct : null);
+    var memUtil = isFinite(m["amperegen_gpu_memory_utilization_percent"]) ? m["amperegen_gpu_memory_utilization_percent"] : (isFinite(tel.mem_util_pct) ? tel.mem_util_pct : null);
+    var smClk = isFinite(m["amperegen_gpu_clock_mhz"]) ? m["amperegen_gpu_clock_mhz"] : (isFinite(tel.sm_clock_mhz) ? tel.sm_clock_mhz : null);
+
+    var eff = (pwrW && pwrW > 1 && dispTg > 0) ? (dispTg / pwrW) : null;
+    setText("v-pwr", pwrW !== null ? fmtNum(pwrW, 0) : "—");
+    setText("tag-eff", eff !== null ? (fmtNum(eff, 2) + " tok/W") : "NVML");
+    setText("s-pwr", "limit " + (pwrLim !== null ? (fmtNum(pwrLim, 0) + " W") : "—") + (pwrW !== null && pwrLim ? (" (" + Math.round(100 * pwrW / pwrLim) + "%)") : ""));
+
+    setText("v-temp", tempC !== null ? String(Math.round(tempC)) : "—");
+    setText("tag-fan", fanPct !== null ? ("FAN " + Math.round(fanPct) + "%") : "PASSIVE");
+    setText("s-temp", "fan " + (fanPct !== null ? (Math.round(fanPct) + "%") : "passive") + " · clk " + (smClk !== null ? (Math.round(smClk) + " MHz") : "—"));
+
+    var maxRun = (info && info.max_running_requests) ? info.max_running_requests : 0;
+    var pcSlots = (info && isFinite(info.prefix_cache_slots)) ? info.prefix_cache_slots : 0;
+    var memObj = (info && info.internal_states && info.internal_states[0] && info.internal_states[0].memory_usage)
+      ? info.internal_states[0].memory_usage : {};
+    var tokCap = memObj.token_capacity || 0;
+    setText("tag-req", running + "/" + (maxRun || "?"));
+    setText("v-kv", fmtNum(kvRatio * 100, 1));
+    setText("s-kv", "pool " + fmtCompact(tokCap) + " · hit " + fmtNum(pcHit * 100, 1) + "%" + (pcSlots ? (" (" + pcSlots + " slots)") : ""));
+
+    // NVML silicon pills
+    setText("np-gpu", gpuUtil !== null ? (Math.round(gpuUtil) + "%") : "—");
+    setText("np-mem", memUtil !== null ? (Math.round(memUtil) + "%") : "—");
+    setText("np-clk", smClk !== null ? String(Math.round(smClk)) : "—");
+    setText("np-eff", eff !== null ? fmtNum(eff, 2) : "—");
+
+    // Segmented VRAM allocation bar (GiB = bytes / 1073741824, or decimal GB / 1.073741824)
+    var toGiB = function (gb) { return (gb || 0) / 1.073741824; };
+    var vUsedBytes = isFinite(m["amperegen_gpu_vram_used_bytes"]) ? m["amperegen_gpu_vram_used_bytes"] : 0;
+    var vTotBytes  = isFinite(m["amperegen_gpu_vram_total_bytes"]) ? m["amperegen_gpu_vram_total_bytes"] : 0;
+    var totGiB = vTotBytes > 0 ? (vTotBytes / 1073741824) : toGiB(memObj.vram_total || gpuTotalGb);
+    var tgtGiB = toGiB(memObj.target_weight !== undefined ? memObj.target_weight : memObj.weight);
+    var drfGiB = toGiB(memObj.draft_weight);
+    var visGiB = toGiB(memObj.vision_weight);
+    var kvGiB  = toGiB(memObj.kvcache);
+    var knownGiB = tgtGiB + drfGiB + visGiB + kvGiB;
+    var usedGiB = vUsedBytes > 0 ? (vUsedBytes / 1073741824) : (memObj.vram_used ? toGiB(memObj.vram_used) : knownGiB);
+    var wsGiB = Math.max(0, usedGiB - knownGiB);
+
+    if (totGiB > 0) {
+      var pct = function (x) { return Math.max(0, Math.min(100, (100 * x) / totGiB)).toFixed(2) + "%"; };
+      document.getElementById("seg-tgt").style.inlineSize = pct(tgtGiB);
+      document.getElementById("seg-drf").style.inlineSize = pct(drfGiB);
+      document.getElementById("seg-vis").style.inlineSize = pct(visGiB);
+      document.getElementById("seg-kv").style.inlineSize  = pct(kvGiB);
+      document.getElementById("seg-ws").style.inlineSize  = pct(wsGiB);
+      var freeGiB = Math.max(0, totGiB - usedGiB);
+      setText("vram-title", "VRAM ALLOCATION [" + fmtNum(usedGiB, 2) + " / " + fmtNum(totGiB, 2) + " GiB]");
+      setText("vram-summary", fmtNum(100 * usedGiB / totGiB, 1) + "% used · " + fmtNum(freeGiB, 2) + " GiB free");
+    }
+    setText("leg-tgt", "Target " + fmtNum(tgtGiB, 2) + " GiB");
+    document.getElementById("leg-drf-wrap").style.display = drfGiB > 0.01 ? "inline-flex" : "none";
+    setText("leg-drf", "Draft " + fmtNum(drfGiB, 2) + " GiB");
+    document.getElementById("leg-vis-wrap").style.display = visGiB > 0.01 ? "inline-flex" : "none";
+    setText("leg-vis", "Vision " + fmtNum(visGiB, 2) + " GiB");
+    setText("leg-kv", "KV+State " + fmtNum(kvGiB, 2) + " GiB");
+    setText("leg-ws", "WS/CUDA " + fmtNum(wsGiB, 2) + " GiB");
+
+    var pleGiB = toGiB(memObj.host_ple);
+    document.getElementById("leg-ple-wrap").style.display = pleGiB > 0.1 ? "inline-flex" : "none";
+    setText("leg-ple", "Host PLE: " + fmtNum(pleGiB, 1) + " GiB pinned RAM");
+
+    // Recent requests & footer
+    renderRequests(info ? info.recent_requests : []);
+    setText("req-summary", fmtInt(reqTot) + " completed · " + fmtCompact(genTot) + " out");
+    setText("ft-reqs", fmtInt(reqTot));
+    setText("ft-in", fmtCompact(prTot));
+    setText("ft-cached", fmtCompact(caTot));
+    setText("ft-out", fmtCompact(genTot));
+    setText("ft-q", running + " run / " + waiting + " wait");
+
+    // History & oscilloscope
+    pushPt(hist.tgRate, tgRate);
+    pushPt(hist.tgLast, tgLast);
+    pushPt(hist.pwr, pwrW);
+    pushPt(hist.temp, tempC);
+    drawTrace();
+
+    var d = new Date();
+    setText("updated-ts", d.toTimeString().slice(0, 8));
+  }
+
+  function setConnected(ok) {
+    document.body.classList.toggle("disconnected", !ok);
+    var pill = document.getElementById("status-pill");
+    pill.classList.toggle("down", !ok);
+    setText("status-txt", ok ? "ONLINE" : "DISCONNECTED");
+  }
+
+  function poll() {
+    if (paused) return;
+    Promise.all([
+      fetch(API_BASE + "/metrics", { cache: "no-store" }).then(function (r) {
+        if (!r.ok) throw new Error("metrics " + r.status);
+        return r.text();
+      }),
+      fetch(API_BASE + "/get_server_info", { cache: "no-store" }).then(function (r) {
+        if (!r.ok) throw new Error("info " + r.status);
+        return r.json();
+      })
+    ]).then(function (res) {
+      setConnected(true);
+      applyState(parsePrometheus(res[0]), res[1]);
     }).catch(function () {
-      if (!history.length || !history[history.length - 1].gap) history.push({ t: t, gap: true });
-      prev = null;
-      markDisconnected();
-      drawAll();
-    }).then(function () {
-      inFlight = false;
-      setTimeout(poll, POLL_MS);
+      setConnected(false);
     });
   }
 
-  var resizeTimer = null;
-  window.addEventListener("resize", function () {
-    clearTimeout(resizeTimer);
-    resizeTimer = setTimeout(drawAll, 100);
-  });
-  document.addEventListener("visibilitychange", function () { if (!document.hidden) drawAll(); });
-
-  drawAll();
   poll();
+  setInterval(poll, 1000);
+  window.addEventListener("resize", drawTrace);
 })();
 </script>
 </body>

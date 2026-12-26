@@ -10,6 +10,7 @@
 #include "model/qwen4_vision.hpp"
 #include "vision/muse_glimmer_image_processor.hpp"
 #include "vision/qwen4_image_processor.hpp"
+#include "scheduler/nvml_monitor.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -165,13 +166,27 @@ struct EngineMetrics {
     std::atomic<uint64_t> total_spec_correct_drafts{0};
     std::atomic<uint64_t> total_spec_proposed_drafts{0};
     std::atomic<double> recent_prefill_tps{0.0};
+    std::atomic<double> peak_prefill_tps{0.0};
     std::atomic<double> recent_decode_tps{0.0};
+    std::atomic<double> peak_decode_tps{0.0};
     std::atomic<double> recent_accept_len{0.0};
     std::atomic<double> recent_accept_rate{0.0};
     std::atomic<double> last_ttft_sec{0.0};
     std::atomic<double> total_ttft_sec{0.0};
     std::atomic<uint64_t> total_ttft_count{0};
     std::atomic<double> total_e2e_sec{0.0};
+};
+
+struct CompletedRequestTelemetry {
+    uint64_t id = 0;
+    int prompt_tokens = 0;
+    int cached_tokens = 0;
+    int gen_tokens = 0;
+    double pp_tps = 0.0;
+    double tg_tps = 0.0;
+    double ttft_ms = 0.0;
+    double accept_len = 1.0;
+    std::string finish_reason;
 };
 
 struct PrefixCheckpoint {
@@ -236,22 +251,46 @@ public:
         return target.pools.num_kv_blocks;
     }
     int active_kv_block_size() const { return 16; }
-    size_t active_weight_bytes() const {
-        if (is_muse_glimmer()) {
-            return muse_glimmer.weights.vram_bytes() +
-                   (enable_muse_dflash_ ? draft.total_weight_bytes() : 0) +
-                   muse_vision.vram_bytes();
-        }
+    size_t active_target_weight_bytes() const {
+        if (is_muse_glimmer()) return muse_glimmer.weights.vram_bytes();
+        if (is_qwen4()) return qwen4.weights.vram_bytes();
+        if (is_inkling2()) return inkling2.weights.arena.used();
+        return target.weights.arena.used();
+    }
+    size_t active_draft_weight_bytes() const {
+        if (is_muse_glimmer()) return enable_muse_dflash_ ? draft.total_weight_bytes() : 0;
         if (is_qwen4()) {
-            size_t spec_w = enable_qwen4_dflash_
+            return enable_qwen4_dflash_
                 ? draft.total_weight_bytes()
                 : (enable_qwen4_mtp_ ? (qwen4_mtp.weights.arena.used() + qwen4_mtp.draft_lm_arena.used()) : 0);
-            return qwen4.weights.vram_bytes() + spec_w + qwen4_vision.vram_bytes();
         }
-        if (is_inkling2()) {
-            return inkling2.weights.arena.used() + (enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0);
+        if (is_inkling2()) return enable_inkling2_mtp_ ? inkling2_mtp.weights.arena.used() : 0;
+        return cfg.enable_dflash ? draft.weights.arena.used() : 0;
+    }
+    size_t active_vision_weight_bytes() const {
+        if (is_muse_glimmer()) return muse_vision.vram_bytes();
+        if (is_qwen4()) return qwen4_vision.vram_bytes();
+        return 0;
+    }
+    size_t active_host_ple_bytes() const {
+        if (!is_qwen4() || qwen4.weights.ple.on_gpu || qwen4.weights.ple.ngram_total_rows <= 0) return 0;
+        const size_t rows = static_cast<size_t>(qwen4.weights.ple.ngram_total_rows);
+        if (qwen4.weights.ple.d_ngram_table_bf16 != nullptr) {
+            return rows * Qwen4Config::PLE_HEAD_DIM * sizeof(uint16_t);
         }
-        return target.weights.arena.used() + (cfg.enable_dflash ? draft.weights.arena.used() : 0);
+        if (qwen4.weights.ple.ngram_int8row.valid()) {
+            return rows * (Qwen4Config::PLE_HEAD_DIM + sizeof(uint16_t));
+        }
+        if (qwen4.weights.ple.ngram_packedrow.valid()) {
+            return rows * (static_cast<size_t>(qwen4.weights.ple.ngram_packedrow.row_words) * 4ULL + sizeof(uint16_t));
+        }
+        if (qwen4.weights.ple.d_ngram_table != nullptr) {
+            return rows * Qwen4Config::PLE_HEAD_DIM;
+        }
+        return 0;
+    }
+    size_t active_weight_bytes() const {
+        return active_target_weight_bytes() + active_draft_weight_bytes() + active_vision_weight_bytes();
     }
     size_t active_kv_cache_bytes() const {
         if (is_muse_glimmer()) {
@@ -310,6 +349,11 @@ public:
         return cfg.enable_dflash ? "DFLASH" : "NONE";
     }
     const std::vector<GpuDeviceInfo>& detected_gpus() const { return detected_gpus_; }
+    GpuTelemetrySample gpu_telemetry() const { return nvml_.sample(); }
+    std::vector<CompletedRequestTelemetry> recent_requests_snapshot() const {
+        std::lock_guard<std::mutex> lk(recent_req_mu_);
+        return std::vector<CompletedRequestTelemetry>(recent_requests_.begin(), recent_requests_.end());
+    }
 
     // Submit a new request (optional multimodal vision fields for Qwen4)
     std::shared_ptr<Request> submit(
@@ -324,6 +368,9 @@ public:
 private:
     ModelFamily model_family_ = ModelFamily::QWEN35;
     std::vector<GpuDeviceInfo> detected_gpus_;
+    NvmlMonitor nvml_;
+    mutable std::mutex recent_req_mu_;
+    std::deque<CompletedRequestTelemetry> recent_requests_;
     bool inkling2_has_mtp_ = false;
     bool enable_inkling2_mtp_ = false;
     bool qwen4_has_mtp_ = false;

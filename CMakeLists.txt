@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-set(AMPEREGEN_VERSION "0.5.0" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
+set(AMPEREGEN_VERSION "0.5.1" CACHE STRING "amperegen version (X.Y.Z, without leading v)")
 option(AMPEREGEN_CPU_ONLY "Build only CPU libraries and unit tests (no CUDA required)" OFF)
 option(AMPEREGEN_BUILD_TESTS "Build GoogleTest unit test suites" ON)
 option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=native" OFF)
@@ -381,11 +381,14 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/scheduler/scheduler.cpp
     )
     target_compile_options(amperegen PRIVATE ${AMPEREGEN_CXX_FLAGS})
+    target_compile_definitions(amperegen PRIVATE AMPEREGEN_VERSION_STR="${AMPEREGEN_VERSION}")
     add_dependencies(amperegen amperegen_dashboard_html)
     target_include_directories(amperegen PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
     target_link_libraries(amperegen PRIVATE amperegen_core amperegen_tokenizer)
     if(WIN32)
         target_link_libraries(amperegen PRIVATE ws2_32)
+    else()
+        target_link_libraries(amperegen PRIVATE ${CMAKE_DL_LIBS})
     endif()
 
     if(AMPEREGEN_STATIC_DEPS AND NOT WIN32)

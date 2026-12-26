@@ -61,7 +61,9 @@ TEST(Dashboard, PagePollsMetricsEndpoints) {
                                "amperegen_ttft_seconds_last", "amperegen_kv_cache_usage_ratio",
                                "amperegen_prefix_cache_hit_ratio", "amperegen_spec_accept_rate",
                                "amperegen_spec_accept_length", "amperegen_generation_tokens_total",
-                               "amperegen_prompt_tokens_total"}) {
+                               "amperegen_prompt_tokens_total", "amperegen_peak_gen_throughput_toks_per_sec",
+                               "amperegen_peak_prefill_throughput_toks_per_sec", "amperegen_gpu_power_watts",
+                               "amperegen_gpu_temperature_celsius"}) {
         EXPECT_NE(html.find(metric), std::string::npos) << metric;
     }
     // Server-provided strings must go through textContent, never innerHTML.
