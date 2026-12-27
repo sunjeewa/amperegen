@@ -1,0 +1,43 @@
+name: Bug Report
+description: Report a crash, OOM, slowness, API issue, or token mismatch
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the issue and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: amperegen version / commit
+      placeholder: "e.g. v0.5.3 (Linux RPM / Windows full ZIP / built from source)"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU, VRAM, System RAM, and OS
+      placeholder: "e.g. RTX 3090 24 GB, 64 GB RAM, Windows 11 / Fedora 44, NVIDIA driver 580.xx"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact launch command & model checkpoint
+      description: Include the Hugging Face repo / quant and exact CLI flags used.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Startup logs, error output, or /dashboard screenshot
+      description: Paste logs or drag-and-drop a screenshot of /dashboard showing VRAM and telemetry.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction request
+      description: Curl command or client details (for token mismatches, include plain vs drafted output at temperature=0.0).
