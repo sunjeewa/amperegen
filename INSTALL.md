@@ -100,27 +100,39 @@ Omit `--draft-path` (and set `--block-size 4` or `8`) to use the built-in MTP dr
 
 ### RTX 3060 / 4070 / 5070 (12 GB — FITQ 2.0 `1.75bpw`)
 
-Fits `Qwen4-35B-A3B-FITQ2-1.75bpw` (`8.41 GB` main weights) + `DFlash2 (b=8)` + **~69K KV tokens** comfortably inside 12 GB VRAM (including Windows desktop headroom):
+Fits `Qwen4-35B-A3B-FITQ2-1.75bpw` (`8.41 GB` main weights) + `DFlash2 (b=8)` inside 12 GB VRAM (`>= 32 GB` system RAM for `--ple-fp8`):
 
 ```bash
-# Linux (or amperegen.exe on Windows)
-./amperegen \
+# Linux — 79K KV pool + 4 prefix-cache slots + 2 concurrent slots
+# (raise to --kv-pool-gb 1.2 --prefix-cache-slots 0 for 118K KV pool)
+amperegen \
   --model-path /path/to/Qwen4-35B-A3B-FITQ2-1.75bpw \
   --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
   --ple-offload cpu --ple-fp8 on --embed-offload cpu \
-  --no-vision --kv-pool-gb 0.7 --max-running-requests 1 \
-  --prefix-cache-slots 0 --chunked-prefill-size 1024 \
+  --no-vision --kv-pool-gb 0.8 --max-running-requests 2 \
+  --prefix-cache-slots 4 --chunked-prefill-size 1024 \
+  --context-length 131072 --host 0.0.0.0 --port 8000
+```
+
+```powershell
+# Windows 10/11 — 69K KV pool (leaves ~1 GB headroom for Windows DWM)
+.\bin\amperegen.exe `
+  --model-path C:\models\Qwen4-35B-A3B-FITQ2-1.75bpw `
+  --draft-path C:\models\Qwen4-35B-A3B-Dflash2 `
+  --ple-offload cpu --ple-fp8 on --embed-offload cpu `
+  --no-vision --kv-pool-gb 0.7 --max-running-requests 1 `
+  --prefix-cache-slots 0 --chunked-prefill-size 1024 `
   --context-length 65536 --host 0.0.0.0 --port 8000
 ```
 
-For **16 GB** GPUs (RTX 4060 Ti 16 GB / 4080 / 5070 Ti / 5080), use `Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw` (`11.8 GB` GPU weights); for **24 GB+** GPUs, use `Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw` (`17.5 GB` GPU weights) or `NVFP4`.
+*(For **16 GB** GPUs such as RTX 4060 Ti 16 GB / 5060 Ti 16 GB / 4080 / 5080, `Morrowmake/Qwen4-35B-A3B-FITQ2-2.75bpw` (`11.8 GB` GPU weights) or `1.75bpw` + `--vision on` fits comfortably.)*
 
 ### RTX 3090 / RTX 4090 (24 GB)
 
-Auto-enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (21.0 GB main weights), `chunk=1024`, and ~135K KV tokens with no extra flags:
+**Option A — `NVFP4` (fastest when it fits):** Auto-enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (21.0 GB main weights), `chunk=1024`, and ~135K KV tokens with no extra flags:
 
 ```bash
-./build/amperegen \
+amperegen \
   --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
   --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
   --context-length 131072 \
@@ -128,6 +140,17 @@ Auto-enables `--ple-offload cpu`, `--embed-offload cpu`, `--dense-fp8 on` (21.0 
 ```
 
 Add `--dense-fp8 full` to free another 0.47 GB VRAM (~185K KV tokens or extra desktop headroom).
+
+**Option B — FITQ 2.0 `3.75bpw` (20% less VRAM, ~148K KV + prefix caching, verified on Windows 11 & Linux):**
+
+```bash
+amperegen \
+  --model-path /path/to/Qwen4-35B-A3B-FITQ2-3.75bpw \
+  --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
+  --ple-fp8 on --kv-pool-gb 1.5 --prefix-cache-slots 4 \
+  --context-length 131072 \
+  --host 0.0.0.0 --port 8000
+```
 
 ### RTX 5090 (32 GB)
 
