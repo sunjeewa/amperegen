@@ -3,37 +3,24 @@ description: Share verified throughput numbers or a working GPU config for INSTA
 labels: ["benchmark"]
 body:
   - type: input
-    id: hardware
+    id: env
     attributes:
-      label: GPU, VRAM, System RAM, and OS
-      placeholder: "e.g. RTX 4090 24 GB, 64 GB RAM, Ubuntu 24.04"
-    validations:
-      required: true
-  - type: input
-    id: model
-    attributes:
-      label: Model + Drafter Checkpoint
-      placeholder: "e.g. Morrowmake/Qwen4-35B-A3B-FITQ2-3.75bpw + RadixArk/Qwen4-35B-A3B-Dflash2"
-    validations:
-      required: true
-  - type: input
-    id: version
-    attributes:
-      label: amperegen version
-      placeholder: "e.g. v0.5.3"
+      label: Version, GPU, RAM, and OS
+      placeholder: "e.g. v0.5.3, RTX 4090 24 GB, 64 GB RAM, Ubuntu 24.04"
     validations:
       required: true
   - type: textarea
     id: command
     attributes:
-      label: Exact Launch Command
+      label: Model & Launch Command
+      description: Hugging Face repo / quant and exact amperegen flags.
       render: shell
     validations:
       required: true
   - type: textarea
     id: results
     attributes:
-      label: Benchmark Results & /dashboard Screenshot
-      description: Paste tools/bench_standard.py summary (pp, tg, prefix cache, concurrency) and/or drag-and-drop a /dashboard screenshot.
+      label: Benchmark Results or /dashboard Screenshot
+      description: Paste tools/bench_standard.py summary and/or drag-and-drop a /dashboard screenshot.
     validations:
       required: true

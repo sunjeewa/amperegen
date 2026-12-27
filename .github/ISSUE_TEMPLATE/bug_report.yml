@@ -6,38 +6,19 @@ body:
     id: summary
     attributes:
       label: What happened?
-      description: Concise description of the issue and expected behavior.
+      description: Short description of the problem (drag-and-drop a /dashboard screenshot or error log here too).
     validations:
       required: true
   - type: input
-    id: version
+    id: env
     attributes:
-      label: amperegen version / commit
-      placeholder: "e.g. v0.5.3 (Linux RPM / Windows full ZIP / built from source)"
-    validations:
-      required: true
-  - type: input
-    id: hardware
-    attributes:
-      label: GPU, VRAM, System RAM, and OS
-      placeholder: "e.g. RTX 3090 24 GB, 64 GB RAM, Windows 11 / Fedora 44, NVIDIA driver 580.xx"
+      label: Version, GPU, RAM, and OS
+      placeholder: "e.g. v0.5.3, RTX 3090 24 GB, 64 GB RAM, Windows 11"
     validations:
       required: true
   - type: textarea
-    id: command
+    id: details
     attributes:
-      label: Exact launch command & model checkpoint
-      description: Include the Hugging Face repo / quant and exact CLI flags used.
+      label: Launch command, model & repro (optional)
+      description: Paste your CLI flags, Hugging Face checkpoint, or a minimal curl repro if helpful.
       render: shell
-    validations:
-      required: true
-  - type: textarea
-    id: logs
-    attributes:
-      label: Startup logs, error output, or /dashboard screenshot
-      description: Paste logs or drag-and-drop a screenshot of /dashboard showing VRAM and telemetry.
-  - type: textarea
-    id: repro
-    attributes:
-      label: Minimal reproduction request
-      description: Curl command or client details (for token mismatches, include plain vs drafted output at temperature=0.0).
