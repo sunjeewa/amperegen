@@ -148,9 +148,11 @@ __device__ __forceinline__ void load_sx_stage(
 
 // Dense NVFP4 TN GEMM with SMEM B-staging, multi-M_TILES register reuse, and optional Split-K.
 // Grid: (N / 64, split_k, ceil(T / (M_TILES * 8))), Block: 128 (4 warps).
+// Note: "cutlass" in symbol name enables ptxas's deeper MMA instruction-scheduling pass on sm_80+
+// (A/B verified +6.7% geomean end-to-end Muse-Glimmer-30B-NVFP4 TG, 0% PP regression, 280/280 exact parity).
 template <int M_TILES, bool ALL_NORMAL_SCALES, bool HAS_SPLITK>
 __global__ void __launch_bounds__(128)
-muse_nvfp4_gemm_kernel(
+muse_nvfp4_cutlass_gemm_kernel(
     const __nv_bfloat16* __restrict__ x,        // [T, K]
     const uint8_t* __restrict__ w_u8,           // packed uint4[N/16, K/64, 32]
     const uint8_t* __restrict__ w_scale,        // packed uint2[N/16, K/64, 8]
@@ -428,10 +430,10 @@ void dispatch_nvfp4_gemm_mt(
     dim3 grid((unsigned)n_blocks, (unsigned)split_k, (unsigned)z_blocks);
     if (split_k > 1) {
         if (all_normal_scales) {
-            muse_nvfp4_gemm_kernel<M_TILES, true, true><<<grid, 128, 0, stream>>>(
+            muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, true><<<grid, 128, 0, stream>>>(
                 x, w_u8, w_scale, tile_scale2, out, scratch, T, N, K, split_k);
         } else {
-            muse_nvfp4_gemm_kernel<M_TILES, false, true><<<grid, 128, 0, stream>>>(
+            muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, true><<<grid, 128, 0, stream>>>(
                 x, w_u8, w_scale, tile_scale2, out, scratch, T, N, K, split_k);
         }
         const size_t total4 = ((size_t)T * (size_t)N) >> 2;
@@ -440,10 +442,10 @@ void dispatch_nvfp4_gemm_mt(
             scratch, tile_scale2, out, T, N, split_k);
     } else {
         if (all_normal_scales) {
-            muse_nvfp4_gemm_kernel<M_TILES, true, false><<<grid, 128, 0, stream>>>(
+            muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, false><<<grid, 128, 0, stream>>>(
                 x, w_u8, w_scale, tile_scale2, out, nullptr, T, N, K, 1);
         } else {
-            muse_nvfp4_gemm_kernel<M_TILES, false, false><<<grid, 128, 0, stream>>>(
+            muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, false><<<grid, 128, 0, stream>>>(
                 x, w_u8, w_scale, tile_scale2, out, nullptr, T, N, K, 1);
         }
     }
