@@ -613,7 +613,7 @@ void HttpServer::handle_server_info(SocketFd fd) {
 #ifdef AMPEREGEN_VERSION_STR
     resp["version"] = AMPEREGEN_VERSION_STR;
 #else
-    resp["version"] = "0.5.3";
+    resp["version"] = "0.6.0";
 #endif
     resp["model_family"] = sched_.model_family_name();
     resp["model_path"] = sched_.cfg.model_dir;

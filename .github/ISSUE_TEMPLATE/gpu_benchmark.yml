@@ -6,7 +6,7 @@ body:
     id: env
     attributes:
       label: Version, GPU, RAM, and OS
-      placeholder: "e.g. v0.5.3, RTX 4090 24 GB, 64 GB RAM, Ubuntu 24.04"
+      placeholder: "e.g. v0.6.0, RTX 4090 24 GB, 64 GB RAM, Ubuntu 24.04"
     validations:
       required: true
   - type: textarea

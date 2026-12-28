@@ -13,7 +13,7 @@ body:
     id: env
     attributes:
       label: Version, GPU, RAM, and OS
-      placeholder: "e.g. v0.5.3, RTX 3090 24 GB, 64 GB RAM, Windows 11"
+      placeholder: "e.g. v0.6.0, RTX 3090 24 GB, 64 GB RAM, Windows 11"
     validations:
       required: true
   - type: textarea
