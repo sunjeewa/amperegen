@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/logo-dark.png">
-    <img src=".github/assets/logo.png" alt="amperegen" width="380">
+    <img src=".github/assets/logo.png" alt="amperegen" width="460">
   </picture>
 </p>
 

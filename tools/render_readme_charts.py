@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Render dark & light GitHub README assets for amperegen into .github/assets/.
+"""Render dark & light GitHub README benchmark charts for amperegen into .github/assets/.
 
 Generates:
-  - .github/assets/logo-dark.png / logo.png
   - .github/assets/speed-dark.png / speed.png
   - .github/assets/compare-5090-dark.png / compare-5090.png
+
+Logos (.github/assets/logo-dark.png and logo.png) use the canonical 6-bar Strata-A
+wordmark from local/brand/amperegen-wordmark-{dark,light}.png.
 
 Requires Playwright + Chromium/Chrome (`pip install playwright`).
 """
@@ -211,41 +213,39 @@ COMPARE_5090 = [
 THEMES = {
     "dark": {
         "canvas": "#0d1117",
-        "card": "#141a22",
-        "card_border": "#212832",
-        "divider": "#212832",
-        "text": "#f0f6fc",
-        "text_sub": "#9fb0c2",
-        "text_muted": "#7d8b9b",
-        "label": "#c9d4e0",
-        "accent": "#76b900",
-        "accent_2": "#4d8a14",
-        "bar_muted": "#5c6876",
-        "bar_track": "#1d2530",
-        "logo_primary": "#f0f6fc",
-        "logo_accent": "#76b900",
-        "logo_slab": "#2a3340",
-        "badge_bg": "rgba(118, 185, 0, 0.14)",
-        "badge_text": "#9ae62c",
+        "card": "#10151d",
+        "card_border": "#263140",
+        "divider": "#263140",
+        "text": "#f4f7fb",
+        "text_sub": "#8b99ac",
+        "text_muted": "#7c8a9e",
+        "label": "#d4dee9",
+        "accent": "#7ae82b",
+        "accent_bar": "linear-gradient(90deg, #8df02b 0%, #76e02e 65%, #38d678 100%)",
+        "accent_2": "linear-gradient(90deg, #5cb822 0%, #2ca35a 100%)",
+        "bar_muted": "#4e6075",
+        "bar_track": "#1a222d",
+        "badge_bg": "#111f13",
+        "badge_border": "rgba(122, 232, 43, 0.35)",
+        "badge_text": "#8df02b",
     },
     "light": {
         "canvas": "#ffffff",
         "card": "#f6f8fa",
-        "card_border": "#e1e7ee",
-        "divider": "#e1e7ee",
-        "text": "#0f172a",
+        "card_border": "#dce3ec",
+        "divider": "#dce3ec",
+        "text": "#0b111a",
         "text_sub": "#475569",
         "text_muted": "#64748b",
         "label": "#334155",
-        "accent": "#589100",
-        "accent_2": "#78ad1e",
+        "accent": "#48b214",
+        "accent_bar": "linear-gradient(90deg, #5cc41b 0%, #48b214 65%, #23a858 100%)",
+        "accent_2": "linear-gradient(90deg, #75c93b 0%, #4eb877 100%)",
         "bar_muted": "#94a3b8",
         "bar_track": "#e6ecf2",
-        "logo_primary": "#0f172a",
-        "logo_accent": "#589100",
-        "logo_slab": "#cbd5e1",
-        "badge_bg": "rgba(88, 145, 0, 0.12)",
-        "badge_text": "#3f6b00",
+        "badge_bg": "rgba(72, 178, 20, 0.10)",
+        "badge_border": "rgba(72, 178, 20, 0.30)",
+        "badge_text": "#35850d",
     },
 }
 
@@ -319,7 +319,7 @@ def render_speed_html(theme_name: str) -> str:
                 v = vals[key]
                 pct = max(4.0, (v / max_v) * 100.0)
                 is_max = abs(v - max_v) < 1e-6
-                bar_color = t["accent"] if is_max else t["bar_muted"]
+                bar_color = t["accent_bar"] if is_max else t["bar_muted"]
                 val_color = t["text"] if is_max else t["text_sub"]
                 val_weight = "700" if is_max else "500"
                 bars.append(
@@ -492,7 +492,8 @@ def render_speed_html(theme_name: str) -> str:
     font-weight: 600;
     color: {t['badge_text']};
     background: {t['badge_bg']};
-    padding: 2px 6px;
+    border: 1px solid {t['badge_border']};
+    padding: 1px 6px;
     border-radius: 5px;
     font-variant-numeric: tabular-nums;
   }}
@@ -571,7 +572,7 @@ def render_compare_html(theme_name: str) -> str:
                 sub_str = r["prefill_sub"]
 
             if r["tier"] == "primary":
-                fill = t["accent"]
+                fill = t["accent_bar"]
                 name_cls = "eng primary"
                 val_cls = "mval primary"
             elif r["tier"] == "secondary":
@@ -665,7 +666,8 @@ def render_compare_html(theme_name: str) -> str:
     font-weight: 700;
     color: {t['badge_text']};
     background: {t['badge_bg']};
-    padding: 3px 8px;
+    border: 1px solid {t['badge_border']};
+    padding: 2px 8px;
     border-radius: 6px;
   }}
   .rows {{
@@ -798,8 +800,6 @@ def main() -> None:
         launch_kwargs["executable_path"] = chrome_path
 
     jobs = [
-        ("logo-dark.png", render_logo_html("dark"), True),
-        ("logo.png", render_logo_html("light"), True),
         ("speed-dark.png", render_speed_html("dark"), False),
         ("speed.png", render_speed_html("light"), False),
         ("compare-5090-dark.png", render_compare_html("dark"), False),
