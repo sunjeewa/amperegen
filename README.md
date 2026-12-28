@@ -69,7 +69,7 @@
 
 **Lossless speculative decoding, verified bit-for-bit.** Speculative optimizations (DFlash2 `b=8`/`b=16` and built-in MTP) are tested for exact greedy parity against single-token decode across short dense prompts and long sparse-attention contexts. Faster tokens never come at the cost of silently drifting outputs.
 
-**Built from first principles across `sm_80` through `sm_121`.** Native packed NVFP4, MXFP4, FP8, INT4, and sub-2-bit FITQ 2.0 Tensor Core kernels, fused CUDA-graphed decode/verify loops, and hybrid prefix caching let consumer cards from a 5-year-old 12 GB RTX 3060 to an RTX 5090 or 80 GB CMP 170HX punch far above their weight class.
+**Built from first principles across `sm_80` through `sm_121`.** Native packed NVFP4, MXFP4, FP8, INT4, and FITQ 2.0 Tensor Core kernels, fused CUDA-graphed decode/verify loops, and hybrid prefix caching let consumer cards from a 5-year-old 12 GB RTX 3060 to an RTX 5090 or 80 GB CMP 170HX punch far above their weight class.
 
 ---
 
@@ -77,33 +77,75 @@
 
 ### 1. Install
 
-Grab a prebuilt Linux package (`.deb`, `.rpm`, or `.tar.gz`) from [GitHub Releases](https://github.com/sunjeewa/amperegen/releases), or build from source via [INSTALL.md](INSTALL.md):
+Prebuilt **Full** packages bundle all required CUDA/cuBLAS runtime libraries — you only need an NVIDIA driver (no CUDA Toolkit, no Python).
+
+#### Windows 10/11 (RTX 30 / 40 / 50 &amp; ARM64 RTX Spark)
+
+1. Download **`amperegen-*-win-x64-cu134-full.zip`** (or `win-arm64-cu134-full.zip` on RTX Spark) from [GitHub Releases](https://github.com/sunjeewa/amperegen/releases) and right-click → **Extract All**.
+2. Open PowerShell inside the extracted folder and verify your GPU:
+
+```powershell
+.\bin\amperegen.exe --list-gpus
+```
+
+3. Run any model folder below — or open **http://127.0.0.1:8000/dashboard** once started to watch live tok/s, VRAM, and thermals.
+
+#### Linux (x86_64 &amp; ARM64 / DGX Spark)
+
+Install a prebuilt `.deb`, `.rpm`, or `.tar.gz` from [GitHub Releases](https://github.com/sunjeewa/amperegen/releases) (or build from source via [INSTALL.md](INSTALL.md)):
 
 ```bash
-sudo dpkg -i amperegen-full_*.deb   # bundles cuBLAS (no CUDA toolkit required)
+# Debian / Ubuntu
+sudo dpkg -i amperegen-*-full.deb
+
+# Fedora / RHEL
+sudo rpm -i amperegen-*-full.rpm
 ```
 
 ### 2. Run a Model
 
-Model family and quantization format are auto-detected from `--model-path`. 24 GB and 32 GB GPUs auto-configure offload and KV pool sizing.
+Model family and quantization format are auto-detected from `--model-path`. 24 GB and 32 GB GPUs auto-configure CPU offload and KV pool sizing out of the box.
 
 **[Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4)** + **[DFlash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)** (`24 GB+` GPUs; add `--vision on` for image input)
 
+```powershell
+# Windows (PowerShell)
+.\bin\amperegen.exe `
+  --model-path C:\models\Qwen4-35B-A3B-NVFP4 `
+  --draft-path C:\models\Qwen4-35B-A3B-Dflash2 `
+  --host 0.0.0.0 --port 8000
+```
+
 ```bash
+# Linux
 amperegen \
   --model-path /path/to/Qwen4-35B-A3B-NVFP4 \
   --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
   --host 0.0.0.0 --port 8000
 ```
 
-**[Qwen4-35B-A3B-FITQ2-1.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw)** + **DFlash2** (`12 GB` GPUs like RTX 3060, `8.4 GB` weights)
+**[Qwen4-35B-A3B-FITQ2-1.75bpw](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw)** + **DFlash2** (`12 GB` GPUs like RTX 3060, `8.4 GB` GPU weights)
+
+```powershell
+# Windows 10/11 (leaves ~1 GB headroom for Windows DWM, 69K KV pool)
+.\bin\amperegen.exe `
+  --model-path C:\models\Qwen4-35B-A3B-FITQ2-1.75bpw `
+  --draft-path C:\models\Qwen4-35B-A3B-Dflash2 `
+  --ple-offload cpu --ple-fp8 on --embed-offload cpu `
+  --no-vision --kv-pool-gb 0.7 --max-running-requests 1 `
+  --prefix-cache-slots 0 --chunked-prefill-size 1024 `
+  --context-length 65536 --host 0.0.0.0 --port 8000
+```
 
 ```bash
+# Linux (79K KV pool + 4 prefix-cache slots + 2 concurrent slots)
 amperegen \
   --model-path /path/to/Qwen4-35B-A3B-FITQ2-1.75bpw \
   --draft-path /path/to/Qwen4-35B-A3B-Dflash2 \
-  --ple-fp8 --kv-pool-gb 0.7 --context-length 65536 --prefix-cache-slots 4 \
-  --host 0.0.0.0 --port 8000
+  --ple-offload cpu --ple-fp8 on --embed-offload cpu \
+  --no-vision --kv-pool-gb 0.8 --max-running-requests 2 \
+  --prefix-cache-slots 4 --chunked-prefill-size 1024 \
+  --context-length 131072 --host 0.0.0.0 --port 8000
 ```
 
 **Muse-Glimmer-1.5-30B-NVFP4** + **DFlash2 (`b=16`)** + **50L Vision** (`24 GB+` GPUs, zero CPU offload)
@@ -124,6 +166,25 @@ amperegen \
   --context-length 262144 --chunked-prefill-size 4096 --kv-pool-gb 12 --prefix-cache-slots 8 \
   --host 0.0.0.0 --port 8000
 ```
+
+<details>
+<summary>Key CLI tuning flags (offload, KV sizing, prefix cache, speculative decoding)</summary>
+
+| Flag | Default / Values | What it controls |
+|---|---|---|
+| `--draft-path DIR` | auto (MTP if omitted) | External DFlash2 draft model directory (omitting uses built-in MTP where supported) |
+| `--ple-offload` | `auto` / `gpu` / `cpu` | Keeps Qwen4 20.5 GB PLE table in VRAM (`>= 56 GB` GPUs) or pinned host RAM |
+| `--ple-fp8` | `off` / `on` | Compresses host PLE table to FP8 (~19.1 GB pinned RAM) for 12–16 GB FITQ2 setups |
+| `--embed-offload` | `auto` / `gpu` / `cpu` | Offloads token embedding table to pinned host RAM (auto on 24 GB GPUs) |
+| `--dense-fp8` | `auto` / `on` / `full` | Quantizes dense Qwen4 projections to FP8 (`full` saves an extra 0.47 GB VRAM) |
+| `--kv-pool-gb N` | auto | Explicit VRAM budget for paged KV cache (controls max concurrent context tokens) |
+| `--prefix-cache-slots N` | auto | Number of cached multi-turn prompt/SSM state snapshots for instant warm TTFT |
+| `--chunked-prefill-size N` | `4096` / `8192` | Max tokens per prefill chunk (lower on 12 GB cards to minimize activation scratch) |
+| `--vision` / `--no-vision` | auto | Enables or disables native ViT image encoder (`image_url` in `/v1/chat/completions`) |
+
+See [INSTALL.md](INSTALL.md) for full per-GPU recipes (3060, 3090, 4090, 5070 Ti, 5090, CMP 170HX, A100), systemd units, and Fedora 44 / Windows source builds.
+
+</details>
 
 ### 3. Query &amp; Live Dashboard
 
