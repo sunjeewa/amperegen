@@ -19,6 +19,7 @@ End-to-end OpenAI HTTP/SSE (`tools/bench_standard.py --preset standard`, `temp=0
 | **Qwen4-35B-A3B** + DFlash2 (`CMP 170HX 64GB`, 210W) | 64 GB | **349 tok/s** | **519 tok/s** | **12.0K tok/s** | **99 ms** (7.9x) | **541 tok/s** | 1.18M-2.37M |
 | **Qwen4-35B-A3B-FITQ2-1.75bpw** + DFlash2 (`RTX 3060 12GB`, Win) | 12 GB | **163 tok/s** | **255 tok/s** | **1.8K tok/s** | — | — | 69K |
 | **Muse-Glimmer-1.5-30B** (dense) + DFlash2 `b=16` (`CMP 170HX 80GB`) | 80 GB | **252 tok/s** | **632 tok/s** | **3.1K tok/s** | **258 ms** (11.3x) | **322 tok/s** | 645K |
+| **Mistral 5 Nano (`NemoChonk-95B`)** + MTP `b=4` (`CMP 170HX 80GB`) | 80 GB | **95 tok/s** | **114 tok/s** | **5.3K tok/s** | **362 ms** (4.8x) | **194 tok/s** | 1.24M |
 
 *\*RTX 4090 measured with `thinking=off` using the automatic 24 GB offload profile (same auto-profile used on RTX 3090 24 GB). \*\*Unlocked 80 GB / 126-SM CMP 170HX running full Qwen4 + PLE 100% in VRAM. Muse-Glimmer-1.5-30B-NVFP4 + Vision + DFlash2 (`18.4 GiB` weights) also runs 1080p image understanding at `330 tok/s`.*
 
@@ -74,6 +75,7 @@ Model family and quantization format are auto-detected from `--model-path`:
 | [`Qwen4-35B-A3B-FITQ2`](https://huggingface.co/Morrowmake/Qwen4-35B-A3B-FITQ2-1.75bpw) (`1.75`/`2.75`/`3.75bpw`) | Native FITQ 2.0 (`fq0p5`–`fq6`) + INT8 TC + FP8 PLE | **8.4 GB** (`1.75bpw`, fits 12 GB GPUs) | Native 27L ViT (`--vision`) | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`b=8`) or built-in MTP |
 | [`Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | NVFP4 MoE + FP8 PLE | 21.0 GB (`--dense-fp8` + CPU PLE) | Native 27L ViT (`--vision`) | [`DFlash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) (`b=8`) or built-in MTP |
 | **Muse-Glimmer-1.5-30B** (NVFP4 / BF16) | Packed NVFP4 (or BF16) dense | 14.8 GB (+1.87 GB draft, +1.64 GB ViT) | Native 50L ViT (`--vision`) | DFlash2 assistant (`b=16`, NVFP4) |
+| [`NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano) | Native MXFP4 512E Latent MoE + MXFP8/BF16 GDP/DSA | 54.6 GB (with built-in MTP) | - | Built-in MTP (`b=4`) |
 | [`Qwen3.8-27B-FP8`](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) | FP8 (block-128) | 30.8 GB | - | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 | [`Qwen3.8-27B-INT4`](https://huggingface.co/RedHatAI/Qwen3.8-27B-INT4) | INT4 (W4A16 g128) | 19.0 GB | - | [`DFlash2`](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) |
 | [`Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 + MXFP8 | 17.6 GB | - | Built-in DSpark MTP |
