@@ -41,13 +41,19 @@ using namespace nvfp4;
 namespace {
 
 constexpr size_t MAX_NVFP4_SPLITK_FLOATS = 4ULL * 1024 * 1024; // 16 MiB (8 splits * 32 rows * 16384 cols)
+constexpr size_t MAX_NVFP4_SPLITK_TILES = 4096;              // 16 KiB self-resetting arrival counters
 float* g_nvfp4_splitk_scratch = nullptr;
+int32_t* g_nvfp4_splitk_counters = nullptr;
 int g_nvfp4_sm_count = 0;
 std::mutex g_nvfp4_scratch_mu;
 
 void ensure_nvfp4_scratch_unlocked() {
     if (g_nvfp4_splitk_scratch == nullptr) {
         CUDA_CHECK(cudaMalloc(&g_nvfp4_splitk_scratch, MAX_NVFP4_SPLITK_FLOATS * sizeof(float)));
+    }
+    if (g_nvfp4_splitk_counters == nullptr) {
+        CUDA_CHECK(cudaMalloc(&g_nvfp4_splitk_counters, MAX_NVFP4_SPLITK_TILES * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(g_nvfp4_splitk_counters, 0, MAX_NVFP4_SPLITK_TILES * sizeof(int32_t)));
     }
     if (g_nvfp4_sm_count <= 0) {
         int dev = 0, sms = 108;
@@ -59,7 +65,9 @@ void ensure_nvfp4_scratch_unlocked() {
 }
 
 float* get_nvfp4_splitk_scratch(cudaStream_t stream) {
-    if (g_nvfp4_splitk_scratch != nullptr) return g_nvfp4_splitk_scratch;
+    if (g_nvfp4_splitk_scratch != nullptr && g_nvfp4_splitk_counters != nullptr) {
+        return g_nvfp4_splitk_scratch;
+    }
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
         return nullptr;
@@ -67,6 +75,80 @@ float* get_nvfp4_splitk_scratch(cudaStream_t stream) {
     std::lock_guard<std::mutex> lk(g_nvfp4_scratch_mu);
     ensure_nvfp4_scratch_unlocked();
     return g_nvfp4_splitk_scratch;
+}
+
+// PTX 7.4+ (sm_80+) L2 eviction policies: stream once-used weights with evict_first + 256B prefetch
+// while keeping shared activations x resident in L1/L2 (evict_last).
+__device__ __forceinline__ uint64_t make_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ uint64_t make_l2_evict_last_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_w_stream_u4(const uint4* ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(policy));
+    return v;
+#else
+    (void)policy;
+    return __ldcg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint2 ld_w_stream_u2(const uint2* ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint2 v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v2.u32 {%0,%1}, [%2], %3;"
+        : "=r"(v.x), "=r"(v.y)
+        : "l"(ptr), "l"(policy));
+    return v;
+#else
+    (void)policy;
+    return __ldcg(ptr);
+#endif
+}
+
+__device__ __forceinline__ uint4 ld_x_persist_u4(const uint4* ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.nc.L1::evict_last.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(policy));
+    return v;
+#else
+    (void)policy;
+    return __ldg(ptr);
+#endif
+}
+
+__device__ __forceinline__ void st_global_cg_f4(float4* ptr, float4 v) {
+    asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+}
+
+__device__ __forceinline__ float4 ld_global_cg_f4(const float4* ptr) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr) : "memory");
+    return v;
 }
 
 __device__ __forceinline__ float warp_reduce_sum_f32(float v) {
@@ -109,7 +191,8 @@ template <int M_TILES>
 __device__ __forceinline__ void load_sx_stage(
     const __nv_bfloat16* __restrict__ x,
     uint2 (&sX)[M_TILES][4][32],
-    int tok0, int cnt, int K, int j, int tid
+    int tok0, int cnt, int K, int j, int tid,
+    uint64_t x_policy
 ) {
     constexpr int M_ROWS = M_TILES * 8;
     constexpr int ITEMS = M_ROWS * 4; // 32 (MT=1), 64 (MT=2), 128 (MT=4)
@@ -122,8 +205,8 @@ __device__ __forceinline__ void load_sx_stage(
         if (m < cnt) {
             const uint4* src4 = reinterpret_cast<const uint4*>(
                 x + (size_t)(tok0 + m) * K + (size_t)j * 64 + b * 16);
-            const uint4 v0 = __ldg(src4 + 0); // elems 0..7
-            const uint4 v1 = __ldg(src4 + 1); // elems 8..15
+            const uint4 v0 = ld_x_persist_u4(src4 + 0, x_policy); // elems 0..7
+            const uint4 v1 = ld_x_persist_u4(src4 + 1, x_policy); // elems 8..15
             const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
             #pragma unroll
@@ -146,7 +229,8 @@ __device__ __forceinline__ void load_sx_stage(
     }
 }
 
-// Dense NVFP4 TN GEMM with SMEM B-staging, multi-M_TILES register reuse, and optional Split-K.
+// Dense NVFP4 TN GEMM with SMEM B-staging, multi-M_TILES register reuse, and optional
+// single-kernel deterministic Split-K (coalesced STG.128/LDG.CG.128 + self-resetting arrival counter).
 // Grid: (N / 64, split_k, ceil(T / (M_TILES * 8))), Block: 128 (4 warps).
 // Note: "cutlass" in symbol name enables ptxas's deeper MMA instruction-scheduling pass on sm_80+
 // (A/B verified +6.7% geomean end-to-end Muse-Glimmer-30B-NVFP4 TG, 0% PP regression, 280/280 exact parity).
@@ -157,8 +241,9 @@ muse_nvfp4_cutlass_gemm_kernel(
     const uint8_t* __restrict__ w_u8,           // packed uint4[N/16, K/64, 32]
     const uint8_t* __restrict__ w_scale,        // packed uint2[N/16, K/64, 8]
     const float* __restrict__ tile_scale2,      // [N/16] per-tile global scale
-    __nv_bfloat16* __restrict__ out,            // [T, N] (used when !HAS_SPLITK)
-    float* __restrict__ y_split,                // [split_k, T, N] (used when HAS_SPLITK)
+    __nv_bfloat16* __restrict__ out,            // [T, N]
+    float* __restrict__ y_split,                // tile-local float4 scratch (used when HAS_SPLITK)
+    int32_t* __restrict__ splitk_counters,      // [n_blocks * z_blocks] zero-init arrival counters
     int T, int N, int K, int split_k)
 {
     constexpr int TPC = M_TILES * 8;
@@ -192,12 +277,14 @@ muse_nvfp4_cutlass_gemm_kernel(
     __shared__ uint2 sX[2][M_TILES][4][32];
 
     if (j_start < j_end) {
+        const uint64_t w_policy = make_l2_evict_first_policy();
+        const uint64_t x_policy = make_l2_evict_last_policy();
         const uint4* w_base = reinterpret_cast<const uint4*>(w_u8) + (size_t)nt * KT * 32 + lane;
         const uint2* s_base = reinterpret_cast<const uint2*>(w_scale) + (size_t)nt * KT * 8 + g;
 
-        load_sx_stage<M_TILES>(x, sX[0], tok0, cnt, K, j_start, tid);
-        uint4 w = __ldcg(w_base + (size_t)j_start * 32);
-        uint2 s = __ldcg(s_base + (size_t)j_start * 8);
+        load_sx_stage<M_TILES>(x, sX[0], tok0, cnt, K, j_start, tid, x_policy);
+        uint4 w = ld_w_stream_u4(w_base + (size_t)j_start * 32, w_policy);
+        uint2 s = ld_w_stream_u2(s_base + (size_t)j_start * 8, w_policy);
         __syncthreads();
 
         int cur = 0;
@@ -205,9 +292,9 @@ muse_nvfp4_cutlass_gemm_kernel(
             uint4 w_n;
             uint2 s_n;
             if (j + 1 < j_end) {
-                load_sx_stage<M_TILES>(x, sX[cur ^ 1], tok0, cnt, K, j + 1, tid);
-                w_n = __ldcg(w_base + (size_t)(j + 1) * 32);
-                s_n = __ldcg(s_base + (size_t)(j + 1) * 8);
+                load_sx_stage<M_TILES>(x, sX[cur ^ 1], tok0, cnt, K, j + 1, tid, x_policy);
+                w_n = ld_w_stream_u4(w_base + (size_t)(j + 1) * 32, w_policy);
+                s_n = ld_w_stream_u2(s_base + (size_t)(j + 1) * 8, w_policy);
                 if (j + 2 < j_end) {
                     if ((lane & 7) == 0) prefetch_l2(w_base + (size_t)(j + 2) * 32);
                     if (lane == 0) prefetch_l2(s_base + (size_t)(j + 2) * 8);
@@ -235,7 +322,7 @@ muse_nvfp4_cutlass_gemm_kernel(
                 #pragma unroll
                 for (int mt = 0; mt < M_TILES; ++mt) {
                     const uint2 xv = sX[cur][mt][b][lane];
-                    asm volatile(
+                    asm(
                         "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                         : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
@@ -253,20 +340,57 @@ muse_nvfp4_cutlass_gemm_kernel(
     }
 
     if constexpr (HAS_SPLITK) {
-        float* ys = y_split + (size_t)blockIdx.y * T * N;
+        const size_t tile_id = (size_t)blockIdx.z * (size_t)gridDim.x + (size_t)blockIdx.x;
+        float4* tile_buf = reinterpret_cast<float4*>(y_split)
+                         + tile_id * (size_t)split_k * (size_t)(M_TILES * 128);
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
+            const size_t off = ((size_t)blockIdx.y * M_TILES + mt) * 128 + tid;
+            st_global_cg_f4(tile_buf + off, make_float4(c0[mt], c1[mt], c2[mt], c3[mt]));
+        }
+        // Every thread fences its global stores, then barrier guarantees all 128 threads' stores
+        // are globally visible before tid==0 increments the arrival semaphore.
+        __threadfence();
+        __syncthreads();
+
+        __shared__ int s_is_last;
+        if (tid == 0) {
+            const int prev = atomicAdd(&splitk_counters[tile_id], 1);
+            const int is_last = (prev == split_k - 1) ? 1 : 0;
+            if (is_last) {
+                // Safe: all other split_k-1 CTAs already finished atomicAdd and are exiting.
+                // Self-resetting to 0 keeps the semaphore 100% CUDA-graph replay safe.
+                splitk_counters[tile_id] = 0;
+            }
+            s_is_last = is_last;
+        }
+        __syncthreads();
+        if (!s_is_last) return;
+
+        // Deterministic fixed-order reduction s = 0 .. split_k - 1 (bit-exact across runs!)
+        const float outer = tile_scale2[nt] * 128.0f;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < split_k; ++s) {
+                const size_t off = ((size_t)s * M_TILES + mt) * 128 + tid;
+                const float4 v = ld_global_cg_f4(tile_buf + off);
+                acc.x += v.x;
+                acc.y += v.y;
+                acc.z += v.z;
+                acc.w += v.w;
+            }
             const int col0 = mt * 8 + 2 * t;
             const int col1 = col0 + 1;
             if (col0 < cnt) {
                 const size_t row = (size_t)(tok0 + col0) * N;
-                ys[row + nb + g]     = c0[mt];
-                ys[row + nb + g + 8] = c2[mt];
+                out[row + nb + g]     = __float2bfloat16_rn(acc.x * outer);
+                out[row + nb + g + 8] = __float2bfloat16_rn(acc.z * outer);
             }
             if (col1 < cnt) {
                 const size_t row = (size_t)(tok0 + col1) * N;
-                ys[row + nb + g]     = c1[mt];
-                ys[row + nb + g + 8] = c3[mt];
+                out[row + nb + g]     = __float2bfloat16_rn(acc.y * outer);
+                out[row + nb + g + 8] = __float2bfloat16_rn(acc.w * outer);
             }
         }
     } else {
@@ -287,37 +411,6 @@ muse_nvfp4_cutlass_gemm_kernel(
             }
         }
     }
-}
-
-// Vectorized Split-K reduction: sums y_split[0..split_k-1, t, n] and applies tile_scale2[n/16] * 128.0f.
-__global__ void muse_nvfp4_splitk_reduce_kernel(
-    const float* __restrict__ y_split,     // [split_k, T, N]
-    const float* __restrict__ tile_scale2, // [N/16]
-    __nv_bfloat16* __restrict__ out,       // [T, N]
-    int T, int N, int split_k)
-{
-    const size_t idx4 = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const size_t total4 = ((size_t)T * (size_t)N) >> 2;
-    if (idx4 >= total4) return;
-
-    const size_t elem = idx4 << 2;
-    const int n = (int)(elem % (size_t)N);
-    const size_t stride4 = total4;
-    const float4* src4 = reinterpret_cast<const float4*>(y_split) + idx4;
-
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int s = 0; s < split_k; ++s) {
-        const float4 v = __ldg(src4 + (size_t)s * stride4);
-        acc.x += v.x;
-        acc.y += v.y;
-        acc.z += v.z;
-        acc.w += v.w;
-    }
-
-    const float outer = tile_scale2[n >> 4] * 128.0f;
-    __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(out + elem);
-    dst2[0] = __floats2bfloat162_rn(acc.x * outer, acc.y * outer);
-    dst2[1] = __floats2bfloat162_rn(acc.z * outer, acc.w * outer);
 }
 
 // Row-major NVFP4 embedding lookup with bounds check & optional weightless RMSNorm.
@@ -414,14 +507,17 @@ void dispatch_nvfp4_gemm_mt(
     // Choose SM-count-aware Split-K when N is too small to fill the GPU with >=4 waves
     int split_k = 1;
     float* scratch = get_nvfp4_splitk_scratch(stream);
-    if (scratch != nullptr && KT >= 32) {
+    int32_t* counters = g_nvfp4_splitk_counters;
+    const int base_ctas = n_blocks * z_blocks;
+    if (scratch != nullptr && counters != nullptr && KT >= 32 &&
+        (size_t)base_ctas <= MAX_NVFP4_SPLITK_TILES) {
         const int sm_count = (g_nvfp4_sm_count > 0) ? g_nvfp4_sm_count : 108;
-        const int base_ctas = n_blocks * z_blocks;
         const int target_ctas = sm_count * 6;
         if (base_ctas < target_ctas / 2) {
             int desired = (target_ctas + base_ctas - 1) / base_ctas;
             int max_by_kt = std::max(1, KT / 16);
-            int max_by_buf = (int)(MAX_NVFP4_SPLITK_FLOATS / ((size_t)T * (size_t)N));
+            const size_t floats_per_split = (size_t)base_ctas * (size_t)M_TILES * 512ULL;
+            int max_by_buf = (int)(MAX_NVFP4_SPLITK_FLOATS / floats_per_split);
             split_k = std::min({desired, max_by_kt, max_by_buf, 8});
             if (split_k < 2) split_k = 1;
         }
@@ -431,22 +527,18 @@ void dispatch_nvfp4_gemm_mt(
     if (split_k > 1) {
         if (all_normal_scales) {
             muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, true><<<grid, 128, 0, stream>>>(
-                x, w_u8, w_scale, tile_scale2, out, scratch, T, N, K, split_k);
+                x, w_u8, w_scale, tile_scale2, out, scratch, counters, T, N, K, split_k);
         } else {
             muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, true><<<grid, 128, 0, stream>>>(
-                x, w_u8, w_scale, tile_scale2, out, scratch, T, N, K, split_k);
+                x, w_u8, w_scale, tile_scale2, out, scratch, counters, T, N, K, split_k);
         }
-        const size_t total4 = ((size_t)T * (size_t)N) >> 2;
-        const int rblocks = (int)((total4 + 255) / 256);
-        muse_nvfp4_splitk_reduce_kernel<<<rblocks, 256, 0, stream>>>(
-            scratch, tile_scale2, out, T, N, split_k);
     } else {
         if (all_normal_scales) {
             muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, false><<<grid, 128, 0, stream>>>(
-                x, w_u8, w_scale, tile_scale2, out, nullptr, T, N, K, 1);
+                x, w_u8, w_scale, tile_scale2, out, nullptr, nullptr, T, N, K, 1);
         } else {
             muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, false><<<grid, 128, 0, stream>>>(
-                x, w_u8, w_scale, tile_scale2, out, nullptr, T, N, K, 1);
+                x, w_u8, w_scale, tile_scale2, out, nullptr, nullptr, T, N, K, 1);
         }
     }
     CUDA_CHECK(cudaGetLastError());
