@@ -286,6 +286,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/loader/model_loader.cpp
         cpp/loader/inkling2_loader.cpp
         cpp/loader/muse_glimmer_loader.cpp
+        cpp/loader/nemochonk_loader.cpp
         cpp/loader/qwen4_loader.cpp
         ${AMPEREGEN_WEIGHT_SOURCES}
         cpp/kernels/norms_rope.cu
@@ -301,6 +302,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/muse_glimmer.cu
         cpp/kernels/muse_glimmer_nvfp4.cu
         cpp/kernels/muse_glimmer_vision.cu
+        cpp/kernels/nemochonk_kernels.cu
         cpp/kernels/qwen4_hc_ple.cu
         cpp/kernels/qwen4_gdn.cu
         cpp/kernels/qwen4_qsa.cu
@@ -308,6 +310,7 @@ if(NOT AMPEREGEN_CPU_ONLY)
         cpp/kernels/qwen4_vision.cu
         cpp/kernels/sampling.cu
         cpp/model/qwen35_model.cpp
+        cpp/model/nemochonk_model.cpp
         cpp/model/dflash_model.cpp
         cpp/model/inkling2_model.cpp
         cpp/model/inkling2_mtp.cpp

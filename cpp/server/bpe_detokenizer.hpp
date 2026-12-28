@@ -246,8 +246,194 @@ public:
             read_file_all(cfg_path, cfg_data);
             return load_from_tiktoken_strings(tik_data, cfg_data, err_out);
         }
-        set_err(err_out, "could not read " + tok_path + " (or tiktoken.model)");
+        std::string tek_path = model_dir + sep + "tekken.json";
+        std::string tek_data;
+        if (read_file_all(tek_path, tek_data)) {
+            return load_from_tekken_json_string(tek_data, err_out);
+        }
+        set_err(err_out, "could not read " + tok_path + " (or tiktoken.model / tekken.json)");
         return false;
+    }
+
+    // Fast programmatic loader (used by NativeTokenizer to avoid parsing large tekken.json twice).
+    void begin_custom_load(size_t reserve_tokens = 262144, size_t reserve_arena = 4 * 1024 * 1024) {
+        clear();
+        entries_.reserve(reserve_tokens);
+        arena_.reserve(reserve_arena);
+    }
+
+    void add_custom_token(int32_t id, std::string_view bytes, bool is_added, bool is_special) {
+        if (id < 0 || id >= kMaxTokenId) return;
+        set_token(id, bytes, is_added, is_special);
+    }
+
+    bool finish_custom_load(std::string* err_out = nullptr) {
+        valid_count_ = 0;
+        added_count_ = 0;
+        for (const auto& e : entries_) {
+            if (e.flags & kFlagValid) ++valid_count_;
+            if (e.flags & kFlagAdded) ++added_count_;
+        }
+        loaded_ = (valid_count_ > 0);
+        if (!loaded_) {
+            set_err(err_out, "empty vocabulary");
+            return false;
+        }
+        return true;
+    }
+
+    // Zero-DOM streaming loader for Mistral Tekken (`tekken.json`).
+    bool load_from_tekken_json_string(std::string_view tekken_json, std::string* err_out = nullptr) {
+        clear();
+        entries_.reserve(262144);
+        arena_.reserve(4 * 1024 * 1024);
+
+        auto decode_b64 = [](std::string_view b64, std::string& out) -> bool {
+            auto b64_val = [](unsigned char c) -> int {
+                if (c >= 'A' && c <= 'Z') return c - 'A';
+                if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+                if (c >= '0' && c <= '9') return c - '0' + 52;
+                if (c == '+') return 62;
+                if (c == '/') return 63;
+                return -1;
+            };
+            out.clear();
+            out.reserve((b64.size() * 3) / 4 + 3);
+            int val = 0, valb = -8;
+            for (unsigned char c : b64) {
+                if (c == '=') break;
+                int d = b64_val(c);
+                if (d < 0) return false;
+                val = (val << 6) | d;
+                valb += 6;
+                if (valb >= 0) {
+                    out.push_back(static_cast<char>((val >> valb) & 0xFF));
+                    valb -= 8;
+                }
+            }
+            return true;
+        };
+
+        int64_t num_special = 1000;
+        struct RawTok { int32_t rank; std::string bytes; };
+        struct SpecTok { int32_t rank; std::string str; bool is_ctrl; };
+        std::vector<RawTok> raw_vocab;
+        std::vector<SpecTok> raw_special;
+        raw_vocab.reserve(262144);
+        raw_special.reserve(1024);
+
+        JsonScanner sc(tekken_json);
+        if (!sc.consume('{')) {
+            set_err(err_out, "tekken.json: expected '{'");
+            return false;
+        }
+        std::string key, k2, tmp_s, decoded;
+        if (!sc.try_consume('}')) {
+            while (true) {
+                if (!sc.parse_string(key) || !sc.consume(':')) {
+                    set_err(err_out, "tekken.json: malformed top-level key");
+                    return false;
+                }
+                if (key == "config") {
+                    if (!sc.consume('{')) return false;
+                    if (!sc.try_consume('}')) {
+                        while (true) {
+                            if (!sc.parse_string(k2) || !sc.consume(':')) return false;
+                            if (k2 == "default_num_special_tokens") {
+                                if (!sc.parse_int64(num_special)) return false;
+                            } else {
+                                if (!sc.skip_value()) return false;
+                            }
+                            if (sc.try_consume(',')) continue;
+                            if (sc.try_consume('}')) break;
+                            return false;
+                        }
+                    }
+                } else if (key == "vocab") {
+                    if (!sc.consume('[')) return false;
+                    if (!sc.try_consume(']')) {
+                        while (true) {
+                            if (!sc.consume('{')) return false;
+                            int64_t rank = -1;
+                            tmp_s.clear();
+                            if (!sc.try_consume('}')) {
+                                while (true) {
+                                    if (!sc.parse_string(k2) || !sc.consume(':')) return false;
+                                    if (k2 == "rank") {
+                                        if (!sc.parse_int64(rank)) return false;
+                                    } else if (k2 == "token_bytes") {
+                                        if (!sc.parse_string(tmp_s)) return false;
+                                    } else {
+                                        if (!sc.skip_value()) return false;
+                                    }
+                                    if (sc.try_consume(',')) continue;
+                                    if (sc.try_consume('}')) break;
+                                    return false;
+                                }
+                            }
+                            if (rank >= 0 && decode_b64(tmp_s, decoded)) {
+                                raw_vocab.push_back(RawTok{static_cast<int32_t>(rank), decoded});
+                            }
+                            if (sc.try_consume(',')) continue;
+                            if (sc.try_consume(']')) break;
+                            return false;
+                        }
+                    }
+                } else if (key == "special_tokens") {
+                    if (!sc.consume('[')) return false;
+                    if (!sc.try_consume(']')) {
+                        while (true) {
+                            if (!sc.consume('{')) return false;
+                            int64_t rank = -1;
+                            tmp_s.clear();
+                            bool is_ctrl = true;
+                            if (!sc.try_consume('}')) {
+                                while (true) {
+                                    if (!sc.parse_string(k2) || !sc.consume(':')) return false;
+                                    if (k2 == "rank") {
+                                        if (!sc.parse_int64(rank)) return false;
+                                    } else if (k2 == "token_str") {
+                                        if (!sc.parse_string(tmp_s)) return false;
+                                    } else if (k2 == "is_control") {
+                                        if (!sc.parse_bool(is_ctrl)) return false;
+                                    } else {
+                                        if (!sc.skip_value()) return false;
+                                    }
+                                    if (sc.try_consume(',')) continue;
+                                    if (sc.try_consume('}')) break;
+                                    return false;
+                                }
+                            }
+                            if (rank >= 0) {
+                                raw_special.push_back(SpecTok{static_cast<int32_t>(rank), tmp_s, is_ctrl});
+                            }
+                            if (sc.try_consume(',')) continue;
+                            if (sc.try_consume(']')) break;
+                            return false;
+                        }
+                    }
+                } else {
+                    if (!sc.skip_value()) return false;
+                }
+                if (sc.try_consume(',')) continue;
+                if (sc.try_consume('}')) break;
+                set_err(err_out, "tekken.json: expected ',' or '}'");
+                return false;
+            }
+        }
+
+        for (const auto& sp : raw_special) {
+            if (sp.rank >= 0 && sp.rank < kMaxTokenId) {
+                set_token(sp.rank, sp.str, true, sp.is_ctrl);
+            }
+        }
+        for (const auto& rv : raw_vocab) {
+            int64_t id = static_cast<int64_t>(rv.rank) + num_special;
+            if (id >= 0 && id < kMaxTokenId) {
+                set_token(static_cast<int32_t>(id), rv.bytes, false, false);
+            }
+        }
+        return finish_custom_load(err_out);
     }
 
     bool load_from_tiktoken_strings(std::string_view tiktoken_data,
@@ -595,7 +781,9 @@ private:
         if (is_added) {
             flags |= kFlagAdded;
             if (bytes == "<think>" || bytes == "</think>" ||
-                bytes == "<tool_call>" || bytes == "</tool_call>") {
+                bytes == "<tool_call>" || bytes == "</tool_call>" ||
+                bytes == "[THINK]" || bytes == "[/THINK]" ||
+                bytes == "[TOOL_CALLS]" || bytes == "[ARGS]") {
                 flags |= kFlagStructuralTag;
             }
         }

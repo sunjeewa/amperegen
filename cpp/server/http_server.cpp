@@ -2,6 +2,7 @@
 #include "server/dashboard_html.hpp"  // generated from cpp/server/dashboard.html
 #include "server/inkling2_parser.hpp"
 #include "server/json_lite.hpp"
+#include "server/mistral_parser.hpp"
 #include "server/muse_glimmer_parser.hpp"
 #include "server/tool_parser.hpp"
 
@@ -926,10 +927,12 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
         bool sent_role = false;
         const bool is_inkling2_chat = is_chat && sched_.is_inkling2();
         const bool is_muse_chat = is_chat && sched_.is_muse_glimmer();
+        const bool is_nemochonk_chat = is_chat && sched_.is_nemochonk();
         const bool is_framed_chat = is_inkling2_chat || is_muse_chat;
         Qwen3CoderStreamParser tool_parser(effective_tools_ptr, tool_id_prefix);
         Inkling2StreamParser ink_parser(enable_tool_parsing, tool_id_prefix);
         MuseGlimmerStreamParser muse_parser(enable_tool_parsing, effective_tools_ptr, tool_id_prefix);
+        MistralStreamParser mistral_parser(start_in_think, enable_tool_parsing, tool_id_prefix);
         size_t framed_fed_len = 0;
 
         auto send_chat_delta = [&](const std::string& dr, const std::string& dc, const ToolCallDelta* tc_delta) -> bool {
@@ -999,7 +1002,32 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
                 }
             }
 
-            if (is_muse_chat) {
+            if (is_nemochonk_chat) {
+                MistralStreamDelta parsed;
+                if (full_text.size() > framed_fed_len) {
+                    parsed = mistral_parser.feed(std::string_view(full_text).substr(framed_fed_len));
+                    framed_fed_len = full_text.size();
+                }
+                if (done || hit_stop) {
+                    MistralStreamDelta tail = mistral_parser.finish();
+                    parsed.reasoning_delta += tail.reasoning_delta;
+                    parsed.content_delta += tail.content_delta;
+                    for (auto& td : tail.tool_deltas) parsed.tool_deltas.push_back(std::move(td));
+                }
+                if (!parsed.reasoning_delta.empty() || !parsed.content_delta.empty() ||
+                    (!sent_role && parsed.tool_deltas.empty() && (done || hit_stop))) {
+                    if (!send_chat_delta(parsed.reasoning_delta, parsed.content_delta, nullptr)) {
+                        req->cancelled.store(true);
+                        return;
+                    }
+                }
+                for (const auto& td : parsed.tool_deltas) {
+                    if (!send_chat_delta("", "", &td)) {
+                        req->cancelled.store(true);
+                        return;
+                    }
+                }
+            } else if (is_muse_chat) {
                 MuseGlimmerStreamDelta parsed;
                 if (full_text.size() > framed_fed_len) {
                     parsed = muse_parser.feed(std::string_view(full_text).substr(framed_fed_len));
@@ -1141,9 +1169,11 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
             if (hit_stop) break;
         }
 
-        bool had_stream_tools = is_muse_chat
-            ? muse_parser.has_tool_calls()
-            : (is_inkling2_chat ? ink_parser.has_tool_calls() : tool_parser.has_tool_calls());
+        bool had_stream_tools = is_nemochonk_chat
+            ? mistral_parser.has_tool_calls()
+            : (is_muse_chat
+                ? muse_parser.has_tool_calls()
+                : (is_inkling2_chat ? ink_parser.has_tool_calls() : tool_parser.has_tool_calls()));
         if (is_chat && enable_tool_parsing && had_stream_tools && finish_reason == "stop") {
             finish_reason = "tool_calls";
         }
@@ -1179,6 +1209,7 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
         }
         const bool is_inkling2_chat = is_chat && sched_.is_inkling2();
         const bool is_muse_chat = is_chat && sched_.is_muse_glimmer();
+        const bool is_nemochonk_chat = is_chat && sched_.is_nemochonk();
         const bool is_framed_chat = is_inkling2_chat || is_muse_chat;
         std::string full_text = tok_.detokenizer().decode(all_ids, !is_framed_chat, is_chat && !is_framed_chat);
         for (const auto& st : sp.stop_strings) {
@@ -1197,7 +1228,33 @@ void HttpServer::handle_completions(SocketFd fd, const std::string& body, bool i
         resp["model"] = sched_.cfg.served_model_name;
         Json ch;
         ch["index"] = 0;
-        if (is_muse_chat) {
+        if (is_nemochonk_chat) {
+            auto parsed = parse_mistral_non_stream(full_text, start_in_think, enable_tool_parsing, tool_id_prefix);
+            Json msg;
+            msg["role"] = "assistant";
+            if (!parsed.reasoning_content.empty()) msg["reasoning_content"] = parsed.reasoning_content;
+            if (!parsed.tool_calls.empty()) {
+                if (parsed.content.empty()) msg["content"] = nullptr;
+                else msg["content"] = parsed.content;
+                Json::Array tc_arr;
+                tc_arr.reserve(parsed.tool_calls.size());
+                for (const auto& tc : parsed.tool_calls) {
+                    Json item;
+                    item["id"] = tc.id;
+                    item["type"] = "function";
+                    Json fn;
+                    fn["name"] = tc.name;
+                    fn["arguments"] = tc.arguments;
+                    item["function"] = std::move(fn);
+                    tc_arr.push_back(std::move(item));
+                }
+                msg["tool_calls"] = std::move(tc_arr);
+                if (finish_reason == "stop") finish_reason = "tool_calls";
+            } else {
+                msg["content"] = parsed.content;
+            }
+            ch["message"] = std::move(msg);
+        } else if (is_muse_chat) {
             auto parsed = parse_muse_glimmer_non_stream(full_text, enable_tool_parsing, effective_tools_ptr, tool_id_prefix);
             Json msg;
             msg["role"] = "assistant";

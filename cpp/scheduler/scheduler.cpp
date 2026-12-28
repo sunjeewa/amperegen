@@ -62,10 +62,94 @@ void Scheduler::init(const EngineConfig& config) {
     }
 
     auto muse_probe = probe_muse_glimmer_checkpoint(cfg.model_dir);
-    auto q4_probe = muse_probe.is_muse_glimmer ? Qwen4ProbeResult{} : probe_qwen4_checkpoint(cfg.model_dir);
-    auto ink_probe = (muse_probe.is_muse_glimmer || q4_probe.is_qwen4)
+    auto nemo_probe = muse_probe.is_muse_glimmer ? NemoChonkProbeResult{} : probe_nemochonk_checkpoint(cfg.model_dir);
+    auto q4_probe = (muse_probe.is_muse_glimmer || nemo_probe.is_nemochonk)
+        ? Qwen4ProbeResult{} : probe_qwen4_checkpoint(cfg.model_dir);
+    auto ink_probe = (muse_probe.is_muse_glimmer || nemo_probe.is_nemochonk || q4_probe.is_qwen4)
         ? Inkling2ProbeResult{} : probe_inkling2_checkpoint(cfg.model_dir);
-    if (muse_probe.is_muse_glimmer) {
+    if (nemo_probe.is_nemochonk) {
+        if (!nemo_probe.ok) {
+            throw std::runtime_error("NemoChonk checkpoint qualification failed: " + nemo_probe.reason);
+        }
+        model_family_ = ModelFamily::NEMOCHONK;
+        nemochonk_has_mtp_ = nemo_probe.has_mtp;
+        enable_nemochonk_mtp_ = nemo_probe.has_mtp && config.enable_dflash;
+        cfg.enable_dflash = false;
+        if (enable_nemochonk_mtp_) {
+            if (!cfg.explicit_block_size) {
+                cfg.block_size = NemoChonkConfig::MTP_DEFAULT_BLOCK_SIZE; // 4 (1 anchor + 3 drafts)
+            } else {
+                cfg.block_size = std::max(2, std::min(NemoChonkConfig::MTP_MAX_BLOCK_SIZE, cfg.block_size));
+            }
+        } else {
+            cfg.block_size = 1;
+        }
+
+        nemochonk.init_context();
+        nemochonk.load_weights(cfg.model_dir, enable_nemochonk_mtp_);
+        if (cfg.prefix_cache_slots < 0) cfg.prefix_cache_slots = 0;
+
+        {
+            size_t free_b = 0, total_b = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+            if (!cfg.explicit_chunk_size && cfg.chunked_prefill_size > 4096) {
+                cfg.chunked_prefill_size = (free_b >= (18ULL * 1024 * 1024 * 1024)) ? 4096 : 2048;
+            }
+            if (!cfg.explicit_max_running && cfg.max_running_requests > 8) {
+                cfg.max_running_requests = (free_b >= (14ULL * 1024 * 1024 * 1024)) ? 8 : 4;
+            }
+            if (!cfg.explicit_prefix_cache && cfg.prefix_cache_slots > 8) {
+                cfg.prefix_cache_slots = (free_b >= (14ULL * 1024 * 1024 * 1024)) ? 8 : 4;
+            }
+
+            int active_slots = cfg.max_running_requests + 2;
+            // Per-slot: 32 GDP FP32 SSM [24,64,128] (24 MiB) + 32 GDP BF16 conv [16896,3] (3.1 MiB) + cached logits (0.5 MiB)
+            size_t gdp_per_slot = (size_t)NemoChonkConfig::NUM_GDP_LAYERS *
+                                  ((size_t)NemoChonkConfig::GDP_HEADS * NemoChonkConfig::GDP_V_DIM_PER_HEAD *
+                                   NemoChonkConfig::GDP_K_DIM_PER_HEAD * sizeof(float) +
+                                   (size_t)NemoChonkConfig::GDP_CONV_DIM * 3 * sizeof(__nv_bfloat16));
+            size_t logits_per_slot = (size_t)NemoChonkConfig::VOCAB_SIZE * sizeof(__nv_bfloat16);
+            size_t bytes_per_slot = gdp_per_slot + logits_per_slot + 65536ULL;
+            size_t ws_est = (size_t)cfg.chunked_prefill_size * 420000ULL +
+                            (size_t)cfg.max_running_requests * (size_t)std::max(1, cfg.block_size) * 28000000ULL +
+                            (320ULL * 1024 * 1024);
+            size_t headroom_b = 1536ULL * 1024 * 1024;
+            size_t base_fixed = ws_est + (size_t)active_slots * bytes_per_slot + headroom_b;
+            size_t avail_pools = (free_b > base_fixed) ? (free_b - base_fixed) : 0;
+
+            if (!cfg.explicit_kv_pool || cfg.kv_pool_bytes == 0 || cfg.kv_pool_bytes > avail_pools) {
+                size_t max_cache_b = avail_pools / 4;
+                int fit_cache = (bytes_per_slot > 0) ? (int)(max_cache_b / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > fit_cache) cfg.prefix_cache_slots = fit_cache;
+                size_t kv_avail = (avail_pools > (size_t)cfg.prefix_cache_slots * bytes_per_slot)
+                    ? (avail_pools - (size_t)cfg.prefix_cache_slots * bytes_per_slot) : 0;
+                size_t kv_target = cfg.explicit_kv_pool ? std::min(cfg.kv_pool_bytes, kv_avail) : kv_avail;
+                kv_target = (kv_target / (64ULL * 1024 * 1024)) * (64ULL * 1024 * 1024);
+                cfg.kv_pool_bytes = std::max<size_t>(kv_target, 256ULL * 1024 * 1024);
+                fprintf(stderr,
+                        "[scheduler] Auto-sized NemoChonk for %.1f GiB GPU: kv_pool=%.2f GiB, prefix_cache=%d, max_running=%d, chunk=%d (free=%.2f GiB)\n",
+                        total_b / 1073741824.0, cfg.kv_pool_bytes / 1073741824.0,
+                        cfg.prefix_cache_slots, cfg.max_running_requests, cfg.chunked_prefill_size, free_b / 1073741824.0);
+            } else {
+                int max_safe_cache = (avail_pools > cfg.kv_pool_bytes && bytes_per_slot > 0)
+                    ? (int)((avail_pools - cfg.kv_pool_bytes) / bytes_per_slot) : 0;
+                if (cfg.prefix_cache_slots > max_safe_cache) {
+                    fprintf(stderr, "[scheduler] Clamping NemoChonk prefix_cache_slots %d -> %d (free=%.2f GiB)\n",
+                            cfg.prefix_cache_slots, max_safe_cache, free_b / 1073741824.0);
+                    cfg.prefix_cache_slots = max_safe_cache;
+                }
+            }
+        }
+
+        int active_slots = cfg.max_running_requests + 2;
+        int max_slots = active_slots + cfg.prefix_cache_slots;
+        nemochonk.init_workspace_and_pools(
+            cfg.chunked_prefill_size,
+            max_slots,
+            cfg.max_running_requests,
+            std::max(1, cfg.block_size),
+            cfg.kv_pool_bytes);
+    } else if (muse_probe.is_muse_glimmer) {
         if (!muse_probe.ok) {
             throw std::runtime_error("MuseGlimmer checkpoint qualification failed: " + muse_probe.reason);
         }
@@ -670,7 +754,9 @@ void Scheduler::stop() {
     dfree(d_cached_logits_);
     checkpoints_.clear();
 
-    if (is_muse_glimmer()) {
+    if (is_nemochonk()) {
+        nemochonk.destroy();
+    } else if (is_muse_glimmer()) {
         muse_vision.destroy();
         if (enable_muse_dflash_) draft.destroy();
         muse_glimmer.destroy();
@@ -875,8 +961,9 @@ void Scheduler::save_prefix_checkpoint(
             if (tail_blk < 0) return;
             active_copy_kv_block(tail_blk, req->kv_blocks[n_full], st);
         }
-    } else if (!transfer_slot_on_finish && n_full > 0 && is_qwen4() && enable_qwen4_mtp_) {
-        // For Qwen4 MTP, pos L-1 (offset 15 of block n_full-1) is written on the next step/extend!
+    } else if (!transfer_slot_on_finish && n_full > 0 &&
+               ((is_qwen4() && enable_qwen4_mtp_) || (is_nemochonk() && enable_nemochonk_mtp_))) {
+        // For Qwen4 / NemoChonk MTP, pos L-1 (offset 15 of block n_full-1) is written on the next step/extend!
         // Make a private CoW copy of block n_full-1 so req cannot mutate the checkpoint's MTP KV!
         cow_last_full = alloc_kv_block();
         if (cow_last_full < 0) return;
@@ -1278,7 +1365,26 @@ void Scheduler::step_prefill_one(const std::shared_ptr<Request>& req, bool has_a
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, &sslot, 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_last_idx_, &last_i, 4, cudaMemcpyHostToDevice, st));
 
-    if (is_muse_glimmer()) {
+    if (is_nemochonk()) {
+        nemochonk.forward_prefill(
+            d_tok_, d_pos_, d_slots_, d_bt_, d_cu_, d_kvlen_, d_sslots_,
+            1, chunk, chunk, max_blocks_per_seq_, h_kv,
+            is_last ? d_last_idx_ : nullptr,
+            is_last ? nemochonk.ws.logits : nullptr,
+            st);
+        if (enable_nemochonk_mtp_) {
+            int kv_T = is_last ? (chunk - 1) : chunk;
+            if (kv_T > 0) {
+                // Next tokens for positions [off .. off + kv_T - 1] are req->prompt_ids[off + 1 .. off + kv_T]
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_ctx_slots_, req->prompt_ids.data() + off + 1,
+                    (size_t)kv_T * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+            }
+            nemochonk.mtp_materialize_prefill(
+                d_ctx_slots_, nemochonk.ws.final_h, d_pos_, d_slots_,
+                sslot, chunk, kv_T, st);
+        }
+    } else if (is_muse_glimmer()) {
         const __nv_bfloat16* chunk_vis_embeds = nullptr;
         const int32_t* chunk_vis_indices = nullptr;
         int chunk_vis_count = 0;
@@ -1577,12 +1683,14 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         if (!r->sampling.is_greedy()) { all_greedy = false; break; }
     }
 
-    // Use Muse Glimmer DFlash2, Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8) when enabled!
-    bool run_spec = is_muse_glimmer()
-        ? enable_muse_dflash_
-        : (is_qwen4()
-            ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
-            : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash));
+    // Use NemoChonk MTP (greedy), Muse Glimmer DFlash2, Qwen4 DFlash2/MTP, DSpark MTP (Inkling-2-Mini), or DFlash2 (Qwen3.8)
+    bool run_spec = is_nemochonk()
+        ? (enable_nemochonk_mtp_ && all_greedy)
+        : (is_muse_glimmer()
+            ? enable_muse_dflash_
+            : (is_qwen4()
+                ? (enable_qwen4_dflash_ || enable_qwen4_mtp_)
+                : (is_inkling2() ? enable_inkling2_mtp_ : cfg.enable_dflash)));
     int q_len = run_spec ? cfg.block_size : 1;
 
     // Ensure KV blocks for q_len tokens for every request in batch
@@ -1625,13 +1733,16 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
     CUDA_CHECK(cudaMemcpyAsync(d_kvlen_, h_kv.data(), B * 4, cudaMemcpyHostToDevice, st));
     CUDA_CHECK(cudaMemcpyAsync(d_sslots_, h_ss.data(), B * 4, cudaMemcpyHostToDevice, st));
 
-    // Bucketed QSA hint & graph key for Qwen4 (dense <= 2051 skips indexer completely;
+    // Bucketed sparse-attention hint & graph key for Qwen4 and NemoChonk (dense <= 2048/2051 skips indexer completely;
     // dedicated buckets through 256K / 512K / 1M prevent stale-stride graph truncation!).
     int q4_bucket = 0;
     int q4_seq_hint = 2051;
-    if (is_qwen4()) {
-        if (max_seq_hint <= Qwen4Config::INDEX_BUDGET + Qwen4Config::INDEX_TAIL_MAX) {
-            q4_bucket = 0; q4_seq_hint = Qwen4Config::INDEX_BUDGET + Qwen4Config::INDEX_TAIL_MAX;
+    if (is_qwen4() || is_nemochonk()) {
+        const int dense_cap = is_nemochonk()
+            ? NemoChonkConfig::DSA_INDEX_TOPK
+            : (Qwen4Config::INDEX_BUDGET + Qwen4Config::INDEX_TAIL_MAX);
+        if (max_seq_hint <= dense_cap) {
+            q4_bucket = 0; q4_seq_hint = dense_cap;
         } else if (max_seq_hint <= 16384) {
             q4_bucket = 1; q4_seq_hint = 16384;
         } else if (max_seq_hint <= 65536) {
@@ -1644,12 +1755,15 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             q4_bucket = 5; q4_seq_hint = std::max(Qwen4Config::MAX_POSITION_EMBEDDINGS, max_seq_hint);
         }
     }
-    const int graph_key = is_qwen4() ? (B * 6 + q4_bucket) : B;
+    const int graph_key = (is_qwen4() || is_nemochonk()) ? (B * 6 + q4_bucket) : B;
 
     if (run_spec) {
         CUDA_CHECK(cudaMemcpyAsync(d_anchor_, h_anchor.data(), B * 4, cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_prefix_len_, h_prefix.data(), B * 4, cudaMemcpyHostToDevice, st));
         CUDA_CHECK(cudaMemcpyAsync(d_ctx_slots_, h_ctx_sl.data(), (size_t)B * q_len * 4, cudaMemcpyHostToDevice, st));
+        if (is_nemochonk()) {
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_pos_, h_meta_, (size_t)B * q_len * 4, cudaMemcpyHostToDevice, st));
+        }
 
         if (!all_greedy) {
             std::vector<float> ts(B), tps(B), unifs((size_t)B * (q_len - 1));
@@ -1675,7 +1789,23 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         }
 
         auto enqueue_spec = [&]() {
-            if (is_muse_glimmer() && enable_muse_dflash_) {
+            if (is_nemochonk()) {
+                nemochonk.mtp_propose_candidates(
+                    d_anchor_, d_prefix_len_, d_sslots_, d_bt_, d_candidates_,
+                    B, q_len, max_blocks_per_seq_, q4_seq_hint, st);
+                nemochonk.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, q_len, max_blocks_per_seq_, q4_seq_hint,
+                    /*commit_inplace=*/false, nemochonk.ws.logits, st);
+                launch_argmax(nemochonk.ws.logits, d_top1_, B * q_len, NemoChonkConfig::VOCAB_SIZE, st);
+                launch_dflash_accept_greedy(
+                    d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                    B, q_len, st);
+                nemochonk.commit_verify(d_sslots_, d_commit_, B, q_len, st);
+                nemochonk.mtp_commit_verify(
+                    d_candidates_, nemochonk.ws.final_h, d_prefix_len_, d_commit_,
+                    d_sslots_, d_bt_, B, q_len, max_blocks_per_seq_, st);
+            } else if (is_muse_glimmer() && enable_muse_dflash_) {
                 draft.propose_candidates(
                     muse_glimmer, d_anchor_, d_prefix_len_, d_sslots_,
                     all_greedy ? nullptr : d_temps_,
@@ -1973,7 +2103,12 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         CUDA_CHECK(cudaMemcpyAsync(d_pos_, h_meta_, B * 4, cudaMemcpyHostToDevice, st));
 
         auto enqueue_dec = [&]() {
-            if (is_muse_glimmer()) {
+            if (is_nemochonk()) {
+                nemochonk.forward_decode(
+                    d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
+                    B, 1, max_blocks_per_seq_, q4_seq_hint,
+                    /*commit_inplace=*/true, nemochonk.ws.logits, st);
+            } else if (is_muse_glimmer()) {
                 muse_glimmer.forward_decode(
                     d_tok_, d_pos_, d_slots_, d_bt_, d_kvlen_, d_sslots_,
                     B, 1, max_blocks_per_seq_, 65536,

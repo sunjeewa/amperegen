@@ -6,6 +6,15 @@ Model math reference, Gated DeltaNet recurrence ordering, DFlash2 speculative de
 (`2^120`) BF16 dequantization technique were verified against and inspired by SGLang 0.5.20
 (Copyright SGLang Team, Apache License 2.0) and Flash Linear Attention (FLA, MIT License).
 
+## vLLM (Apache-2.0) & mistral-common (Apache-2.0)
+Mistral 5 Nano (NemoChonk) architecture math — including Wide Residual 3-stream routing, rank-3
+Householder Gated Delta Product (GDP) recurrence, Mamba2 gated RMSNorm, DeepSeek Sparse Attention
+(DSA) NoPE MQA + FP8 indexer, Shortcut Latent MXFP4 MoE with Clamped Squared-ReLU, and built-in
+MTP — was verified against the Apache-2.0 vLLM reference implementation
+([github.com/vllm-project/vllm](https://github.com/vllm-project/vllm)). Tekken v15 tokenization
+rules and `[SYSTEM_PROMPT]`/`[MODEL_SETTINGS]`/`[INST]`/`[THINK]`/`[TOOL_CALLS]` chat framing were
+verified against `mistral-common` ([github.com/mistralai/mistral-common](https://github.com/mistralai/mistral-common), Apache License 2.0).
+
 ## FlashAttention-2 & Marlin (Published Algorithms)
 Online-softmax tiled attention in `cpp/kernels/flash_attn.cu` follows the published FlashAttention-2
 algorithm (Tri Dao, 2023). The bitwise INT4-to-BF16 unpack helpers in `cpp/weights/redhat_int4/gemm.cu`

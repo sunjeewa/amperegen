@@ -13,11 +13,13 @@
 #include "model/inkling2_mtp.hpp"
 #include "model/muse_glimmer_model.hpp"
 #include "model/muse_glimmer_vision.hpp"
+#include "model/nemochonk_model.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_vision.hpp"
 #include "model/qwen4_mtp.hpp"
 #include "runtime/cuda_utils.cuh"
+#include "server/bpe_detokenizer.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -4615,6 +4617,305 @@ int run_test_muse_glimmer_vision(
     return 0;
 }
 
+int run_test_nemochonk_mtp(
+    const std::string& model_dir,
+    int block_size,
+    int max_new,
+    bool use_graph
+) {
+    printf("=== NemoChonk-Nano-95B Parity & Built-in MTP Benchmark ===\n");
+    printf("Model: %s | block_size=%d | max_new=%d | cuda_graph=%s\n",
+           model_dir.c_str(), block_size, max_new, use_graph ? "ON" : "OFF");
+
+    auto probe = probe_nemochonk_checkpoint(model_dir);
+    if (!probe.is_nemochonk || !probe.ok) {
+        fprintf(stderr, "FATAL: NemoChonk probe failed: %s\n", probe.reason.c_str());
+        return 1;
+    }
+
+    BpeDetokenizer detok;
+    std::string derr;
+    bool has_detok = detok.load_from_model_dir(model_dir, &derr);
+    if (!has_detok) {
+        printf("[WARN] Could not load tekken.json detokenizer (%s); will print raw IDs\n", derr.c_str());
+    }
+
+    NemoChonkModel model;
+    model.init_context();
+    model.load_weights(model_dir, /*load_mtp=*/probe.has_mtp);
+
+    size_t free_b = 0, total_b = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_b, &total_b));
+    printf("[VRAM] After weights load: free=%.2f / %.2f GiB\n",
+           free_b / 1073741824.0, total_b / 1073741824.0);
+
+    constexpr int MAX_BLKS = 512; // up to 8192 tokens
+    size_t kv_bytes = std::min<size_t>(2ULL * 1024 * 1024 * 1024, (free_b > (4ULL << 30)) ? (free_b / 2) : (512ULL << 20));
+    model.init_workspace_and_pools(4096, 4, 2, std::max(1, block_size), kv_bytes);
+
+    cudaStream_t st = model.ctx.stream;
+    constexpr int VOCAB = NemoChonkConfig::VOCAB_SIZE;
+
+    // Default Tekken v15 prompt: <s>[INST] Write a short Python function to compute factorial(n). [/INST]
+    // Look up [INST] and [/INST] or fall back to simple token IDs
+    std::vector<int32_t> tok_ids;
+    if (has_detok) {
+        // Use valid BOS(1), [INST](3), ASCII bytes (+1000 offset in tekken v15), [/INST](4)
+        tok_ids.push_back(1); // <s>
+        tok_ids.push_back(3); // [INST]
+        const char* prompt_txt = "Write a short Python function to compute factorial(n).";
+        for (const char* p = prompt_txt; *p; ++p) {
+            tok_ids.push_back(1000 + static_cast<unsigned char>(*p));
+        }
+        tok_ids.push_back(4); // [/INST]
+    } else {
+        tok_ids = {1, 3, 1072, 1101, 1108, 1108, 1111, 4};
+    }
+
+    int32_t *d_tok = nullptr, *d_pos = nullptr, *d_slots = nullptr, *d_bt = nullptr;
+    int32_t *d_cu = nullptr, *d_kvlen = nullptr, *d_sslots = nullptr, *d_last_idx = nullptr;
+    int32_t *d_anchor = nullptr, *d_prefix_len = nullptr, *d_draft_pos = nullptr, *d_candidates = nullptr;
+    int32_t *d_top1 = nullptr, *d_accept = nullptr, *d_commit = nullptr, *d_bonus = nullptr, *d_out_toks = nullptr;
+    int32_t *d_next_tok = nullptr;
+
+    CUDA_CHECK(cudaMalloc(&d_tok, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_next_tok, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_pos, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_slots, 4096 * 4));
+    CUDA_CHECK(cudaMalloc(&d_bt, MAX_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_cu, 8));
+    CUDA_CHECK(cudaMalloc(&d_kvlen, 4));
+    CUDA_CHECK(cudaMalloc(&d_sslots, 4));
+    CUDA_CHECK(cudaMalloc(&d_last_idx, 4));
+    CUDA_CHECK(cudaMalloc(&d_anchor, 4));
+    CUDA_CHECK(cudaMalloc(&d_prefix_len, 4));
+    CUDA_CHECK(cudaMalloc(&d_draft_pos, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_candidates, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_top1, 16 * 4));
+    CUDA_CHECK(cudaMalloc(&d_accept, 4));
+    CUDA_CHECK(cudaMalloc(&d_commit, 4));
+    CUDA_CHECK(cudaMalloc(&d_bonus, 4));
+    CUDA_CHECK(cudaMalloc(&d_out_toks, 16 * 4));
+
+    std::vector<int32_t> h_bt(MAX_BLKS);
+    for (int i = 0; i < MAX_BLKS; ++i) h_bt[i] = i;
+    CUDA_CHECK(cudaMemcpyAsync(d_bt, h_bt.data(), MAX_BLKS * 4, cudaMemcpyHostToDevice, st));
+
+    bool all_pass = true;
+    auto run_parity_suite = [&](const char* label, const std::vector<int32_t>& prompt, int n_gen, int seq_hint) {
+        int P = (int)prompt.size();
+        printf("\n[%s] Parity + Speed test (prompt=%d tokens, gen=%d tokens, bs=%d, hint=%d)...\n",
+               label, P, n_gen, block_size, seq_hint);
+
+        int32_t h_ss = 0;
+        CUDA_CHECK(cudaMemcpyAsync(d_sslots, &h_ss, 4, cudaMemcpyHostToDevice, st));
+
+        // --- A) Baseline q=1 autoregressive decode ---
+        model.reset_state_slot(0, st);
+        auto t_pf0 = std::chrono::steady_clock::now();
+        for (int off = 0; off < P; off += 2048) {
+            int ch = std::min(2048, P - off);
+            std::vector<int32_t> hp(ch);
+            for (int i = 0; i < ch; ++i) hp[i] = off + i;
+            int32_t h_cu[2] = {0, ch}, h_kv = off + ch, h_last = ch - 1;
+            bool is_last = (off + ch == P);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data() + off, ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+            model.forward_prefill(
+                d_tok, d_pos, d_slots, d_bt, d_cu, d_kvlen, d_sslots,
+                1, ch, ch, MAX_BLKS, h_kv,
+                is_last ? d_last_idx : nullptr,
+                is_last ? model.ws.logits : nullptr,
+                st);
+        }
+        launch_argmax(model.ws.logits, d_top1, 1, VOCAB, st);
+        int32_t a0 = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&a0, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        double pf_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_pf0).count();
+        printf("  [%s] Prefill %d tok in %.2f ms (%.1f tok/s), first_tok=%d\n",
+               label, P, pf_sec * 1000.0, P / std::max(1e-6, pf_sec), a0);
+
+        std::vector<int32_t> base_toks = {a0};
+        cudaGraph_t g_base = nullptr; cudaGraphExec_t ge_base = nullptr;
+        auto t_b0 = std::chrono::steady_clock::now();
+        for (int s = 0; s < n_gen - 1; ++s) {
+            int32_t tok = base_toks.back();
+            int32_t pos = P + s;
+            int32_t kv = pos + 1;
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, &tok, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, &pos, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, &pos, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv, 4, cudaMemcpyHostToDevice, st));
+            auto run_b = [&]() {
+                model.forward_decode(
+                    d_tok, d_pos, d_slots, d_bt, d_kvlen, d_sslots,
+                    1, 1, MAX_BLKS, seq_hint, true, model.ws.logits, st);
+                launch_argmax(model.ws.logits, d_top1, 1, VOCAB, st);
+            };
+            if (use_graph && s == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                run_b();
+                CUDA_CHECK(cudaStreamEndCapture(st, &g_base));
+                CUDA_CHECK(cudaGraphInstantiate(&ge_base, g_base, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge_base, st));
+            } else if (use_graph && ge_base) {
+                CUDA_CHECK(cudaGraphLaunch(ge_base, st));
+            } else {
+                run_b();
+            }
+            int32_t nxt = 0;
+            CUDA_CHECK(cudaMemcpyAsync(&nxt, d_top1, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            base_toks.push_back(nxt);
+        }
+        double base_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_b0).count();
+        if (ge_base) cudaGraphExecDestroy(ge_base);
+        if (g_base) cudaGraphDestroy(g_base);
+
+        if (has_detok) {
+            std::string decoded = detok.decode(base_toks, false, true);
+            printf("  [%s] Base output (%d tok): %.240s%s\n",
+                   label, (int)base_toks.size(), decoded.c_str(), decoded.size() > 240 ? "..." : "");
+        }
+
+        if (!model.mtp_weights.loaded || block_size <= 1) {
+            double base_tps = (n_gen - 1) / std::max(1e-6, base_sec);
+            printf("  [%s] Base q=1: %.1f tok/s (%.2f ms/tok) [MTP skipped]\n", label, base_tps, 1000.0 / base_tps);
+            return;
+        }
+
+        // --- B) Built-in MTP Speculative Decode ---
+        model.reset_state_slot(0, st);
+        for (int off = 0; off < P; off += 2048) {
+            int ch = std::min(2048, P - off);
+            std::vector<int32_t> hp(ch);
+            for (int i = 0; i < ch; ++i) hp[i] = off + i;
+            int32_t h_cu[2] = {0, ch}, h_kv = off + ch, h_last = ch - 1;
+            bool is_last = (off + ch == P);
+            CUDA_CHECK(cudaMemcpyAsync(d_tok, prompt.data() + off, ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_pos, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, hp.data(), ch * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_cu, h_cu, 8, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &h_kv, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_last_idx, &h_last, 4, cudaMemcpyHostToDevice, st));
+            model.forward_prefill(
+                d_tok, d_pos, d_slots, d_bt, d_cu, d_kvlen, d_sslots,
+                1, ch, ch, MAX_BLKS, h_kv,
+                is_last ? d_last_idx : nullptr,
+                is_last ? model.ws.logits : nullptr,
+                st);
+            int kv_T = is_last ? (ch - 1) : ch;
+            if (kv_T > 0) {
+                CUDA_CHECK(cudaMemcpyAsync(d_next_tok, prompt.data() + off + 1, kv_T * 4, cudaMemcpyHostToDevice, st));
+            }
+            model.mtp_materialize_prefill(d_next_tok, model.ws.final_h, d_pos, d_slots, 0, ch, kv_T, st);
+        }
+        launch_argmax(model.ws.logits, d_top1, 1, VOCAB, st);
+        int32_t m_anchor = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&m_anchor, d_top1, 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaStreamSynchronize(st));
+
+        std::vector<int32_t> mtp_toks = {m_anchor};
+        int cur_len = P;
+        int steps = 0, total_committed = 0;
+        cudaGraph_t g_spec = nullptr; cudaGraphExec_t ge_spec = nullptr;
+        auto t_m0 = std::chrono::steady_clock::now();
+        while ((int)mtp_toks.size() < n_gen) {
+            int32_t h_sl[16];
+            for (int k = 0; k < block_size; ++k) h_sl[k] = cur_len + k;
+            int32_t kv_after = cur_len + block_size;
+            CUDA_CHECK(cudaMemcpyAsync(d_anchor, &m_anchor, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_prefix_len, &cur_len, 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_pos, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_slots, h_sl, block_size * 4, cudaMemcpyHostToDevice, st));
+            CUDA_CHECK(cudaMemcpyAsync(d_kvlen, &kv_after, 4, cudaMemcpyHostToDevice, st));
+
+            auto run_s = [&]() {
+                model.mtp_propose_candidates(
+                    d_anchor, d_prefix_len, d_sslots, d_bt, d_candidates,
+                    1, block_size, MAX_BLKS, seq_hint, st);
+                model.forward_decode(
+                    d_candidates, d_draft_pos, d_slots, d_bt, d_kvlen, d_sslots,
+                    1, block_size, MAX_BLKS, seq_hint, false, model.ws.logits, st);
+                launch_argmax(model.ws.logits, d_top1, block_size, VOCAB, st);
+                launch_dflash_accept_greedy(
+                    d_candidates, d_top1, d_accept, d_commit, d_bonus, d_out_toks, nullptr, 1, block_size, st);
+                model.commit_verify(d_sslots, d_commit, 1, block_size, st);
+                model.mtp_commit_verify(
+                    d_candidates, model.ws.final_h, d_prefix_len, d_commit,
+                    d_sslots, d_bt, 1, block_size, MAX_BLKS, st);
+            };
+            if (use_graph && steps == 1) {
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                run_s();
+                CUDA_CHECK(cudaStreamEndCapture(st, &g_spec));
+                CUDA_CHECK(cudaGraphInstantiate(&ge_spec, g_spec, nullptr, nullptr, 0));
+                CUDA_CHECK(cudaGraphLaunch(ge_spec, st));
+            } else if (use_graph && ge_spec) {
+                CUDA_CHECK(cudaGraphLaunch(ge_spec, st));
+            } else {
+                run_s();
+            }
+
+            int32_t c_len = 0, bonus = 0, out_t[16] = {};
+            CUDA_CHECK(cudaMemcpyAsync(&c_len, d_commit, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(&bonus, d_bonus, 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaMemcpyAsync(out_t, d_out_toks, block_size * 4, cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            for (int k = 0; k < c_len && (int)mtp_toks.size() < n_gen; ++k) mtp_toks.push_back(out_t[k]);
+            cur_len += c_len;
+            m_anchor = bonus;
+            total_committed += c_len;
+            ++steps;
+        }
+        double mtp_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_m0).count();
+        if (ge_spec) cudaGraphExecDestroy(ge_spec);
+        if (g_spec) cudaGraphDestroy(g_spec);
+
+        int mismatches = 0;
+        for (int i = 0; i < n_gen; ++i) {
+            if (base_toks[i] != mtp_toks[i]) {
+                if (mismatches < 5) {
+                    printf("  [MISMATCH] idx=%d: base=%d vs mtp=%d\n", i, base_toks[i], mtp_toks[i]);
+                }
+                ++mismatches;
+            }
+        }
+        double base_tps = (n_gen - 1) / std::max(1e-6, base_sec);
+        double mtp_tps  = total_committed / std::max(1e-6, mtp_sec);
+        double tau = (double)total_committed / std::max(1, steps);
+        printf("  [%s] Parity: %d/%d EXACT | Base q=1: %.1f tok/s (%.2f ms/tok) | MTP b=%d: %.1f tok/s (%.2f ms/step, tau=%.2f, %.2fx speedup)\n",
+               label, n_gen - mismatches, n_gen,
+               base_tps, 1000.0 / base_tps,
+               block_size, mtp_tps, 1000.0 * mtp_sec / std::max(1, steps), tau, mtp_tps / base_tps);
+        if (mismatches > 0) all_pass = false;
+    };
+
+    run_parity_suite("1-SHORT", tok_ids, max_new, NemoChonkConfig::DSA_INDEX_TOPK);
+
+    std::vector<int32_t> long_prompt;
+    long_prompt.reserve(2400);
+    while ((int)long_prompt.size() < 2300) {
+        long_prompt.insert(long_prompt.end(), tok_ids.begin(), tok_ids.end());
+    }
+    run_parity_suite("2-LONG-SPARSE", long_prompt, std::min(max_new, 48), 4096);
+
+    cudaFree(d_tok); cudaFree(d_next_tok); cudaFree(d_pos); cudaFree(d_slots); cudaFree(d_bt);
+    cudaFree(d_cu); cudaFree(d_kvlen); cudaFree(d_sslots); cudaFree(d_last_idx);
+    cudaFree(d_anchor); cudaFree(d_prefix_len); cudaFree(d_draft_pos); cudaFree(d_candidates);
+    cudaFree(d_top1); cudaFree(d_accept); cudaFree(d_commit); cudaFree(d_bonus); cudaFree(d_out_toks);
+    model.destroy();
+    return all_pass ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     std::string mode = "stage1";
     std::string model_dir = "./models/Qwen3.8-27B-FP8";
@@ -4660,6 +4961,7 @@ int main(int argc, char** argv) {
         else if (a == "--test-muse-nvfp4-dequant") mode = "test_muse_nvfp4_dequant";
         else if (a == "--test-muse-nvfp4-gemm") mode = "test_muse_nvfp4_gemm";
         else if (a == "--test-muse-nvfp4-loader") mode = "test_muse_nvfp4_loader";
+        else if (a == "--test-nemochonk-mtp") mode = "test_nemochonk_mtp";
         else if (a == "--model-dir" && i + 1 < argc) model_dir = argv[++i];
         else if (a == "--draft-dir" && i + 1 < argc) { draft_dir = argv[++i]; explicit_draft_dir = true; }
         else if (a == "--weight-backend" && i + 1 < argc) weight_backend = argv[++i];
@@ -4709,6 +5011,9 @@ int main(int argc, char** argv) {
             return run_test_muse_nvfp4_gemm(model_dir);
         } else if (mode == "test_muse_nvfp4_loader") {
             return run_test_muse_nvfp4_loader(model_dir);
+        } else if (mode == "test_nemochonk_mtp") {
+            int nc_bs = explicit_bs ? block_size : NemoChonkConfig::MTP_DEFAULT_BLOCK_SIZE;
+            return run_test_nemochonk_mtp(model_dir, nc_bs, max_new, use_graph);
         } else if (mode == "probe_weights") {
             const WeightBackend* b = WeightRegistry::resolve(model_dir, weight_backend);
             printf("[probe] QUALIFIED: %s -> %s (%s)\n", model_dir.c_str(), b->id(), b->description());

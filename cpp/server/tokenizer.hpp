@@ -47,6 +47,12 @@ public:
         std::string_view chat_template_jinja = {},
         std::string* err_out = nullptr);
 
+    // Load Mistral Tekken (`tekken.json`) directly from an in-memory JSON string.
+    bool load_from_tekken_string(
+        std::string_view tekken_json,
+        std::string_view chat_template_jinja = {},
+        std::string* err_out = nullptr);
+
     bool loaded() const;
     bool has_chat_template() const;
     size_t vocab_size() const;

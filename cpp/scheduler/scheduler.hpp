@@ -4,6 +4,7 @@
 #include "model/inkling2_mtp.hpp"
 #include "model/muse_glimmer_model.hpp"
 #include "model/muse_glimmer_vision.hpp"
+#include "model/nemochonk_model.hpp"
 #include "model/qwen35_model.hpp"
 #include "model/qwen4_model.hpp"
 #include "model/qwen4_mtp.hpp"
@@ -204,6 +205,7 @@ enum class ModelFamily {
     INKLING2_LOOP,
     QWEN4_MOE,
     MUSE_GLIMMER,
+    NEMOCHONK,
 };
 
 class Scheduler {
@@ -218,6 +220,7 @@ public:
     Qwen4MTPModel qwen4_mtp;
     MuseGlimmerModel muse_glimmer;
     MuseGlimmerVisionModel muse_vision;
+    NemoChonkModel nemochonk;
     Qwen4VisionModel qwen4_vision;
 
     void init(const EngineConfig& config);
@@ -228,23 +231,27 @@ public:
     bool is_inkling2() const { return model_family_ == ModelFamily::INKLING2_LOOP; }
     bool is_qwen4() const { return model_family_ == ModelFamily::QWEN4_MOE; }
     bool is_muse_glimmer() const { return model_family_ == ModelFamily::MUSE_GLIMMER; }
+    bool is_nemochonk() const { return model_family_ == ModelFamily::NEMOCHONK; }
     bool vision_enabled() const {
         return (is_qwen4() && qwen4_vision.loaded()) ||
                (is_muse_glimmer() && muse_vision.loaded());
     }
     const char* model_family_name() const {
+        if (is_nemochonk()) return "nemochonk";
         if (is_muse_glimmer()) return "muse_glimmer";
         if (is_qwen4()) return "qwen4_moe";
         if (is_inkling2()) return "inkling2_loop";
         return "qwen3_5";
     }
     int active_vocab_size() const {
+        if (is_nemochonk()) return NemoChonkConfig::VOCAB_SIZE;
         if (is_muse_glimmer()) return muse_glimmer.weights.cfg.vocab_size;
         if (is_qwen4()) return Qwen4Config::VOCAB_SIZE;
         if (is_inkling2()) return Inkling2Config::UNPADDED_VOCAB_SIZE;
         return Qwen35Config::VOCAB_SIZE;
     }
     int active_num_kv_blocks() const {
+        if (is_nemochonk()) return nemochonk.pools.num_kv_blocks;
         if (is_muse_glimmer()) return muse_glimmer.pools.num_kv_blocks;
         if (is_qwen4()) return qwen4.pools.num_kv_blocks;
         if (is_inkling2()) return inkling2.pools.num_kv_blocks;
@@ -252,12 +259,14 @@ public:
     }
     int active_kv_block_size() const { return 16; }
     size_t active_target_weight_bytes() const {
+        if (is_nemochonk()) return nemochonk.weights.arena.used();
         if (is_muse_glimmer()) return muse_glimmer.weights.vram_bytes();
         if (is_qwen4()) return qwen4.weights.vram_bytes();
         if (is_inkling2()) return inkling2.weights.arena.used();
         return target.weights.arena.used();
     }
     size_t active_draft_weight_bytes() const {
+        if (is_nemochonk()) return enable_nemochonk_mtp_ ? nemochonk.mtp_weights.arena.used() : 0;
         if (is_muse_glimmer()) return enable_muse_dflash_ ? draft.total_weight_bytes() : 0;
         if (is_qwen4()) {
             return enable_qwen4_dflash_
@@ -293,6 +302,9 @@ public:
         return active_target_weight_bytes() + active_draft_weight_bytes() + active_vision_weight_bytes();
     }
     size_t active_kv_cache_bytes() const {
+        if (is_nemochonk()) {
+            return nemochonk.pools.kv_arena.used() + nemochonk.pools.state_arena.used();
+        }
         if (is_muse_glimmer()) {
             return muse_glimmer.pools.kv_arena.used() + muse_glimmer.pools.state_arena.used() +
                    (enable_muse_dflash_ ? draft.total_kv_bytes() : 0);
@@ -310,6 +322,7 @@ public:
         return target.pools.kv_arena.used();
     }
     std::string weight_backend_id() const {
+        if (is_nemochonk()) return "nemochonk_mxfp4_mxfp8";
         if (is_muse_glimmer()) return muse_glimmer.weights.nvfp4_packed ? "muse_glimmer_nvfp4" : "muse_glimmer_bf16";
         if (is_qwen4()) {
             if (qwen4.weights.is_fitq) {
@@ -321,6 +334,9 @@ public:
         return target.weights.backend ? target.weights.backend->id() : "unknown";
     }
     std::string weight_quant_desc() const {
+        if (is_nemochonk()) {
+            return "Mistral 5 Nano (NemoChonk-95B) MXFP4 512E Latent MoE + MXFP8/BF16 GDP/DSA";
+        }
         if (is_muse_glimmer()) {
             return muse_glimmer.weights.nvfp4_packed
                 ? "Muse-Glimmer-1.5-30B NVFP4 Packed (39 SWA-2048 + 13 Global NoPE, BF16 KV)"
@@ -340,6 +356,7 @@ public:
         return target.weights.backend ? target.weights.backend->description() : "unknown";
     }
     std::string spec_algorithm_name() const {
+        if (is_nemochonk()) return enable_nemochonk_mtp_ ? "NEMOCHONK_MTP" : "NONE";
         if (is_muse_glimmer()) return enable_muse_dflash_ ? "DFLASH" : "NONE";
         if (is_qwen4()) {
             if (enable_qwen4_dflash_) return "DFLASH";
@@ -377,20 +394,25 @@ private:
     bool enable_qwen4_mtp_ = false;
     bool enable_qwen4_dflash_ = false;
     bool enable_muse_dflash_ = false;
+    bool nemochonk_has_mtp_ = false;
+    bool enable_nemochonk_mtp_ = false;
 
     cudaStream_t active_stream() const {
+        if (is_nemochonk()) return nemochonk.ctx.stream;
         if (is_muse_glimmer()) return muse_glimmer.ctx.stream;
         if (is_qwen4()) return qwen4.ctx.stream;
         if (is_inkling2()) return inkling2.ctx.stream;
         return target.ctx.stream;
     }
     __nv_bfloat16* active_logits_buf() const {
+        if (is_nemochonk()) return nemochonk.ws.logits;
         if (is_muse_glimmer()) return muse_glimmer.ws.logits;
         if (is_qwen4()) return qwen4.ws.logits;
         if (is_inkling2()) return inkling2.ws.logits;
         return target.ws.logits;
     }
     bool is_eos_token(int32_t tok) const {
+        if (is_nemochonk()) return tok == NemoChonkConfig::EOS_TOKEN;
         if (is_muse_glimmer()) {
             return tok == muse_glimmer.weights.cfg.eos_token_0 ||
                    tok == muse_glimmer.weights.cfg.eos_token_1;
@@ -400,7 +422,9 @@ private:
         return tok == Qwen35Config::EOS_TOKEN_0 || tok == Qwen35Config::EOS_TOKEN_1;
     }
     void active_reset_state_slot(int slot, cudaStream_t st) {
-        if (is_muse_glimmer()) {
+        if (is_nemochonk()) {
+            nemochonk.reset_state_slot(slot, st);
+        } else if (is_muse_glimmer()) {
             muse_glimmer.reset_state_slot(slot, st);
         } else if (is_qwen4()) {
             qwen4.reset_state_slot(slot, st);
@@ -412,7 +436,9 @@ private:
         }
     }
     void active_copy_state_slot(int dst, int src, cudaStream_t st) {
-        if (is_muse_glimmer()) {
+        if (is_nemochonk()) {
+            nemochonk.copy_state_slot(dst, src, st);
+        } else if (is_muse_glimmer()) {
             muse_glimmer.copy_state_slot(dst, src, st);
             if (enable_muse_dflash_) draft.copy_kv_slot(dst, src, st);
         } else if (is_qwen4()) {
@@ -428,7 +454,9 @@ private:
         }
     }
     void active_copy_kv_block(int dst, int src, cudaStream_t st) {
-        if (is_muse_glimmer()) {
+        if (is_nemochonk()) {
+            nemochonk.copy_kv_block(dst, src, st);
+        } else if (is_muse_glimmer()) {
             muse_glimmer.copy_kv_block(dst, src, st);
         } else if (is_qwen4()) {
             qwen4.copy_kv_block(dst, src, st);

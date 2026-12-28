@@ -1336,7 +1336,14 @@ bool NativeTokenizer::load_from_model_dir(const std::string& model_dir, std::str
                 impl_->is_loaded = true;
                 return true;
             }
-            set_err(err_out, "could not read " + base + "tokenizer.json (or tokenizer-compat/tokenizer.json or tiktoken.model)");
+            // Fallback: Mistral Tekken (`tekken.json`, e.g. Mistral 5 NemoChonk)
+            std::string tek_data;
+            if (read_file_all(base + "tekken.json", tek_data)) {
+                std::string tpl_data;
+                read_file_all(base + "chat_template.jinja", tpl_data);
+                return load_from_tekken_string(tek_data, tpl_data, err_out);
+            }
+            set_err(err_out, "could not read " + base + "tokenizer.json (or tokenizer-compat/tokenizer.json, tiktoken.model, tekken.json)");
             return false;
         }
     }
@@ -1349,6 +1356,245 @@ bool NativeTokenizer::load_from_model_dir(const std::string& model_dir, std::str
         read_file_all(model_dir + sep + "chat_template.jinja", tpl_data);
     }
     return load_from_strings(tok_data, cfg_data, tpl_data, err_out);
+}
+
+bool NativeTokenizer::load_from_tekken_string(
+    std::string_view tekken_json,
+    std::string_view chat_template_jinja,
+    std::string* err_out
+) {
+    impl_->clear();
+
+    nlohmann::json tj;
+    try {
+        tj = nlohmann::json::parse(tekken_json.begin(), tekken_json.end());
+    } catch (const std::exception& e) {
+        set_err(err_out, std::string("tekken.json parse error: ") + e.what());
+        return false;
+    }
+    if (!tj.is_object() || !tj.contains("vocab") || !tj["vocab"].is_array()) {
+        set_err(err_out, "tekken.json missing vocab array");
+        return false;
+    }
+
+    int32_t num_special = 1000;
+    std::string pat =
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]*[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]+|"
+        "[^\\r\\n\\p{L}\\p{N}]?[\\p{Lu}\\p{Lt}\\p{Lm}\\p{Lo}\\p{M}]+[\\p{Ll}\\p{Lm}\\p{Lo}\\p{M}]*|"
+        "\\p{N}{1,3}(?=(?:\\p{N}{3})*(?!\\p{N}))|\\p{N}{1,2}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n/]*|"
+        "\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+    std::string default_effort = "high";
+    if (tj.contains("config") && tj["config"].is_object()) {
+        const auto& cfg = tj["config"];
+        if (cfg.contains("default_num_special_tokens") && cfg["default_num_special_tokens"].is_number_integer()) {
+            num_special = cfg["default_num_special_tokens"].get<int32_t>();
+        }
+        if (cfg.contains("pattern") && cfg["pattern"].is_string()) {
+            pat = cfg["pattern"].get<std::string>();
+        }
+    }
+    if (tj.contains("model_settings_builder") && tj["model_settings_builder"].is_object()) {
+        const auto& msb = tj["model_settings_builder"];
+        if (msb.contains("reasoning_effort") && msb["reasoning_effort"].is_object()) {
+            const auto& re_cfg = msb["reasoning_effort"];
+            if (re_cfg.contains("default") && re_cfg["default"].is_string()) {
+                default_effort = re_cfg["default"].get<std::string>();
+            }
+        }
+    }
+
+    auto b64_val = [](unsigned char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+
+    const auto& vocab_arr = tj["vocab"];
+    impl_->detok.begin_custom_load(vocab_arr.size() + static_cast<size_t>(std::max(0, num_special)));
+    impl_->piece_to_id.reserve(vocab_arr.size() + 1024);
+
+    if (tj.contains("special_tokens") && tj["special_tokens"].is_array()) {
+        for (const auto& sp : tj["special_tokens"]) {
+            if (!sp.is_object() || !sp.contains("rank") || !sp.contains("token_str")) continue;
+            if (!sp["rank"].is_number_integer() || !sp["token_str"].is_string()) continue;
+            int32_t id = sp["rank"].get<int32_t>();
+            std::string s = sp["token_str"].get<std::string>();
+            bool is_ctrl = sp.contains("is_control") && sp["is_control"].is_boolean()
+                ? sp["is_control"].get<bool>() : true;
+            impl_->detok.add_custom_token(id, s, true, is_ctrl);
+            // Match all named special/control tokens directly (skip placeholder <SPECIAL_N>)
+            if (!s.empty() && s.rfind("<SPECIAL_", 0) != 0) {
+                AddedTokenSpec as;
+                as.id = id;
+                as.content = std::move(s);
+                as.special = is_ctrl;
+                impl_->added_specs.push_back(std::move(as));
+            }
+        }
+    }
+
+    std::string decoded;
+    for (const auto& item : vocab_arr) {
+        if (!item.is_object() || !item.contains("rank") || !item.contains("token_bytes")) continue;
+        if (!item["rank"].is_number_integer() || !item["token_bytes"].is_string()) continue;
+        int32_t rank = item["rank"].get<int32_t>();
+        int32_t id = rank + num_special;
+        const std::string& b64 = item["token_bytes"].get_ref<const std::string&>();
+        decoded.clear();
+        decoded.reserve((b64.size() * 3) / 4 + 3);
+        int val = 0, valb = -8;
+        bool ok = true;
+        for (unsigned char c : b64) {
+            if (c == '=') break;
+            int d = b64_val(c);
+            if (d < 0) { ok = false; break; }
+            val = (val << 6) | d;
+            valb += 6;
+            if (valb >= 0) {
+                decoded.push_back(static_cast<char>((val >> valb) & 0xFF));
+                valb -= 8;
+            }
+        }
+        if (!ok) continue;
+        impl_->detok.add_custom_token(id, decoded, false, false);
+        if (decoded.size() == 1) {
+            impl_->byte_to_id[static_cast<unsigned char>(decoded[0])] = id;
+        }
+        impl_->piece_to_id.emplace(decoded, id);
+    }
+
+    for (int b = 0; b < 256; ++b) {
+        if (impl_->byte_to_id[static_cast<size_t>(b)] < 0) {
+            set_err(err_out, "tekken.json missing single-byte entry for byte " + std::to_string(b));
+            return false;
+        }
+    }
+
+    std::string detok_err;
+    if (!impl_->detok.finish_custom_load(&detok_err)) {
+        set_err(err_out, "tekken detokenizer finish failed: " + detok_err);
+        return false;
+    }
+
+    impl_->ignore_merges = true;
+    impl_->tiktoken_mode = true;
+
+    PreTokStep step;
+    step.kind = PreTokStep::Kind::SplitRegex;
+    step.behavior = SplitBehavior::Isolated;
+    step.invert = false;
+    std::string re_err;
+    if (!step.regex.compile(pat, re_err)) {
+        set_err(err_out, "tekken pattern regex compile failed: " + re_err);
+        return false;
+    }
+    impl_->pretokenizers.push_back(std::move(step));
+
+    auto find_added = [&](const std::string& tok) -> int32_t {
+        for (const auto& sp : impl_->added_specs) {
+            if (sp.content == tok) return sp.id;
+        }
+        return -1;
+    };
+    impl_->bos_token = "<s>";
+    impl_->eos_token = "</s>";
+    impl_->bos_id = find_added("<s>");
+    impl_->eos_id = find_added("</s>");
+    impl_->add_bos_token = false;
+    impl_->add_eos_token = false;
+    impl_->raw_added_matcher.build(impl_->added_specs, false);
+    impl_->norm_added_matcher.build(impl_->added_specs, true);
+
+    std::string tpl_src(chat_template_jinja);
+    if (tpl_src.empty() && find_added("[INST]") >= 0 && find_added("[/INST]") >= 0) {
+        const bool has_settings = (find_added("[MODEL_SETTINGS]") >= 0 && find_added("[/MODEL_SETTINGS]") >= 0);
+        const bool has_think = (find_added("[THINK]") >= 0 && find_added("[/THINK]") >= 0);
+        const bool has_img = (find_added("[IMG]") >= 0);
+        tpl_src =
+            "{%- macro render_content(content) -%}"
+            "{%- if content is string -%}{{- content -}}"
+            "{%- elif content is iterable and content is not mapping -%}"
+            "{%- for part in content -%}"
+            "{%- if part is string -%}{{- part -}}"
+            "{%- elif part.get('type') == 'text' -%}{{- part.get('text', '') | default('', true) -}}" +
+            std::string(has_img
+                ? "{%- elif part.get('type') in ('image', 'image_url', 'input_image') -%}{{- '[IMG]' -}}"
+                : "") +
+            "{%- endif -%}{%- endfor -%}"
+            "{%- elif content is not none -%}{{- content | tojson -}}"
+            "{%- endif -%}"
+            "{%- endmacro -%}"
+            "{{- '<s>' -}}"
+            "{%- set ns = namespace(sys='', first_user=true) -%}"
+            "{%- for m in messages -%}"
+            "{%- if m.get('role') in ('system', 'developer') -%}"
+            "{%- set sc = render_content(m.get('content')) -%}"
+            "{%- if sc -%}{%- set ns.sys = (ns.sys + '\\n\\n' + sc) if ns.sys else sc -%}{%- endif -%}"
+            "{%- endif -%}"
+            "{%- endfor -%}"
+            "{%- if ns.sys -%}{{- '[SYSTEM_PROMPT]' + ns.sys + '[/SYSTEM_PROMPT]' -}}{%- endif -%}"
+            "{%- set enable_thinking = enable_thinking | default(none) -%}"
+            "{%- set re_in = reasoning_effort | default(none) -%}"
+            "{%- if enable_thinking is false or re_in in ('off', 'none', 'disabled') -%}"
+            "{%- set effort = '' -%}"
+            "{%- elif re_in is not none -%}"
+            "{%- set effort = re_in -%}"
+            "{%- else -%}"
+            "{%- set effort = '" + default_effort + "' -%}"
+            "{%- endif -%}"
+            "{%- for message in messages -%}"
+            "{%- set role = message.get('role') -%}"
+            "{%- if role in ('system', 'developer') -%}"
+            "{%- elif role == 'user' -%}"
+            "{%- if ns.first_user -%}"
+            "{%- if tools -%}{{- '[AVAILABLE_TOOLS]' + (tools | tojson) + '[/AVAILABLE_TOOLS]' -}}{%- endif -%}" +
+            std::string(has_settings
+                ? "{%- if effort -%}{{- '[MODEL_SETTINGS]{\"reasoning_effort\": \"' + effort + '\"}[/MODEL_SETTINGS]' -}}{%- endif -%}"
+                : "") +
+            "{%- set ns.first_user = false -%}"
+            "{%- endif -%}"
+            "{{- '[INST]' + render_content(message.get('content')) + '[/INST]' -}}"
+            "{%- elif role == 'assistant' -%}" +
+            std::string(has_think
+                ? "{%- set rc = (message.get('reasoning_content') or message.get('reasoning') or '') | trim -%}"
+                  "{%- if rc -%}{{- '[THINK]' + rc + '[/THINK]' -}}{%- endif -%}"
+                : "") +
+            "{%- set body = render_content(message.get('content')) -%}"
+            "{%- if body -%}{{- body -}}{%- endif -%}"
+            "{%- if message.get('tool_calls') -%}"
+            "{%- for tc in message['tool_calls'] -%}"
+            "{%- set fn = tc.get('function', tc) -%}"
+            "{%- set tname = fn.get('name', '') -%}"
+            "{%- set targs = fn.get('arguments', {}) -%}"
+            "{{- '[TOOL_CALLS]' + tname + '[ARGS]' + (targs if targs is string else (targs | tojson)) -}}"
+            "{%- endfor -%}"
+            "{%- endif -%}"
+            "{{- '</s>' -}}"
+            "{%- elif role == 'tool' -%}"
+            "{{- '[TOOL_RESULTS]' + render_content(message.get('content')) + '[/TOOL_RESULTS]' -}}"
+            "{%- endif -%}"
+            "{%- endfor -%}" +
+            std::string(has_think
+                ? "{%- if add_generation_prompt and not effort -%}{{- '[THINK][/THINK]' -}}{%- endif -%}"
+                : "");
+    }
+
+    if (!tpl_src.empty()) {
+        impl_->template_uses_enable_thinking = (tpl_src.find("enable_thinking") != std::string::npos);
+        try {
+            impl_->chat_tpl = std::make_unique<minja::chat_template>(
+                tpl_src, impl_->bos_token, impl_->eos_token);
+        } catch (const std::exception& e) {
+            set_err(err_out, std::string("minja tekken chat_template parse error: ") + e.what());
+            return false;
+        }
+    }
+
+    impl_->is_loaded = true;
+    return true;
 }
 
 bool NativeTokenizer::load_from_strings(
@@ -1617,8 +1863,9 @@ ChatRenderResult NativeTokenizer::render_chat(
     res.token_ids = impl_->encode(res.rendered_text, false);
 
     std::string trimmed = rtrim_ws(res.rendered_text);
-    res.in_think = trimmed.size() >= 7 &&
-                   trimmed.compare(trimmed.size() - 7, 7, "<think>") == 0;
+    res.in_think = (trimmed.size() >= 7 &&
+                    (trimmed.compare(trimmed.size() - 7, 7, "<think>") == 0 ||
+                     trimmed.compare(trimmed.size() - 7, 7, "[THINK]") == 0));
 
     // Detect exact system-prompt (+ tools) prefix boundary for shared-system prefix caching.
     constexpr std::string_view kSysStart = "<|im_start|>system\n";

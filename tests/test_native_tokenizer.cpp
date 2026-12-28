@@ -3,6 +3,8 @@
 
 #include "server/json_lite.hpp"
 #include "server/tokenizer.hpp"
+#include "server/mistral_parser.hpp"
+#include "model/nemochonk_config.hpp"
 
 #include <gtest/gtest.h>
 
@@ -384,6 +386,202 @@ TEST(NativeTokenizerTiktokenTest, LoadsTiktokenModelAndChatFallback) {
     EXPECT_NE(nothink_cr.rendered_text.find("<|im_start|>assistant\n<think></think>"), std::string::npos);
 
     fs::remove_all(dir);
+}
+
+TEST(NativeTokenizerTest, TekkenV15LoadEncodeDecodeAndChatTemplate) {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "amperegen_test_tekken_v15";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    auto b64_encode = [](std::string_view in) -> std::string {
+        static const char* kT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        std::string out;
+        int val = 0, valb = -6;
+        for (unsigned char c : in) {
+            val = (val << 8) + c;
+            valb += 8;
+            while (valb >= 0) {
+                out.push_back(kT[(val >> valb) & 0x3F]);
+                valb -= 6;
+            }
+        }
+        if (valb > -6) out.push_back(kT[((val << 8) >> (valb + 8)) & 0x3F]);
+        while (out.size() % 4) out.push_back('=');
+        return out;
+    };
+
+    // Build synthetic tekken.json (num_special=100, 256 byte tokens + merged pieces + Mistral v15 specials)
+    std::string tk = R"JSON({
+        "config": {
+            "pattern": "[^\\r\\n\\p{L}\\p{N}]?[\\p{L}\\p{M}]+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+|\\s+",
+            "default_num_special_tokens": 100,
+            "version": "v15"
+        },
+        "model_settings_builder": {
+            "reasoning_effort": {"type": "enum", "accepts_none": true, "default": "high", "values": ["low", "high", "max"]}
+        },
+        "special_tokens": [
+            {"rank": 0, "token_str": "<unk>", "is_control": true},
+            {"rank": 1, "token_str": "<s>", "is_control": true},
+            {"rank": 2, "token_str": "</s>", "is_control": true},
+            {"rank": 3, "token_str": "[INST]", "is_control": true},
+            {"rank": 4, "token_str": "[/INST]", "is_control": true},
+            {"rank": 5, "token_str": "[AVAILABLE_TOOLS]", "is_control": true},
+            {"rank": 6, "token_str": "[/AVAILABLE_TOOLS]", "is_control": true},
+            {"rank": 7, "token_str": "[TOOL_RESULTS]", "is_control": true},
+            {"rank": 8, "token_str": "[/TOOL_RESULTS]", "is_control": true},
+            {"rank": 9, "token_str": "[TOOL_CALLS]", "is_control": true},
+            {"rank": 10, "token_str": "[IMG]", "is_control": true},
+            {"rank": 17, "token_str": "[SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 18, "token_str": "[/SYSTEM_PROMPT]", "is_control": true},
+            {"rank": 32, "token_str": "[ARGS]", "is_control": true},
+            {"rank": 34, "token_str": "[THINK]", "is_control": false},
+            {"rank": 35, "token_str": "[/THINK]", "is_control": false},
+            {"rank": 36, "token_str": "[MODEL_SETTINGS]", "is_control": true},
+            {"rank": 37, "token_str": "[/MODEL_SETTINGS]", "is_control": true}
+        ],
+        "vocab": [)JSON";
+    for (int b = 0; b < 256; ++b) {
+        std::string s(1, static_cast<char>(b));
+        if (b > 0) tk += ",";
+        tk += "{\"rank\":" + std::to_string(b) + ",\"token_bytes\":\"" + b64_encode(s) + "\"}";
+    }
+    tk += ",{\"rank\":256,\"token_bytes\":\"" + b64_encode("he") + "\"}";
+    tk += ",{\"rank\":257,\"token_bytes\":\"" + b64_encode("ll") + "\"}";
+    tk += ",{\"rank\":258,\"token_bytes\":\"" + b64_encode("hell") + "\"}";
+    tk += ",{\"rank\":259,\"token_bytes\":\"" + b64_encode("hello") + "\"}";
+    tk += "]}";
+
+    {
+        std::ofstream f(dir / "tekken.json", std::ios::binary);
+        f << tk;
+    }
+
+    // 1) Standalone BpeDetokenizer tekken.json loader
+    BpeDetokenizer detok;
+    std::string derr;
+    ASSERT_TRUE(detok.load_from_model_dir(dir.string(), &derr)) << derr;
+    EXPECT_EQ(detok.decode({1, 3, 359, 4, 2}, true), "hello");
+    EXPECT_EQ(detok.decode({34, 359, 35}, true, true), "[THINK]hello[/THINK]");
+
+    // 2) NativeTokenizer tekken.json encode/decode + Mistral v15 chat template
+    NativeTokenizer tok;
+    std::string err;
+    ASSERT_TRUE(tok.load_from_model_dir(dir.string(), &err)) << err;
+    EXPECT_TRUE(tok.loaded());
+    EXPECT_TRUE(tok.has_chat_template());
+
+    auto ids = tok.encode("<s>[INST]hello[/INST]</s>");
+    ASSERT_EQ(ids.size(), 5u);
+    EXPECT_EQ(ids[0], 1);
+    EXPECT_EQ(ids[1], 3);
+    EXPECT_EQ(ids[2], 359); // rank 259 + num_special 100
+    EXPECT_EQ(ids[3], 4);
+    EXPECT_EQ(ids[4], 2);
+    EXPECT_EQ(tok.decode(ids, true), "hello");
+    EXPECT_EQ(tok.decode(ids, false), "<s>[INST]hello[/INST]</s>");
+
+    Json msgs = Json::parse(R"JSON([
+        {"role":"system","content":"Be concise."},
+        {"role":"user","content":"hello"}
+    ])JSON");
+    Json tools = Json::parse(R"JSON([{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}])JSON");
+    auto cr = tok.render_chat(msgs, &tools, nullptr, true);
+    EXPECT_NE(cr.rendered_text.find("<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT]"), std::string::npos);
+    EXPECT_NE(cr.rendered_text.find("[AVAILABLE_TOOLS]"), std::string::npos);
+    EXPECT_NE(cr.rendered_text.find("[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS]"), std::string::npos);
+    EXPECT_NE(cr.rendered_text.find("[INST]hello[/INST]"), std::string::npos);
+    ASSERT_FALSE(cr.token_ids.empty());
+    EXPECT_EQ(cr.token_ids[0], 1); // <s>
+
+    Json kw_low = Json::parse(R"({"reasoning_effort": "low"})");
+    auto cr_low = tok.render_chat(msgs, nullptr, &kw_low, true);
+    EXPECT_NE(cr_low.rendered_text.find("[MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS]"), std::string::npos);
+
+    Json kw_off = Json::parse(R"({"enable_thinking": false})");
+    auto cr_off = tok.render_chat(msgs, nullptr, &kw_off, true);
+    EXPECT_EQ(cr_off.rendered_text.find("[MODEL_SETTINGS]"), std::string::npos);
+    EXPECT_NE(cr_off.rendered_text.find("[/INST][THINK][/THINK]"), std::string::npos);
+
+    fs::remove_all(dir);
+}
+
+TEST(MistralParserTest, StreamingAndNonStreamingThinkAndToolCalls) {
+    const std::string raw =
+        "[THINK]Let me check the weather.[/THINK]\n"
+        "Calling tool now.[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Tokyo\"}[TOOL_CALLS]get_time[ARGS]{\"tz\":\"JST\"}";
+
+    // Non-streaming
+    auto ns = parse_mistral_non_stream(raw, /*start_in_think=*/false, /*enable_tools=*/true, "call_t_");
+    EXPECT_EQ(ns.reasoning_content, "Let me check the weather.");
+    EXPECT_EQ(ns.content, "Calling tool now.");
+    ASSERT_EQ(ns.tool_calls.size(), 2u);
+    EXPECT_EQ(ns.tool_calls[0].name, "get_weather");
+    EXPECT_EQ(ns.tool_calls[0].arguments, "{\"city\":\"Tokyo\"}");
+    EXPECT_EQ(ns.tool_calls[1].name, "get_time");
+    EXPECT_EQ(ns.tool_calls[1].arguments, "{\"tz\":\"JST\"}");
+
+    // Streaming with 2-char chunks (splits across every structural tag!)
+    MistralStreamParser sp(/*start_in_think=*/false, /*enable_tools=*/true, "call_s_");
+    std::string r_acc, c_acc;
+    std::vector<ToolCallDelta> tds;
+    for (size_t i = 0; i < raw.size(); i += 2) {
+        auto d = sp.feed(std::string_view(raw).substr(i, std::min<size_t>(2, raw.size() - i)));
+        r_acc += d.reasoning_delta;
+        c_acc += d.content_delta;
+        for (auto& td : d.tool_deltas) tds.push_back(std::move(td));
+    }
+    auto tail = sp.finish();
+    r_acc += tail.reasoning_delta;
+    c_acc += tail.content_delta;
+    for (auto& td : tail.tool_deltas) tds.push_back(std::move(td));
+
+    EXPECT_EQ(r_acc, ns.reasoning_content);
+    EXPECT_EQ(c_acc, ns.content);
+    ASSERT_EQ(tds.size(), 2u);
+    EXPECT_EQ(tds[0].name, "get_weather");
+    EXPECT_EQ(tds[1].name, "get_time");
+    EXPECT_TRUE(sp.has_tool_calls());
+
+    // Prompt-opened [THINK] mode
+    auto ns2 = parse_mistral_non_stream("2+2=4[/THINK]\n4", /*start_in_think=*/true, /*enable_tools=*/false, "call_");
+    EXPECT_EQ(ns2.reasoning_content, "2+2=4");
+    EXPECT_EQ(ns2.content, "4");
+}
+
+TEST(NemoChonkConfigTest, HybridLayerPatternMatchesSpec) {
+    auto blocks = parse_nemochonk_pattern(NemoChonkConfig::NANO_95B_PATTERN);
+    ASSERT_EQ(blocks.size(), static_cast<size_t>(NemoChonkConfig::NUM_BLOCKS));
+    int n_gdp = 0, n_dsa = 0, n_moe = 0, n_dense = 0, n_none = 0;
+    for (const auto& b : blocks) {
+        if (b.mixer == NemoChonkMixerType::GDP) ++n_gdp;
+        else ++n_dsa;
+        if (b.ffn == NemoChonkFfnType::MoE) ++n_moe;
+        else if (b.ffn == NemoChonkFfnType::Dense) ++n_dense;
+        else ++n_none;
+    }
+    EXPECT_EQ(n_gdp, NemoChonkConfig::NUM_GDP_LAYERS);
+    EXPECT_EQ(n_dsa, NemoChonkConfig::NUM_DSA_LAYERS);
+    EXPECT_EQ(n_moe, NemoChonkConfig::NUM_MOE_LAYERS);
+    EXPECT_EQ(n_dense, NemoChonkConfig::NUM_DENSE_FFN_LAYERS);
+    EXPECT_EQ(n_none, 8);
+    // Block 0: M- (GDP@0 + Dense@1), Block 2: M (GDP@4 + None), Block 3: *E (DSA@5 + MoE@5), Block 39: M- (GDP@70 + Dense@71)
+    EXPECT_EQ(blocks[0].mixer, NemoChonkMixerType::GDP);
+    EXPECT_EQ(blocks[0].mixer_sublayer_idx, 0);
+    EXPECT_EQ(blocks[0].ffn, NemoChonkFfnType::Dense);
+    EXPECT_EQ(blocks[0].ffn_sublayer_idx, 1);
+    EXPECT_EQ(blocks[2].mixer, NemoChonkMixerType::GDP);
+    EXPECT_EQ(blocks[2].mixer_sublayer_idx, 4);
+    EXPECT_EQ(blocks[2].ffn, NemoChonkFfnType::None);
+    EXPECT_EQ(blocks[3].mixer, NemoChonkMixerType::DSA);
+    EXPECT_EQ(blocks[3].mixer_sublayer_idx, 5);
+    EXPECT_EQ(blocks[3].ffn, NemoChonkFfnType::MoE);
+    EXPECT_EQ(blocks[3].ffn_sublayer_idx, 5);
+    EXPECT_EQ(blocks[39].mixer, NemoChonkMixerType::GDP);
+    EXPECT_EQ(blocks[39].mixer_sublayer_idx, 70);
+    EXPECT_EQ(blocks[39].ffn, NemoChonkFfnType::Dense);
+    EXPECT_EQ(blocks[39].ffn_sublayer_idx, 71);
 }
 
 int run_parity_server(const std::string& model_dir) {
