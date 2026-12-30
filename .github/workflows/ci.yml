@@ -53,6 +53,7 @@ jobs:
           ninja -C build
 
       - name: Verify zero register spills on Muse-Glimmer NVFP4 kernels (sm_80 & sm_120a)
+        shell: bash
         run: |
           set -o pipefail
           nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
