@@ -1794,7 +1794,7 @@ TEST(MuseGlimmerKernelTest, BlackwellFp4QuantizeAndMmaMatchesReference) {
 
         for (int T : ts) {
             // BF16 cuBLAS reference: out[T, N] = x[T, K] @ W[N, K]^T
-            gemm_bf16_nt(ctx.cublas, d_x, d_deq_m16, d_out_ref, T, N, K);
+            launch_bf16_linear(ctx.cublas, d_x, d_deq_m16, d_out_ref, T, N, K, st, false);
             // Layout-2 W4A16 GEMM (runs on all sm_80..sm_121a)
             launch_muse_nvfp4_gemm_m16n8k64_w4a16(d_x, d_pk_m16, d_pk_sc, d_ts2, d_out_w4a16, T, N, K, st);
             CUDA_CHECK(cudaStreamSynchronize(st));
@@ -1850,7 +1850,7 @@ TEST(MuseGlimmerKernelTest, BlackwellFp4QuantizeAndMmaMatchesReference) {
                 CUDA_CHECK(cudaMalloc(&d_qact, h_qact.size() * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMalloc(&d_qref, (size_t)check_rows * N * sizeof(__nv_bfloat16)));
                 CUDA_CHECK(cudaMemcpyAsync(d_qact, h_qact.data(), h_qact.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, st));
-                gemm_bf16_nt(ctx.cublas, d_qact, d_deq_m16, d_qref, check_rows, N, K);
+                launch_bf16_linear(ctx.cublas, d_qact, d_deq_m16, d_qref, check_rows, N, K, st, false);
                 CUDA_CHECK(cudaStreamSynchronize(st));
                 std::vector<__nv_bfloat16> qref((size_t)check_rows * N);
                 CUDA_CHECK(cudaMemcpy(qref.data(), d_qref, qref.size() * 2, cudaMemcpyDeviceToHost));
