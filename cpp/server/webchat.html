@@ -1,0 +1,3000 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>amperegen chat</title>
+<script>
+(function(){try{var t=localStorage.getItem("amperegen_webchat_theme_v1");if(!t){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: light)").matches?"light":"dark";}document.documentElement.setAttribute("data-theme",t);}catch(_){document.documentElement.setAttribute("data-theme","dark");}})();
+</script>
+<style>
+  :root {
+    --bg: #0c0d10;
+    --bg-elev: #111317;
+    --panel: #16181d;
+    --panel-2: #1e2128;
+    --panel-3: #272b34;
+    --code-bg: #111318;
+    --code-text: #e6e9f0;
+    --math-bg: #13151b;
+    --math-text: #f3f5f8;
+    --topbar-bg: rgba(12, 13, 16, 0.88);
+    --line: rgba(255, 255, 255, 0.14);
+    --line-dim: rgba(255, 255, 255, 0.08);
+    --line-strong: rgba(255, 255, 255, 0.18);
+    --text: #f1f3f6;
+    --text-2: #b4bbc7;
+    --muted: #7d8594;
+    --cta-bg: #f3f5f8;
+    --cta-text: #0c0d10;
+    --logo-top: #f2f6fa;
+    --brand-accent: #8df02b;
+    --nv: #76b900;
+    --lime: #8df02b;
+    --emerald: #38d678;
+    --cyan: #94a3b8;
+    --amber: #f59e0b;
+    --red: #fb7185;
+    --scroll-thumb: rgba(255, 255, 255, 0.18);
+    --backdrop: rgba(0, 0, 0, 0.68);
+    --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.55);
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    accent-color: #76b900;
+  }
+
+  :root[data-theme="light"] {
+    --bg: #ffffff;
+    --bg-elev: #f7f8fa;
+    --panel: #f4f5f8;
+    --panel-2: #eceef3;
+    --panel-3: #e3e6ee;
+    --code-bg: #f6f7fa;
+    --code-text: #1b1f27;
+    --math-bg: #f8f9fb;
+    --math-text: #111318;
+    --topbar-bg: rgba(255, 255, 255, 0.90);
+    --line: rgba(17, 19, 24, 0.14);
+    --line-dim: rgba(17, 19, 24, 0.08);
+    --line-strong: rgba(17, 19, 24, 0.18);
+    --text: #111318;
+    --text-2: #3d4350;
+    --muted: #6b7280;
+    --cta-bg: #111318;
+    --cta-text: #ffffff;
+    --logo-top: #14181f;
+    --brand-accent: #559200;
+    --nv: #559200;
+    --lime: #559200;
+    --emerald: #16a34a;
+    --cyan: #475569;
+    --amber: #d97706;
+    --red: #e11d48;
+    --scroll-thumb: rgba(17, 19, 24, 0.18);
+    --backdrop: rgba(15, 23, 42, 0.42);
+    --shadow-lg: 0 20px 56px rgba(15, 23, 42, 0.16);
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    block-size: 100dvb;
+    background: var(--bg);
+    color: var(--text);
+    font: 15.5px/1.68 var(--sans);
+    -webkit-font-smoothing: antialiased;
+    overflow: clip;
+  }
+  ::selection { background: rgba(118, 185, 0, 0.24); color: var(--text); }
+  :focus-visible { outline: 2px solid var(--text-2); outline-offset: 2px; }
+
+  .app {
+    display: grid;
+    grid-template-columns: 272px minmax(0, 1fr);
+    block-size: 100dvb;
+    inline-size: 100%;
+    background: var(--bg);
+  }
+  .app.sidebar-collapsed { grid-template-columns: 0px minmax(0, 1fr); }
+
+  /* ---------- Sidebar ---------- */
+  .sidebar {
+    background: var(--bg-elev);
+    border-inline-end: 1px solid var(--line-dim);
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    min-block-size: 0;
+    overflow: clip;
+    transition: opacity 0.16s ease;
+  }
+  .app.sidebar-collapsed .sidebar { opacity: 0; border-inline-end: 0; pointer-events: none; }
+
+  .sb-top {
+    padding: 13px 12px 10px;
+    border-block-end: 1px solid var(--line-dim);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .brand-row {
+    display: flex;
+    align-items: safe center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    font: 800 15px/1 var(--mono);
+    letter-spacing: 0.03em;
+    color: var(--text);
+    text-decoration: none;
+  }
+  .brand svg { display: block; inline-size: 22px; block-size: 22px; flex: 0 0 auto; }
+  .brand-accent { color: var(--brand-accent); }
+  .ver-pill {
+    font: 600 10px/1 var(--mono);
+    padding: 3px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--line-dim);
+    color: var(--muted);
+    background: var(--panel);
+  }
+
+  .btn-new {
+    appearance: none;
+    cursor: pointer;
+    inline-size: 100%;
+    padding: 9px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    color: var(--text);
+    font: 600 13px/1 var(--sans);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .btn-new:hover {
+    border-color: var(--line-strong);
+    background: var(--panel-2);
+  }
+  .kbd {
+    font: 600 10.5px/1 var(--mono);
+    color: var(--muted);
+    padding: 2px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--line-dim);
+    background: var(--bg-elev);
+  }
+
+  .sb-search {
+    inline-size: 100%;
+    padding: 7px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--line-dim);
+    background: var(--panel);
+    color: var(--text);
+    font: 12.5px/1.3 var(--sans);
+  }
+  .sb-search::placeholder { color: var(--muted); }
+  .sb-search:focus { border-color: var(--line-strong); outline: none; }
+
+  .chat-list {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    padding: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+  .chat-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 8px 9px;
+    border-radius: 7px;
+    border: 1px solid transparent;
+    cursor: pointer;
+    min-inline-size: 0;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .chat-item:hover { background: var(--panel); }
+  .chat-item.active {
+    background: var(--panel-2);
+    border-color: var(--line);
+  }
+  .chat-item-meta {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .chat-item-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chat-item-sub {
+    font: 10.5px/1 var(--mono);
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chat-item-acts {
+    display: inline-flex;
+    gap: 2px;
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .chat-item:hover .chat-item-acts,
+  .chat-item.active .chat-item-acts,
+  .chat-item:focus-within .chat-item-acts { opacity: 1; }
+  .icon-btn {
+    appearance: none;
+    cursor: pointer;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    border-radius: 5px;
+    padding: 4px 6px;
+    font: 600 12px/1 var(--mono);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+  }
+  .icon-btn:hover { background: var(--panel-3); color: var(--text); border-color: var(--line-dim); }
+  .icon-btn.danger:hover { color: var(--red); border-color: rgba(251, 113, 133, 0.4); }
+
+  .sb-foot {
+    padding: 10px 12px;
+    border-block-start: 1px solid var(--line-dim);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font: 11px/1.2 var(--mono);
+    color: var(--muted);
+  }
+  .sb-foot-btns { display: inline-flex; gap: 6px; }
+
+  /* ---------- Main Pane ---------- */
+  .main {
+    display: flex;
+    flex-direction: column;
+    min-inline-size: 0;
+    min-block-size: 0;
+    position: relative;
+  }
+
+  .topbar {
+    background: var(--topbar-bg);
+    border-block-end: 1px solid var(--line-dim);
+    padding: 9px 16px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: safe center;
+    gap: 8px 10px;
+    flex: 0 0 auto;
+  }
+  .tb-btn {
+    appearance: none;
+    cursor: pointer;
+    background: transparent;
+    border: 1px solid var(--line-dim);
+    color: var(--text-2);
+    border-radius: 8px;
+    padding: 6px 10px;
+    font: 600 12px/1 var(--sans);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background 0.12s, border-color 0.12s, color 0.12s;
+  }
+  .tb-btn:hover { background: var(--panel); border-color: var(--line-strong); color: var(--text); }
+  .tb-btn.hud-link {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    border-color: var(--line);
+    color: var(--text);
+    background: var(--panel);
+  }
+  .tb-btn.hud-link:hover { background: var(--panel-2); border-color: var(--line-strong); }
+
+  .model-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-inline-size: 0;
+    padding: 5px 10px;
+    border-radius: 8px;
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    font: 12px/1 var(--mono);
+  }
+  .dot {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    background: var(--emerald);
+    flex: 0 0 auto;
+  }
+  .dot.down { background: var(--red); }
+  .model-name {
+    color: var(--text);
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-inline-size: 32ch;
+  }
+  .spec-chip {
+    font: 600 10px/1 var(--mono);
+    padding: 2px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--line-dim);
+    color: var(--text-2);
+    background: var(--panel-2);
+  }
+  .gpu-chip {
+    font: 500 11.5px/1 var(--mono);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .tb-right {
+    margin-inline-start: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  /* ---------- Messages Stream ---------- */
+  .messages {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    overscroll-behavior: contain;
+    padding: 26px 20px 32px;
+    scrollbar-color: var(--scroll-thumb) transparent;
+  }
+  .thread {
+    max-inline-size: 780px;
+    margin-inline: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  /* Welcome empty state */
+  .welcome {
+    max-inline-size: 720px;
+    margin: 7dvb auto 0;
+    text-align: center;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+  }
+  .welcome-mark { inline-size: 52px; block-size: 52px; }
+  .welcome h1 {
+    margin: 0;
+    font: 700 clamp(22px, 3vw, 29px)/1.2 var(--sans);
+    letter-spacing: -0.025em;
+    color: var(--text);
+  }
+  .welcome h1 span { color: var(--text-2); font-weight: 500; }
+  .welcome p {
+    margin: 0;
+    color: var(--muted);
+    font-size: 14px;
+    max-inline-size: 56ch;
+  }
+  .cap-row {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 7px;
+  }
+  .cap-pill {
+    font: 500 11.5px/1 var(--mono);
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--line-dim);
+    background: var(--panel);
+    color: var(--text-2);
+  }
+  .cap-pill.hi { border-color: var(--line); color: var(--text); }
+  .starter-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+    inline-size: 100%;
+    margin-block-start: 10px;
+    text-align: start;
+  }
+  @media (max-width: 640px) { .starter-grid { grid-template-columns: 1fr; } }
+  .starter-card {
+    appearance: none;
+    cursor: pointer;
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    border-radius: 12px;
+    padding: 14px 15px;
+    color: var(--text);
+    text-align: start;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    transition: border-color 0.14s, background 0.14s;
+  }
+  .starter-card:hover { border-color: var(--line-strong); background: var(--panel-2); }
+  .starter-k { font: 600 11px/1 var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .starter-t { font-size: 13.5px; color: var(--text); line-height: 1.45; }
+
+  /* Message cards: calm borderless assistant prose, soft pill user bubble */
+  .msg {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-inline-size: 0;
+  }
+  .msg.user { align-items: flex-end; }
+  .msg.assistant { align-items: flex-start; }
+
+  .msg-bubble {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+    word-wrap: break-word;
+    overflow-wrap: anywhere;
+  }
+  .msg.user .msg-bubble {
+    max-inline-size: min(82%, 640px);
+    border-radius: 18px;
+    padding: 11px 16px;
+    background: var(--panel-2);
+    border: 1px solid var(--line-dim);
+  }
+  .msg.assistant .msg-bubble {
+    inline-size: 100%;
+    padding: 2px 2px;
+    background: transparent;
+    border: 0;
+  }
+  .msg.assistant.error .msg-bubble {
+    border-radius: 12px;
+    padding: 12px 15px;
+    border: 1px solid rgba(251, 113, 133, 0.45);
+    background: rgba(251, 113, 133, 0.08);
+    color: var(--red);
+  }
+
+  .msg-imgs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-block-end: 8px;
+  }
+  .msg-imgs img {
+    display: block;
+    max-inline-size: 220px;
+    max-block-size: 180px;
+    border-radius: 10px;
+    border: 1px solid var(--line);
+    object-fit: cover;
+  }
+
+  /* Collapsible Thinking Drawer */
+  .think-box {
+    margin-block-end: 14px;
+    border: 1px solid var(--line-dim);
+    border-radius: 10px;
+    background: var(--panel);
+    overflow: clip;
+  }
+  .think-box summary {
+    cursor: pointer;
+    padding: 8px 12px;
+    font: 500 12px/1.2 var(--sans);
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    list-style: none;
+    user-select: none;
+  }
+  .think-box summary:hover { color: var(--text-2); }
+  .think-box summary::-webkit-details-marker { display: none; }
+  .think-box summary::before {
+    content: "▸";
+    color: var(--muted);
+    transition: transform 0.14s;
+  }
+  .think-box[open] summary::before { transform: rotate(90deg); }
+  .think-body {
+    padding: 10px 13px 12px;
+    border-block-start: 1px solid var(--line-dim);
+    font: 12.8px/1.6 var(--mono);
+    color: var(--text-2);
+    white-space: pre-wrap;
+    max-block-size: 300px;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  /* Markdown typography */
+  .md-body > :first-child { margin-block-start: 0; }
+  .md-body > :last-child { margin-block-end: 0; }
+  .md-body p { margin: 0.65em 0; }
+  .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
+    margin: 1.15em 0 0.45em;
+    line-height: 1.3;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    color: var(--text);
+  }
+  .md-body h1 { font-size: 1.4em; }
+  .md-body h2 { font-size: 1.22em; }
+  .md-body h3 { font-size: 1.08em; }
+  .md-body ul, .md-body ol { margin: 0.55em 0; padding-inline-start: 1.5em; }
+  .md-body li { margin: 0.3em 0; }
+  .md-body blockquote {
+    margin: 0.8em 0;
+    padding: 6px 14px;
+    border-inline-start: 3px solid var(--line-strong);
+    background: var(--panel);
+    color: var(--text-2);
+    border-radius: 0 8px 8px 0;
+  }
+  .md-body hr { border: 0; border-block-start: 1px solid var(--line-dim); margin: 1.2em 0; }
+  .md-body a { color: var(--text); text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--muted); }
+  .md-body a:hover { text-decoration-color: var(--text); }
+  .md-body code.inline-code {
+    font: 0.87em/1.3 var(--mono);
+    background: var(--panel-2);
+    border: 1px solid var(--line-dim);
+    padding: 1px 5px;
+    border-radius: 5px;
+    color: var(--text);
+  }
+  .code-block {
+    margin: 0.9em 0;
+    border: 1px solid var(--line-dim);
+    border-radius: 10px;
+    background: var(--code-bg);
+    overflow: clip;
+  }
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 12px;
+    background: var(--panel);
+    border-block-end: 1px solid var(--line-dim);
+    font: 600 11px/1 var(--mono);
+    color: var(--muted);
+  }
+  .code-copy {
+    appearance: none;
+    cursor: pointer;
+    background: transparent;
+    border: 1px solid var(--line-dim);
+    color: var(--text-2);
+    border-radius: 6px;
+    padding: 3px 8px;
+    font: 600 11px/1 var(--sans);
+  }
+  .code-copy:hover { background: var(--panel-2); border-color: var(--line-strong); color: var(--text); }
+  .code-block pre {
+    margin: 0;
+    padding: 13px 15px;
+    overflow-x: auto;
+    font: 13px/1.55 var(--mono);
+    color: var(--code-text);
+  }
+  .md-table-wrap { overflow-x: auto; margin: 0.85em 0; }
+  .md-table {
+    border-collapse: collapse;
+    inline-size: 100%;
+    font-size: 13.5px;
+  }
+  .md-table th, .md-table td {
+    border: 1px solid var(--line-dim);
+    padding: 7px 11px;
+    text-align: start;
+  }
+  .md-table th { background: var(--panel); color: var(--text); font-weight: 600; }
+
+  /* Native MathML Core rendering (zero CDN) */
+  math {
+    font-family: math, "STIX Two Math", "Cambria Math", "Latin Modern Math", serif;
+    color: var(--math-text);
+  }
+  .math-block {
+    margin: 0.9em 0;
+    padding: 14px 18px;
+    border-radius: 10px;
+    border: 1px solid var(--line-dim);
+    background: var(--math-bg);
+    overflow-x: auto;
+    text-align: center;
+  }
+  .math-block math {
+    font-size: 1.18em;
+    line-height: 1.5;
+  }
+  .md-body math[display="inline"] {
+    font-size: 1.04em;
+    padding-inline: 1px;
+  }
+  .math-boxed {
+    border: 1px solid var(--line-strong);
+    padding: 2px 6px;
+    border-radius: 4px;
+  }
+
+  .user-text { white-space: pre-wrap; }
+
+  /* Message telemetry & actions footer */
+  .msg-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    font: 11px/1.2 var(--mono);
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    padding-inline: 2px;
+  }
+  .stat-pill {
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    color: var(--muted);
+  }
+  .stat-pill.speed { border-color: rgba(118, 185, 0, 0.34); color: var(--brand-accent); font-weight: 700; }
+  .stat-pill.cache { border-color: var(--line); color: var(--text-2); }
+  .stat-pill.warn { border-color: rgba(245, 158, 11, 0.45); color: var(--amber); font-weight: 700; }
+  .msg-acts { display: inline-flex; gap: 4px; }
+  .act-btn {
+    appearance: none;
+    cursor: pointer;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--muted);
+    font: 500 11.5px/1 var(--sans);
+    padding: 4px 7px;
+    border-radius: 6px;
+  }
+  .act-btn:hover { background: var(--panel); border-color: var(--line-dim); color: var(--text); }
+
+  .streaming-cursor {
+    display: inline-block;
+    inline-size: 7px;
+    block-size: 15px;
+    background: var(--text-2);
+    margin-inline-start: 3px;
+    vertical-align: -2px;
+    animation: blink 0.9s steps(2, start) infinite;
+  }
+  @keyframes blink { to { opacity: 0; } }
+
+  /* ---------- Composer ---------- */
+  .composer-wrap {
+    flex: 0 0 auto;
+    padding: 10px 20px 18px;
+    background: var(--bg);
+  }
+  .composer {
+    max-inline-size: 780px;
+    margin-inline: auto;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 18px;
+    padding: 11px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    transition: border-color 0.15s, box-shadow 0.15s;
+  }
+  .composer:focus-within {
+    border-color: var(--line-strong);
+    box-shadow: 0 0 0 3px var(--line-dim);
+  }
+  .composer.dragover {
+    border-color: var(--brand-accent);
+    box-shadow: 0 0 0 3px rgba(118, 185, 0, 0.16);
+  }
+
+  .attach-strip {
+    display: none;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .attach-strip.has-items { display: flex; }
+  .thumb {
+    position: relative;
+    inline-size: 62px;
+    block-size: 62px;
+    border-radius: 7px;
+    border: 1px solid var(--line-strong);
+    overflow: clip;
+    background: var(--bg);
+  }
+  .thumb img { display: block; inline-size: 100%; block-size: 100%; object-fit: cover; }
+  .thumb-rm {
+    position: absolute;
+    inset-block-start: 2px;
+    inset-inline-end: 2px;
+    appearance: none;
+    cursor: pointer;
+    inline-size: 18px;
+    block-size: 18px;
+    border-radius: 50%;
+    border: 0;
+    background: rgba(12, 13, 16, 0.85);
+    color: #fff;
+    font: 700 11px/1 var(--mono);
+  }
+  .thumb-rm:hover { background: var(--red); color: #fff; }
+
+  .prompt-input {
+    inline-size: 100%;
+    min-block-size: 46px;
+    max-block-size: 220px;
+    border: 0;
+    background: transparent;
+    color: var(--text);
+    font: 15px/1.5 var(--sans);
+    resize: vertical;
+    field-sizing: content;
+    padding: 2px 4px;
+  }
+  .prompt-input:focus { outline: none; }
+  .prompt-input::placeholder { color: var(--muted); }
+
+  .comp-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: safe center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-block-start: 6px;
+    border-block-start: 1px solid var(--line-dim);
+  }
+  .comp-left {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .comp-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .seg-ctrl {
+    display: inline-flex;
+    align-items: center;
+    background: var(--bg-elev);
+    border: 1px solid var(--line-dim);
+    border-radius: 7px;
+    padding: 2px;
+    gap: 2px;
+  }
+  .seg-lbl {
+    font: 700 10px/1 var(--mono);
+    color: var(--muted);
+    padding: 0 6px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .seg-btn {
+    appearance: none;
+    cursor: pointer;
+    border: 0;
+    background: transparent;
+    color: var(--text-2);
+    font: 700 11px/1 var(--mono);
+    padding: 5px 8px;
+    border-radius: 5px;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active { background: var(--panel-3); color: var(--text); }
+
+  .btn-send {
+    appearance: none;
+    cursor: pointer;
+    padding: 8px 16px;
+    border-radius: 10px;
+    border: 0;
+    background: var(--cta-bg);
+    color: var(--cta-text);
+    font: 700 13px/1 var(--sans);
+    letter-spacing: 0.01em;
+    transition: opacity 0.12s;
+  }
+  .btn-send:hover { opacity: 0.88; }
+  .btn-send:disabled { opacity: 0.4; cursor: not-allowed; }
+  .btn-stop {
+    appearance: none;
+    cursor: pointer;
+    padding: 8px 16px;
+    border-radius: 10px;
+    border: 1px solid rgba(251, 113, 133, 0.50);
+    background: rgba(251, 113, 133, 0.12);
+    color: var(--red);
+    font: 700 13px/1 var(--sans);
+    display: none;
+  }
+  .btn-stop.active { display: inline-flex; align-items: center; gap: 6px; }
+  .comp-hint { font: 11px/1 var(--mono); color: var(--muted); }
+
+  /* ---------- Native Settings Dialog ---------- */
+  dialog.modal {
+    background: var(--bg-elev);
+    color: var(--text);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 0;
+    inline-size: min(560px, 94dvw);
+    max-block-size: 86dvb;
+    overflow: hidden;
+    box-shadow: var(--shadow-lg);
+  }
+  dialog.modal::backdrop { background: var(--backdrop); backdrop-filter: blur(4px); }
+  .modal-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 13px 16px;
+    border-block-end: 1px solid var(--line-dim);
+    background: var(--panel);
+    font: 700 12.5px/1 var(--mono);
+    color: var(--text);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+  .modal-body {
+    padding: 16px;
+    overflow-y: auto;
+    max-block-size: 66dvb;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+  }
+  @media (max-width: 520px) { .field-row { grid-template-columns: 1fr; } }
+  .field label {
+    font: 700 11px/1 var(--mono);
+    color: var(--text-2);
+    display: flex;
+    justify-content: space-between;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .field input[type="number"],
+  .field textarea {
+    background: var(--bg-elev);
+    border: 1px solid var(--line-dim);
+    border-radius: 7px;
+    color: var(--text);
+    padding: 8px 10px;
+    font: 13px/1.45 var(--mono);
+  }
+  .field textarea { min-block-size: 86px; resize: vertical; font-family: var(--sans); }
+  .field input[type="range"] { inline-size: 100%; }
+  .check-line {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text-2);
+    cursor: pointer;
+  }
+  .modal-foot {
+    padding: 11px 16px;
+    border-block-start: 1px solid var(--line-dim);
+    background: var(--panel-2);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  /* Responsive mobile sidebar overlay */
+  @media (max-width: 860px) {
+    .app { grid-template-columns: minmax(0, 1fr); }
+    .sidebar {
+      position: fixed;
+      inset-block: 0;
+      inset-inline-start: 0;
+      inline-size: min(290px, 84dvw);
+      z-index: 40;
+      box-shadow: 12px 0 40px rgba(0, 0, 0, 0.7);
+      transform: translateX(0);
+      transition: transform 0.18s ease;
+    }
+    .app.sidebar-collapsed .sidebar { transform: translateX(-105%); opacity: 1; }
+    .gpu-chip { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app" id="app">
+  <aside class="sidebar" aria-label="Chat conversations">
+    <div class="sb-top">
+      <div class="brand-row">
+        <a class="brand" href="/" aria-label="amperegen home">
+          <svg viewBox="0 0 360 360" fill="none" aria-hidden="true">
+            <defs>
+              <linearGradient id="agLime" x1="60" y1="140" x2="340" y2="330" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#8DF02B"/>
+                <stop offset="65%" stop-color="#76E02E"/>
+                <stop offset="100%" stop-color="#38D678"/>
+              </linearGradient>
+            </defs>
+            <polygon points="156,32 204,32 220,68 140,68" fill="var(--logo-top)"/>
+            <polygon points="132,84 228,84 244,120 116,120" fill="var(--logo-top)"/>
+            <polygon points="109,136 165,136 149,172 93,172" fill="var(--logo-top)"/>
+            <polygon points="195,136 251,136 267,172 211,172" fill="url(#agLime)"/>
+            <polygon points="85,188 141,188 125,224 69,224" fill="var(--logo-top)"/>
+            <polygon points="219,188 275,188 291,224 235,224" fill="url(#agLime)"/>
+            <polygon points="62,240 298,240 314,276 46,276" fill="url(#agLime)"/>
+            <polygon points="38,292 96,292 80,328 22,328" fill="url(#agLime)"/>
+            <polygon points="264,292 322,292 338,328 280,328" fill="url(#agLime)"/>
+          </svg>
+          <span>ampere<span class="brand-accent">gen</span></span>
+        </a>
+        <span class="ver-pill" id="sb-ver">v0.6.0</span>
+      </div>
+      <button type="button" class="btn-new" id="btn-new-chat">
+        <span>+ New Chat</span>
+        <span class="kbd">⌘K</span>
+      </button>
+      <input type="search" class="sb-search" id="chat-search" placeholder="Filter chats..." aria-label="Filter chats">
+    </div>
+
+    <div class="chat-list" id="chat-list" role="navigation" aria-label="Saved chats"></div>
+
+    <div class="sb-foot">
+      <span id="sb-storage">IndexedDB · local</span>
+      <span class="sb-foot-btns">
+        <button type="button" class="icon-btn" id="btn-export" title="Export chats JSON">EXP</button>
+        <button type="button" class="icon-btn" id="btn-import" title="Import chats JSON">IMP</button>
+        <input type="file" id="import-file" accept="application/json" hidden>
+      </span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <button type="button" class="tb-btn" id="btn-toggle-sb" aria-label="Toggle sidebar">☰</button>
+      <div class="model-badge" title="Active amperegen model">
+        <span class="dot" id="srv-dot"></span>
+        <span class="model-name" id="srv-model">Connecting...</span>
+        <span class="spec-chip" id="srv-spec" style="display:none">DFLASH</span>
+      </div>
+      <span class="gpu-chip" id="srv-gpu"></span>
+      <div class="tb-right">
+        <button type="button" class="tb-btn" id="btn-theme" title="Toggle light / dark theme" aria-label="Toggle theme">☀ Light</button>
+        <button type="button" class="tb-btn" id="btn-params">⚙ Params</button>
+        <a class="tb-btn hud-link" id="link-hud" href="/dashboard">SILICON HUD ↗</a>
+      </div>
+    </header>
+
+    <section class="messages" id="messages" role="log" aria-live="polite" aria-label="Chat messages">
+      <div class="thread" id="thread"></div>
+    </section>
+
+    <div class="composer-wrap">
+      <div class="composer" id="composer">
+        <div class="attach-strip" id="attach-strip"></div>
+        <textarea class="prompt-input" id="prompt-input" rows="2"
+          placeholder="Message amperegen... (Enter to send, Shift+Enter for newline, paste or drop images)"
+          aria-label="Message input"></textarea>
+        <div class="comp-bar">
+          <div class="comp-left">
+            <button type="button" class="tb-btn" id="btn-attach" style="display:none" title="Attach image (Vision)">+ Image</button>
+            <input type="file" id="img-file" accept="image/*" multiple hidden>
+            <div class="seg-ctrl" id="think-ctrl" style="display:none"></div>
+          </div>
+          <div class="comp-right">
+            <span class="comp-hint" id="live-speed"></span>
+            <button type="button" class="btn-stop" id="btn-stop">■ Stop</button>
+            <button type="button" class="btn-send" id="btn-send">Send ↵</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<dialog class="modal" id="params-dialog" aria-labelledby="params-title">
+  <div class="modal-head">
+    <span id="params-title">Generation Parameters</span>
+    <button type="button" class="icon-btn" id="btn-close-params" aria-label="Close">✕</button>
+  </div>
+  <div class="modal-body">
+    <div class="field">
+      <label for="p-sys"><span>System Prompt (this chat)</span></label>
+      <textarea id="p-sys" placeholder="Optional system prompt..."></textarea>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="p-temp"><span>Temperature</span><span id="p-temp-val">0.70</span></label>
+        <input type="range" id="p-temp" min="0" max="2" step="0.05" value="0.7">
+      </div>
+      <div class="field">
+        <label for="p-topp"><span>Top-P</span><span id="p-topp-val">0.95</span></label>
+        <input type="range" id="p-topp" min="0.05" max="1" step="0.05" value="0.95">
+      </div>
+    </div>
+    <div class="field-row">
+      <div class="field">
+        <label for="p-max"><span>Max Output Tokens (blank = Auto)</span></label>
+        <input type="number" id="p-max" min="16" max="131072" step="256" value="16384" placeholder="Auto (32768)">
+      </div>
+      <div class="field">
+        <label for="p-seed"><span>Seed (blank = random)</span></label>
+        <input type="number" id="p-seed" placeholder="random">
+      </div>
+    </div>
+    <label class="check-line">
+      <input type="checkbox" id="p-autocollapse" checked>
+      <span>Auto-collapse thinking block when answer starts streaming</span>
+    </label>
+    <div class="field">
+      <label><span>OpenAI API Endpoint</span></label>
+      <div class="code-block" style="margin:0"><pre id="p-curl" style="font-size:11.5px;white-space:pre-wrap"></pre></div>
+    </div>
+  </div>
+  <div class="modal-foot">
+    <button type="button" class="tb-btn" id="btn-reset-params">Reset Defaults</button>
+    <button type="button" class="btn-send" id="btn-save-params">Done</button>
+  </div>
+</dialog>
+
+<script>
+(function () {
+  "use strict";
+
+  var API_BASE = window.location.pathname.replace(/\/(chat\/?)?$/, "");
+  document.getElementById("link-hud").href = API_BASE + "/dashboard";
+
+  // ---------- IndexedDB Local Persistence (zero server prompt storage) ----------
+  var DB_NAME = "amperegen_webchat_v1";
+  var STORE_CHATS = "conversations";
+  var SETTINGS_KEY = "amperegen_webchat_settings_v1";
+  var dbPromise = null;
+
+  function openDb() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise(function (resolve, reject) {
+      if (!window.indexedDB) { reject(new Error("IndexedDB unavailable")); return; }
+      var req = window.indexedDB.open(DB_NAME, 1);
+      req.onupgradeneeded = function (e) {
+        var db = e.target.result;
+        if (!db.objectStoreNames.contains(STORE_CHATS)) {
+          var os = db.createObjectStore(STORE_CHATS, { keyPath: "id" });
+          os.createIndex("updatedAt", "updatedAt", { unique: false });
+        }
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+    return dbPromise;
+  }
+
+  function dbGetAll() {
+    return openDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(STORE_CHATS, "readonly");
+        var req = tx.objectStore(STORE_CHATS).getAll();
+        req.onsuccess = function () {
+          var arr = req.result || [];
+          arr.sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); });
+          resolve(arr);
+        };
+        req.onerror = function () { reject(req.error); };
+      });
+    }).catch(function () { return []; });
+  }
+
+  function dbPut(chat) {
+    return openDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(STORE_CHATS, "readwrite");
+        tx.objectStore(STORE_CHATS).put(chat);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    }).catch(function () {});
+  }
+
+  function dbDelete(id) {
+    return openDb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(STORE_CHATS, "readwrite");
+        tx.objectStore(STORE_CHATS).delete(id);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    }).catch(function () {});
+  }
+
+  // ---------- App State ----------
+  var DEFAULT_SETTINGS = {
+    v: 2,
+    temperature: 0.7,
+    top_p: 0.95,
+    max_tokens: 16384,
+    seed: "",
+    autoCollapseThink: true,
+    museEffort: "low",
+    thinkMode: "on"
+  };
+
+  function loadSettings() {
+    try {
+      var raw = localStorage.getItem(SETTINGS_KEY);
+      if (!raw) return Object.assign({}, DEFAULT_SETTINGS);
+      var parsed = JSON.parse(raw);
+      if (!parsed.v || parsed.v < 2) {
+        if (parsed.max_tokens === 2048) parsed.max_tokens = DEFAULT_SETTINGS.max_tokens;
+        parsed.v = 2;
+      }
+      return Object.assign({}, DEFAULT_SETTINGS, parsed);
+    } catch (_) {
+      return Object.assign({}, DEFAULT_SETTINGS);
+    }
+  }
+  function saveSettings() {
+    try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch (_) {}
+  }
+
+  var settings = loadSettings();
+  var serverInfo = null;
+  var chats = [];
+  var activeChatId = null;
+  var pendingImages = []; // [{dataUrl, name}]
+  var activeAbort = null;
+  var isGenerating = false;
+
+  function uid() {
+    return "c_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function getActiveChat() {
+    for (var i = 0; i < chats.length; i++) {
+      if (chats[i].id === activeChatId) return chats[i];
+    }
+    return null;
+  }
+
+  function makeNewChat() {
+    var c = {
+      id: uid(),
+      title: "New Chat",
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      systemPrompt: "",
+      messages: []
+    };
+    chats.unshift(c);
+    activeChatId = c.id;
+    pendingImages = [];
+    renderAttachStrip();
+    dbPut(c);
+    renderSidebar();
+    renderThread();
+    document.getElementById("prompt-input").focus();
+    return c;
+  }
+
+  // ---------- Safe Zero-CDN LaTeX -> Native MathML Core Compiler ----------
+  var MATH_NS = "http://www.w3.org/1998/Math/MathML";
+  function mEl(tag, text, attrs) {
+    var el = document.createElementNS(MATH_NS, tag);
+    if (attrs) {
+      for (var k in attrs) {
+        if (Object.prototype.hasOwnProperty.call(attrs, k)) el.setAttribute(k, attrs[k]);
+      }
+    }
+    if (text !== undefined && text !== null) el.textContent = text;
+    return el;
+  }
+
+  var TEX_SYMBOLS = {
+    // Lowercase Greek
+    alpha: "\u03B1", beta: "\u03B2", gamma: "\u03B3", delta: "\u03B4",
+    epsilon: "\u03F5", varepsilon: "\u03B5", zeta: "\u03B6", eta: "\u03B7",
+    theta: "\u03B8", vartheta: "\u03D1", iota: "\u03B9", kappa: "\u03BA",
+    lambda: "\u03BB", mu: "\u03BC", nu: "\u03BD", xi: "\u03BE",
+    omicron: "\u03BF", pi: "\u03C0", varpi: "\u03D6", rho: "\u03C1",
+    varrho: "\u03F1", sigma: "\u03C3", varsigma: "\u03C2", tau: "\u03C4",
+    upsilon: "\u03C5", phi: "\u03D5", varphi: "\u03C6", chi: "\u03C7",
+    psi: "\u03C8", omega: "\u03C9",
+    // Uppercase Greek
+    Gamma: "\u0393", Delta: "\u0394", Theta: "\u0398", Lambda: "\u039B",
+    Xi: "\u039E", Pi: "\u03A0", Sigma: "\u03A3", Upsilon: "\u03A5",
+    Phi: "\u03A6", Psi: "\u03A8", Omega: "\u03A9",
+    // Letters / constants
+    infty: "\u221E", partial: "\u2202", nabla: "\u2207", aleph: "\u2135",
+    hbar: "\u210F", ell: "\u2113", wp: "\u2118", imath: "\u0131", jmath: "\u0237",
+    emptyset: "\u2205", varnothing: "\u2205", top: "\u22A4", bot: "\u22A5",
+    Re: "\u211C", Im: "\u2111", prime: "\u2032", deg: "\u00B0",
+    // Binary operators & relations
+    pm: "\u00B1", mp: "\u2213", times: "\u00D7", div: "\u00F7",
+    cdot: "\u22C5", cdots: "\u22EF", ldots: "\u2026", dots: "\u2026",
+    vdots: "\u22EE", ddots: "\u22F1", ast: "\u2217", star: "\u22C6",
+    circ: "\u2218", bullet: "\u2022", oplus: "\u2295", ominus: "\u2296",
+    otimes: "\u2297", odot: "\u2299", setminus: "\u2216", smallsetminus: "\u2216",
+    cup: "\u222A", cap: "\u2229", sqcup: "\u2294", sqcap: "\u2293",
+    vee: "\u2228", wedge: "\u2227", lor: "\u2228", land: "\u2227",
+    neg: "\u00AC", lnot: "\u00AC", dagger: "\u2020", ddagger: "\u2021",
+    leq: "\u2264", le: "\u2264", geq: "\u2265", ge: "\u2265",
+    neq: "\u2260", ne: "\u2260", approx: "\u2248", equiv: "\u2261",
+    sim: "\u223C", simeq: "\u2243", cong: "\u2245", propto: "\u221D",
+    ll: "\u226A", gg: "\u226B", prec: "\u227A", succ: "\u227B",
+    preceq: "\u2AAF", succeq: "\u2AB0", doteq: "\u2250", triangleq: "\u225C",
+    asymp: "\u224D", mid: "\u2223", nmid: "\u2224", parallel: "\u2225",
+    perp: "\u27C2", in: "\u2208", notin: "\u2209", ni: "\u220B",
+    subset: "\u2282", subseteq: "\u2286", supset: "\u2283", supseteq: "\u2287",
+    nsubseteq: "\u2288", forall: "\u2200", exists: "\u2203", nexists: "\u2204",
+    models: "\u22A8", vdash: "\u22A2", dashv: "\u22A3",
+    therefore: "\u2234", because: "\u2235", angle: "\u2220",
+    triangle: "\u25B3", square: "\u25A1", blacksquare: "\u25A0", diamond: "\u22C4",
+    // Arrows
+    to: "\u2192", rightarrow: "\u2192", leftarrow: "\u2190", gets: "\u2190",
+    leftrightarrow: "\u2194", Rightarrow: "\u21D2", Leftarrow: "\u21D0",
+    Leftrightarrow: "\u21D4", implies: "\u27F9", iff: "\u27FA",
+    longrightarrow: "\u27F6", longleftarrow: "\u27F5", longleftrightarrow: "\u27F7",
+    Longrightarrow: "\u27F9", Longleftarrow: "\u27F8", Longleftrightarrow: "\u27FA",
+    mapsto: "\u21A6", longmapsto: "\u27FC", uparrow: "\u2191", downarrow: "\u2193",
+    updownarrow: "\u2195", nearrow: "\u2197", searrow: "\u2198", swarrow: "\u2199", nwarrow: "\u2196",
+    hookleftarrow: "\u21A9", hookrightarrow: "\u21AA",
+    // Delimiters
+    langle: "\u27E8", rangle: "\u27E9", lfloor: "\u230A", rfloor: "\u230B",
+    lceil: "\u2308", rceil: "\u2309", lbrace: "{", rbrace: "}",
+    vert: "|", Vert: "\u2016", "|": "\u2016", "{": "{", "}": "}",
+    "%": "%", "&": "&", "#": "#", "_": "_", "$": "$", backslash: "\\"
+  };
+
+  var TEX_BIGOPS = {
+    sum: "\u2211", prod: "\u220F", coprod: "\u2210",
+    bigcup: "\u22C3", bigcap: "\u22C2", bigoplus: "\u2A01", bigotimes: "\u2A02",
+    bigsqcup: "\u2A06", bigvee: "\u22C1", bigwedge: "\u22C0", bigodot: "\u2A00",
+    "int": "\u222B", iint: "\u222C", iiint: "\u222D", oint: "\u222E"
+  };
+
+  var TEX_INTEGRALS = { "int": 1, iint: 1, iiint: 1, oint: 1 };
+
+  var TEX_LIMIT_FUNCS = {
+    lim: "lim", limsup: "lim sup", liminf: "lim inf",
+    sup: "sup", inf: "inf", max: "max", min: "min",
+    argmax: "arg max", argmin: "arg min", det: "det", Pr: "Pr", gcd: "gcd"
+  };
+
+  var TEX_FUNCS = {
+    sin: "sin", cos: "cos", tan: "tan", cot: "cot", sec: "sec", csc: "csc",
+    arcsin: "arcsin", arccos: "arccos", arctan: "arctan",
+    sinh: "sinh", cosh: "cosh", tanh: "tanh", coth: "coth",
+    log: "log", ln: "ln", lg: "lg", exp: "exp", dim: "dim", ker: "ker",
+    hom: "hom", deg: "deg", lcm: "lcm", arg: "arg", mod: "mod", bmod: "mod",
+    Tr: "Tr", tr: "tr", rank: "rank", span: "span", diag: "diag",
+    sgn: "sgn", sign: "sign", Var: "Var", Cov: "Cov"
+  };
+
+  var TEX_ACCENTS = {
+    hat: "\u005E", widehat: "\u005E", bar: "\u00AF", overline: "\u00AF",
+    tilde: "\u007E", widetilde: "\u007E", vec: "\u2192", dot: "\u02D9",
+    ddot: "\u00A8", check: "\u02C7", breve: "\u02D8", acute: "\u00B4",
+    grave: "\u0060", overbrace: "\u23DE", overrightarrow: "\u2192"
+  };
+
+  var TEX_UNDER_ACCENTS = {
+    underline: "\u005F", underbrace: "\u23DF"
+  };
+
+  var TEX_SPACES = {
+    ",": "0.167em", ":": "0.222em", ";": "0.278em", "!": "-0.167em",
+    " ": "0.33em", quad: "1em", qquad: "2em", enspace: "0.5em", thinspace: "0.167em"
+  };
+
+  var BLACKBOARD_MAP = {
+    A: "\uD835\uDD38", B: "\uD835\uDD39", C: "\u2102", D: "\uD835\uDD3B",
+    E: "\uD835\uDD3C", F: "\uD835\uDD3D", G: "\uD835\uDD3E", H: "\u210D",
+    I: "\uD835\uDD40", J: "\uD835\uDD41", K: "\uD835\uDD42", L: "\uD835\uDD43",
+    M: "\uD835\uDD44", N: "\u2115", O: "\uD835\uDD46", P: "\u2119",
+    Q: "\u211A", R: "\u211D", S: "\uD835\uDD4A", T: "\uD835\uDD4B",
+    U: "\uD835\uDD4C", V: "\uD835\uDD4D", W: "\uD835\uDD4E", X: "\uD835\uDD4F",
+    Y: "\uD835\uDD50", Z: "\u2124", "1": "\uD835\uDFD9"
+  };
+
+  var CALLIGRAPHIC_MAP = {
+    A: "\uD835\uDC9C", B: "\u212C", C: "\uD835\uDC9E", D: "\uD835\uDC9F",
+    E: "\u2130", F: "\u2131", G: "\uD835\uDCA2", H: "\u210B",
+    I: "\u2110", J: "\uD835\uDCA5", K: "\uD835\uDCA6", L: "\u2112",
+    M: "\u2133", N: "\uD835\uDCA9", O: "\uD835\uDCAA", P: "\uD835\uDCAB",
+    Q: "\uD835\uDCAC", R: "\u211B", S: "\uD835\uDCAE", T: "\uD835\uDCAF",
+    U: "\uD835\uDCB0", V: "\uD835\uDCB1", W: "\uD835\uDCB2", X: "\uD835\uDCB3",
+    Y: "\uD835\uDCB4", Z: "\uD835\uDCB5"
+  };
+
+  var ENV_FENCES = {
+    pmatrix: ["(", ")"], bmatrix: ["[", "]"], Bmatrix: ["{", "}"],
+    vmatrix: ["|", "|"], Vmatrix: ["\u2016", "\u2016"], cases: ["{", ""],
+    dcases: ["{", ""]
+  };
+
+  function mapGlyphs(str, map) {
+    var out = "";
+    for (var i = 0; i < str.length; i++) {
+      var ch = str.charAt(i);
+      out += Object.prototype.hasOwnProperty.call(map, ch) ? map[ch] : ch;
+    }
+    return out;
+  }
+
+  function texToMathML(tex, displayMode) {
+    var s = String(tex || "").trim();
+    var pos = 0, len = s.length;
+
+    function skipWs() {
+      while (pos < len && /\s/.test(s.charAt(pos))) pos++;
+    }
+
+    function readCmd() {
+      pos++; // skip '\'
+      if (pos >= len) return "";
+      var ch = s.charAt(pos);
+      if (/[A-Za-z]/.test(ch)) {
+        var start = pos;
+        while (pos < len && /[A-Za-z]/.test(s.charAt(pos))) pos++;
+        return s.slice(start, pos);
+      }
+      pos++;
+      return ch;
+    }
+
+    function readRawBraceGroup() {
+      skipWs();
+      if (pos < len && s.charAt(pos) === "{") {
+        pos++;
+        var depth = 1, start = pos;
+        while (pos < len && depth > 0) {
+          var ch = s.charAt(pos);
+          if (ch === "\\" && pos + 1 < len) { pos += 2; continue; }
+          if (ch === "{") depth++;
+          else if (ch === "}") depth--;
+          if (depth > 0) pos++;
+        }
+        var res = s.slice(start, pos);
+        if (pos < len && s.charAt(pos) === "}") pos++;
+        return res;
+      }
+      if (pos < len) return s.charAt(pos++);
+      return "";
+    }
+
+    function readOptionalBracket() {
+      skipWs();
+      if (pos >= len || s.charAt(pos) !== "[") return null;
+      pos++;
+      var depth = 1, start = pos;
+      while (pos < len && depth > 0) {
+        var ch = s.charAt(pos);
+        if (ch === "\\" && pos + 1 < len) { pos += 2; continue; }
+        if (ch === "[") depth++;
+        else if (ch === "]") depth--;
+        if (depth > 0) pos++;
+      }
+      var res = s.slice(start, pos);
+      if (pos < len && s.charAt(pos) === "]") pos++;
+      return res;
+    }
+
+    function readDelimiter() {
+      skipWs();
+      if (pos >= len) return "";
+      var ch = s.charAt(pos);
+      if (ch === ".") { pos++; return ""; }
+      if (ch === "\\") {
+        var cmd = readCmd();
+        if (Object.prototype.hasOwnProperty.call(TEX_SYMBOLS, cmd)) return TEX_SYMBOLS[cmd];
+        return cmd;
+      }
+      pos++;
+      return ch;
+    }
+
+    function wrapRow(nodes) {
+      if (nodes.length === 0) return mEl("mrow");
+      if (nodes.length === 1) return nodes[0];
+      var r = mEl("mrow");
+      for (var i = 0; i < nodes.length; i++) r.appendChild(nodes[i]);
+      return r;
+    }
+
+    function parseArg(inDisplay) {
+      skipWs();
+      if (pos >= len) return mEl("mrow");
+      if (s.charAt(pos) === "{") {
+        pos++;
+        var nodes = parseSeq("}", inDisplay);
+        if (pos < len && s.charAt(pos) === "}") pos++;
+        return wrapRow(nodes);
+      }
+      return parseAtom(inDisplay);
+    }
+
+    function parseEnv(envName, inDisplay) {
+      // Skip optional column alignment spec for array, e.g. \begin{array}{ccc}
+      if (envName === "array") {
+        skipWs();
+        if (pos < len && s.charAt(pos) === "{") readRawBraceGroup();
+      }
+      var endTag = "\\end{" + envName + "}";
+      var rows = [];
+      var curRow = [];
+      var curCell = [];
+      var guard = 0;
+      while (pos < len && guard++ < 4000) {
+        skipWs();
+        if (s.slice(pos, pos + endTag.length) === endTag) {
+          pos += endTag.length;
+          break;
+        }
+        if (s.charAt(pos) === "&") {
+          pos++;
+          curRow.push(wrapRow(curCell));
+          curCell = [];
+          continue;
+        }
+        if (s.charAt(pos) === "\\" && pos + 1 < len && s.charAt(pos + 1) === "\\") {
+          pos += 2;
+          readOptionalBracket(); // optional \\[4pt]
+          curRow.push(wrapRow(curCell));
+          rows.push(curRow);
+          curRow = [];
+          curCell = [];
+          continue;
+        }
+        var node = parseScripted(inDisplay);
+        if (node) curCell.push(node);
+        else pos++;
+      }
+      if (curCell.length > 0 || curRow.length > 0) {
+        curRow.push(wrapRow(curCell));
+        rows.push(curRow);
+      }
+      var tbl = mEl("mtable");
+      for (var r = 0; r < rows.length; r++) {
+        var tr = mEl("mtr");
+        for (var c = 0; c < rows[r].length; c++) {
+          var td = mEl("mtd");
+          td.appendChild(rows[r][c]);
+          tr.appendChild(td);
+        }
+        tbl.appendChild(tr);
+      }
+      var fences = ENV_FENCES[envName];
+      if (fences) {
+        var mr = mEl("mrow");
+        if (fences[0]) mr.appendChild(mEl("mo", fences[0], { stretchy: "true" }));
+        mr.appendChild(tbl);
+        if (fences[1]) mr.appendChild(mEl("mo", fences[1], { stretchy: "true" }));
+        return mr;
+      }
+      return tbl;
+    }
+
+    function parseAtom(inDisplay) {
+      skipWs();
+      if (pos >= len) return null;
+      var ch = s.charAt(pos);
+
+      if (ch === "{") {
+        pos++;
+        var inner = parseSeq("}", inDisplay);
+        if (pos < len && s.charAt(pos) === "}") pos++;
+        return wrapRow(inner);
+      }
+
+      if (ch === "\\") {
+        var saved = pos;
+        var cmd = readCmd();
+        if (cmd === "right" || cmd === "end") {
+          pos = saved;
+          return null;
+        }
+        if (cmd === "frac" || cmd === "dfrac" || cmd === "tfrac" || cmd === "cfrac") {
+          var subDisp = cmd === "dfrac" || cmd === "cfrac";
+          var num = parseArg(subDisp);
+          var den = parseArg(subDisp);
+          var f = mEl("mfrac");
+          f.appendChild(num);
+          f.appendChild(den);
+          return f;
+        }
+        if (cmd === "binom" || cmd === "dbinom" || cmd === "tbinom") {
+          var bn = parseArg(false);
+          var bk = parseArg(false);
+          var br = mEl("mrow");
+          br.appendChild(mEl("mo", "(", { stretchy: "true" }));
+          var bf = mEl("mfrac", null, { linethickness: "0" });
+          bf.appendChild(bn);
+          bf.appendChild(bk);
+          br.appendChild(bf);
+          br.appendChild(mEl("mo", ")", { stretchy: "true" }));
+          return br;
+        }
+        if (cmd === "sqrt") {
+          var idxStr = readOptionalBracket();
+          var body = parseArg(inDisplay);
+          if (idxStr !== null) {
+            var rt = mEl("mroot");
+            rt.appendChild(body);
+            rt.appendChild(texToMathML(idxStr, false).firstChild || mEl("mrow"));
+            return rt;
+          }
+          var sq = mEl("msqrt");
+          sq.appendChild(body);
+          return sq;
+        }
+        if (cmd === "left") {
+          var openD = readDelimiter();
+          var innerNodes = parseSeq("\\right", inDisplay);
+          var closeD = "";
+          skipWs();
+          if (s.slice(pos, pos + 6) === "\\right") {
+            pos += 6;
+            closeD = readDelimiter();
+          }
+          var lr = mEl("mrow");
+          if (openD) lr.appendChild(mEl("mo", openD, { stretchy: "true" }));
+          for (var li = 0; li < innerNodes.length; li++) lr.appendChild(innerNodes[li]);
+          if (closeD) lr.appendChild(mEl("mo", closeD, { stretchy: "true" }));
+          return lr;
+        }
+        if (cmd === "begin") {
+          var envName = readRawBraceGroup().trim();
+          return parseEnv(envName, inDisplay);
+        }
+        if (cmd === "text" || cmd === "textrm" || cmd === "mbox" || cmd === "hbox" || cmd === "textbf" || cmd === "textit") {
+          var txt = readRawBraceGroup().replace(/^ +| +$/g, function (m) {
+            return m.replace(/ /g, "\u00A0");
+          });
+          var mt = mEl("mtext", txt);
+          if (cmd === "textbf") mt.setAttribute("style", "font-weight:700");
+          else if (cmd === "textit") mt.setAttribute("style", "font-style:italic");
+          return mt;
+        }
+        if (cmd === "operatorname" || cmd === "mathrm") {
+          var opTxt = readRawBraceGroup();
+          return mEl("mi", opTxt, { mathvariant: "normal" });
+        }
+        if (cmd === "mathbb") {
+          return mEl("mi", mapGlyphs(readRawBraceGroup(), BLACKBOARD_MAP), { mathvariant: "normal" });
+        }
+        if (cmd === "mathcal") {
+          return mEl("mi", mapGlyphs(readRawBraceGroup(), CALLIGRAPHIC_MAP), { mathvariant: "normal" });
+        }
+        if (cmd === "mathbf" || cmd === "boldsymbol" || cmd === "bm") {
+          var bnode = parseArg(inDisplay);
+          var bw = mEl("mrow", null, { style: "font-weight:700" });
+          bw.appendChild(bnode);
+          return bw;
+        }
+        if (cmd === "mathit" || cmd === "mathsf" || cmd === "mathtt" || cmd === "mathfrak") {
+          var fnode = parseArg(inDisplay);
+          var fw = mEl("mrow");
+          if (cmd === "mathtt") fw.setAttribute("style", "font-family:var(--mono)");
+          else if (cmd === "mathsf") fw.setAttribute("style", "font-family:var(--sans)");
+          fw.appendChild(fnode);
+          return fw;
+        }
+        if (cmd === "boxed") {
+          var bx = mEl("mrow", null, { "class": "math-boxed" });
+          bx.appendChild(parseArg(inDisplay));
+          return bx;
+        }
+        if (cmd === "phantom") {
+          var ph = mEl("mphantom");
+          ph.appendChild(parseArg(inDisplay));
+          return ph;
+        }
+        if (cmd === "color") {
+          var col = readRawBraceGroup().trim();
+          var cnode = parseArg(inDisplay);
+          var cw = mEl("mrow");
+          if (/^[#A-Za-z0-9]+$/.test(col)) cw.setAttribute("style", "color:" + col);
+          cw.appendChild(cnode);
+          return cw;
+        }
+        if (cmd === "overset" || cmd === "underset") {
+          var script = parseArg(false);
+          var base = parseArg(inDisplay);
+          var ov = mEl(cmd === "overset" ? "mover" : "munder");
+          ov.appendChild(base);
+          ov.appendChild(script);
+          return ov;
+        }
+        if (cmd === "xrightarrow" || cmd === "xleftarrow") {
+          readOptionalBracket();
+          var lbl = parseArg(false);
+          var ar = mEl("mover");
+          ar.appendChild(mEl("mo", cmd === "xrightarrow" ? "\u2192" : "\u2190", { stretchy: "true" }));
+          ar.appendChild(lbl);
+          return ar;
+        }
+        if (cmd === "pmod") {
+          var pmr = mEl("mrow");
+          pmr.appendChild(mEl("mspace", null, { width: "0.5em" }));
+          pmr.appendChild(mEl("mo", "("));
+          pmr.appendChild(mEl("mi", "mod", { mathvariant: "normal" }));
+          pmr.appendChild(mEl("mspace", null, { width: "0.25em" }));
+          pmr.appendChild(parseArg(false));
+          pmr.appendChild(mEl("mo", ")"));
+          return pmr;
+        }
+        if (cmd === "not") {
+          var nxt = parseAtom(inDisplay);
+          if (nxt && nxt.textContent === "=") return mEl("mo", "\u2260");
+          if (nxt && nxt.textContent === "\u2208") return mEl("mo", "\u2209");
+          if (nxt && nxt.textContent === "\u2261") return mEl("mo", "\u2262");
+          if (nxt && nxt.textContent === "\u2282") return mEl("mo", "\u2284");
+          return nxt || mEl("mo", "\u00AC");
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_ACCENTS, cmd)) {
+          var ab = parseArg(inDisplay);
+          var mv = mEl("mover", null, { accent: "true" });
+          mv.appendChild(ab);
+          mv.appendChild(mEl("mo", TEX_ACCENTS[cmd], { stretchy: cmd.length > 4 ? "true" : "false" }));
+          return mv;
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_UNDER_ACCENTS, cmd)) {
+          var ub = parseArg(inDisplay);
+          var mu = mEl("munder", null, { accentunder: "true" });
+          mu.appendChild(ub);
+          mu.appendChild(mEl("mo", TEX_UNDER_ACCENTS[cmd], { stretchy: "true" }));
+          return mu;
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_BIGOPS, cmd)) {
+          var isInt = !!TEX_INTEGRALS[cmd];
+          var bo = mEl("mo", TEX_BIGOPS[cmd], {
+            largeop: "true",
+            movablelimits: isInt ? "false" : "true"
+          });
+          bo._bigop = !isInt;
+          return bo;
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_LIMIT_FUNCS, cmd)) {
+          var lf = mEl("mo", TEX_LIMIT_FUNCS[cmd], { movablelimits: "true" });
+          lf._bigop = true;
+          return lf;
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_FUNCS, cmd)) {
+          var fnEl = mEl("mi", TEX_FUNCS[cmd], { mathvariant: "normal" });
+          var saveP = pos;
+          skipWs();
+          var nextC = pos < len ? s.charAt(pos) : "";
+          pos = saveP;
+          if (/[A-Za-z0-9]/.test(nextC)) {
+            var fnRow = mEl("mrow");
+            fnRow.appendChild(fnEl);
+            fnRow.appendChild(mEl("mspace", null, { width: "0.167em" }));
+            return fnRow;
+          }
+          return fnEl;
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_SPACES, cmd)) {
+          return mEl("mspace", null, { width: TEX_SPACES[cmd] });
+        }
+        if (cmd === "displaystyle" || cmd === "textstyle" || cmd === "scriptstyle" || cmd === "scriptscriptstyle" || cmd === "limits" || cmd === "nolimits") {
+          return mEl("mrow");
+        }
+        if (/^(big|Big|bigg|Bigg)[lrm]?$/.test(cmd)) {
+          var bd = readDelimiter();
+          return bd ? mEl("mo", bd, { stretchy: "true" }) : mEl("mrow");
+        }
+        if (Object.prototype.hasOwnProperty.call(TEX_SYMBOLS, cmd)) {
+          var sym = TEX_SYMBOLS[cmd];
+          var isLetter = /^[A-Za-z\u0370-\u03FF\u2100-\u214F\u221E\u2202\u2207\u2205]$/.test(sym);
+          return mEl(isLetter ? "mi" : "mo", sym);
+        }
+        return mEl("mi", cmd, { mathvariant: "normal" });
+      }
+
+      // Number
+      if (/[0-9]/.test(ch)) {
+        var ns = pos;
+        while (pos < len && /[0-9.]/.test(s.charAt(pos))) pos++;
+        return mEl("mn", s.slice(ns, pos));
+      }
+
+      // Letter
+      if (/[A-Za-z]/.test(ch)) {
+        pos++;
+        return mEl("mi", ch);
+      }
+
+      // Operator / punctuation (plain delimiters do not stretch; use \left/\right or \big for stretchy)
+      pos++;
+      if (ch === "-") return mEl("mo", "\u2212");
+      if ("()[]|{}".indexOf(ch) >= 0) return mEl("mo", ch, { stretchy: "false" });
+      return mEl("mo", ch);
+    }
+
+    function parseScripted(inDisplay) {
+      var base = parseAtom(inDisplay);
+      if (!base) return null;
+      var sub = null, sup = null;
+      var forceLimits = null;
+      var primes = 0;
+
+      while (pos < len) {
+        skipWs();
+        if (s.slice(pos, pos + 7) === "\\limits") { pos += 7; forceLimits = true; continue; }
+        if (s.slice(pos, pos + 9) === "\\nolimits") { pos += 9; forceLimits = false; continue; }
+        var c = s.charAt(pos);
+        if (c === "'") {
+          while (pos < len && s.charAt(pos) === "'") { primes++; pos++; }
+          continue;
+        }
+        if (c === "_" && !sub) {
+          pos++;
+          sub = parseArg(false);
+          continue;
+        }
+        if (c === "^" && !sup) {
+          pos++;
+          sup = parseArg(false);
+          continue;
+        }
+        break;
+      }
+
+      if (primes > 0) {
+        var pStr = "";
+        for (var pi = 0; pi < primes; pi++) pStr += "\u2032";
+        var pNode = mEl("mo", pStr);
+        if (sup) {
+          var sr = mEl("mrow");
+          sr.appendChild(pNode);
+          sr.appendChild(sup);
+          sup = sr;
+        } else {
+          sup = pNode;
+        }
+      }
+
+      if (!sub && !sup) return base;
+      var useUnderOver = forceLimits === true || (forceLimits !== false && !!base._bigop && inDisplay);
+      var el;
+      if (sub && sup) {
+        el = mEl(useUnderOver ? "munderover" : "msubsup");
+        el.appendChild(base);
+        el.appendChild(sub);
+        el.appendChild(sup);
+      } else if (sub) {
+        el = mEl(useUnderOver ? "munder" : "msub");
+        el.appendChild(base);
+        el.appendChild(sub);
+      } else {
+        el = mEl(useUnderOver ? "mover" : "msup");
+        el.appendChild(base);
+        el.appendChild(sup);
+      }
+      return el;
+    }
+
+    function parseSeq(stopTok, inDisplay) {
+      var nodes = [];
+      var guard = 0;
+      while (pos < len && guard++ < 4000) {
+        skipWs();
+        if (pos >= len) break;
+        if (stopTok === "}" && s.charAt(pos) === "}") break;
+        if (stopTok === "\\right" && s.slice(pos, pos + 6) === "\\right") break;
+        var node = parseScripted(inDisplay);
+        if (!node) break;
+        nodes.push(node);
+      }
+      return nodes;
+    }
+
+    var math = mEl("math", null, { display: displayMode ? "block" : "inline" });
+    var nodes = parseSeq(null, displayMode);
+    for (var i = 0; i < nodes.length; i++) math.appendChild(nodes[i]);
+    return math;
+  }
+
+  function makeMathNode(tex, displayMode) {
+    try {
+      var mathEl = texToMathML(tex, displayMode);
+      if (displayMode) {
+        var box = document.createElement("div");
+        box.className = "math-block";
+        box.appendChild(mathEl);
+        return box;
+      }
+      return mathEl;
+    } catch (_) {
+      var fb = document.createElement(displayMode ? "pre" : "code");
+      fb.className = displayMode ? "math-block" : "inline-code";
+      fb.textContent = tex;
+      return fb;
+    }
+  }
+
+  // ---------- Safe Zero-CDN Markdown DOM Renderer (createElement + textContent only) ----------
+  function appendInline(parent, text, depth) {
+    var d = depth || 0;
+    // Parse inline code, inline math ($$...$$, \(...\), \[...\], $...$), bold, italic, and safe http(s) links
+    var re = /(`[^`]+`|\$\$[^$\n]+?\$\$|\\\((?:(?!\\\))[^\n])+?\\\)|\\\[(?:(?!\\\])[^\n])+?\\\]|(?<![\\\w$])\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$(?![0-9])|\*\*[^*]+\*\*|\*[^*\n]+\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\))/g;
+    var last = 0, m;
+    while ((m = re.exec(text)) !== null) {
+      if (m.index > last) {
+        parent.appendChild(document.createTextNode(text.slice(last, m.index)));
+      }
+      var tok = m[0];
+      if (tok.charAt(0) === "`") {
+        var c = document.createElement("code");
+        c.className = "inline-code";
+        c.textContent = tok.slice(1, -1);
+        parent.appendChild(c);
+      } else if (tok.slice(0, 2) === "$$" && tok.slice(-2) === "$$") {
+        parent.appendChild(makeMathNode(tok.slice(2, -2), false));
+      } else if (tok.slice(0, 2) === "\\(" && tok.slice(-2) === "\\)") {
+        parent.appendChild(makeMathNode(tok.slice(2, -2), false));
+      } else if (tok.slice(0, 2) === "\\[" && tok.slice(-2) === "\\]") {
+        parent.appendChild(makeMathNode(tok.slice(2, -2), true));
+      } else if (tok.charAt(0) === "$" && tok.charAt(tok.length - 1) === "$") {
+        parent.appendChild(makeMathNode(tok.slice(1, -1), false));
+      } else if (tok.slice(0, 2) === "**") {
+        var st = document.createElement("strong");
+        if (d < 3) appendInline(st, tok.slice(2, -2), d + 1);
+        else st.textContent = tok.slice(2, -2);
+        parent.appendChild(st);
+      } else if (tok.charAt(0) === "*") {
+        var em = document.createElement("em");
+        if (d < 3) appendInline(em, tok.slice(1, -1), d + 1);
+        else em.textContent = tok.slice(1, -1);
+        parent.appendChild(em);
+      } else if (m[2] && m[3]) {
+        var a = document.createElement("a");
+        a.href = m[3];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        a.textContent = m[2];
+        parent.appendChild(a);
+      }
+      last = re.lastIndex;
+    }
+    if (last < text.length) {
+      parent.appendChild(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function makeCodeBlock(lang, code) {
+    var wrap = document.createElement("div");
+    wrap.className = "code-block";
+    var head = document.createElement("div");
+    head.className = "code-head";
+    var lbl = document.createElement("span");
+    lbl.textContent = lang || "code";
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "code-copy";
+    btn.textContent = "Copy";
+    btn.addEventListener("click", function () {
+      if (navigator.clipboard) {
+        navigator.clipboard.writeText(code).then(function () {
+          btn.textContent = "Copied!";
+          setTimeout(function () { btn.textContent = "Copy"; }, 1400);
+        });
+      }
+    });
+    head.appendChild(lbl);
+    head.appendChild(btn);
+    var pre = document.createElement("pre");
+    var ce = document.createElement("code");
+    ce.textContent = code;
+    pre.appendChild(ce);
+    wrap.appendChild(head);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
+  function renderMarkdown(container, src) {
+    while (container.firstChild) container.removeChild(container.firstChild);
+    if (!src) return;
+    var lines = src.replace(/\r\n/g, "\n").split("\n");
+    var i = 0, n = lines.length;
+
+    while (i < n) {
+      var line = lines[i];
+
+      // Fenced code block
+      var fm = line.match(/^```([A-Za-z0-9_+#.-]*)\s*$/);
+      if (fm) {
+        var lang = fm[1];
+        var buf = [];
+        i++;
+        while (i < n && !/^```\s*$/.test(lines[i])) {
+          buf.push(lines[i]);
+          i++;
+        }
+        if (i < n) i++;
+        container.appendChild(makeCodeBlock(lang, buf.join("\n")));
+        continue;
+      }
+
+      if (!line.trim()) { i++; continue; }
+
+      // Display math block: $$...$$ (single-line or multi-line) or \[...\]
+      var tline = line.trim();
+      if (tline.slice(0, 2) === "$$") {
+        if (tline.length > 4 && tline.slice(-2) === "$$") {
+          container.appendChild(makeMathNode(tline.slice(2, -2), true));
+          i++;
+          continue;
+        }
+        var mbuf = [];
+        var afterOpen = tline.slice(2).trim();
+        if (afterOpen) mbuf.push(afterOpen);
+        i++;
+        while (i < n) {
+          var ml = lines[i];
+          var endIdx = ml.indexOf("$$");
+          if (endIdx >= 0) {
+            var beforeClose = ml.slice(0, endIdx).trim();
+            if (beforeClose) mbuf.push(beforeClose);
+            i++;
+            break;
+          }
+          mbuf.push(ml);
+          i++;
+        }
+        container.appendChild(makeMathNode(mbuf.join("\n"), true));
+        continue;
+      }
+      if (tline.slice(0, 2) === "\\[") {
+        if (tline.length > 4 && tline.slice(-2) === "\\]") {
+          container.appendChild(makeMathNode(tline.slice(2, -2), true));
+          i++;
+          continue;
+        }
+        var bbuf = [];
+        var afterB = tline.slice(2).trim();
+        if (afterB) bbuf.push(afterB);
+        i++;
+        while (i < n) {
+          var bl = lines[i];
+          var bend = bl.indexOf("\\]");
+          if (bend >= 0) {
+            var bpre = bl.slice(0, bend).trim();
+            if (bpre) bbuf.push(bpre);
+            i++;
+            break;
+          }
+          bbuf.push(bl);
+          i++;
+        }
+        container.appendChild(makeMathNode(bbuf.join("\n"), true));
+        continue;
+      }
+
+      // Horizontal rule
+      if (/^(\*{3,}|-{3,}|_{3,})\s*$/.test(line.trim())) {
+        container.appendChild(document.createElement("hr"));
+        i++;
+        continue;
+      }
+
+      // Headings
+      var hm = line.match(/^(#{1,4})\s+(.+)$/);
+      if (hm) {
+        var h = document.createElement("h" + hm[1].length);
+        appendInline(h, hm[2]);
+        container.appendChild(h);
+        i++;
+        continue;
+      }
+
+      // GFM Table
+      if (line.indexOf("|") >= 0 && i + 1 < n && /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$/.test(lines[i + 1])) {
+        var splitCells = function (row) {
+          var t = row.trim();
+          if (t.charAt(0) === "|") t = t.slice(1);
+          if (t.charAt(t.length - 1) === "|") t = t.slice(0, -1);
+          return t.split("|").map(function (s) { return s.trim(); });
+        };
+        var tw = document.createElement("div");
+        tw.className = "md-table-wrap";
+        var tbl = document.createElement("table");
+        tbl.className = "md-table";
+        var thead = document.createElement("thead");
+        var htr = document.createElement("tr");
+        splitCells(line).forEach(function (cell) {
+          var th = document.createElement("th");
+          appendInline(th, cell);
+          htr.appendChild(th);
+        });
+        thead.appendChild(htr);
+        tbl.appendChild(thead);
+        var tbody = document.createElement("tbody");
+        i += 2;
+        while (i < n && lines[i].trim() && lines[i].indexOf("|") >= 0) {
+          var btr = document.createElement("tr");
+          splitCells(lines[i]).forEach(function (cell) {
+            var td = document.createElement("td");
+            appendInline(td, cell);
+            btr.appendChild(td);
+          });
+          tbody.appendChild(btr);
+          i++;
+        }
+        tbl.appendChild(tbody);
+        tw.appendChild(tbl);
+        container.appendChild(tw);
+        continue;
+      }
+
+      // Blockquote
+      if (line.charAt(0) === ">") {
+        var bq = document.createElement("blockquote");
+        var qlines = [];
+        while (i < n && lines[i].charAt(0) === ">") {
+          qlines.push(lines[i].replace(/^>\s?/, ""));
+          i++;
+        }
+        appendInline(bq, qlines.join("\n"));
+        container.appendChild(bq);
+        continue;
+      }
+
+      // Unordered list
+      if (/^\s*[-*+]\s+/.test(line)) {
+        var ul = document.createElement("ul");
+        while (i < n && /^\s*[-*+]\s+/.test(lines[i])) {
+          var li = document.createElement("li");
+          appendInline(li, lines[i].replace(/^\s*[-*+]\s+/, ""));
+          ul.appendChild(li);
+          i++;
+        }
+        container.appendChild(ul);
+        continue;
+      }
+
+      // Ordered list
+      if (/^\s*\d+\.\s+/.test(line)) {
+        var ol = document.createElement("ol");
+        while (i < n && /^\s*\d+\.\s+/.test(lines[i])) {
+          var oli = document.createElement("li");
+          appendInline(oli, lines[i].replace(/^\s*\d+\.\s+/, ""));
+          ol.appendChild(oli);
+          i++;
+        }
+        container.appendChild(ol);
+        continue;
+      }
+
+      // Paragraph
+      var p = document.createElement("p");
+      var plines = [];
+      while (i < n && lines[i].trim() &&
+             !/^```/.test(lines[i]) &&
+             !/^\s*(\$\$|\\\[)/.test(lines[i]) &&
+             !/^#{1,4}\s/.test(lines[i]) &&
+             !/^\s*[-*+]\s+/.test(lines[i]) &&
+             !/^\s*\d+\.\s+/.test(lines[i]) &&
+             lines[i].charAt(0) !== ">") {
+        plines.push(lines[i]);
+        i++;
+      }
+      for (var k = 0; k < plines.length; k++) {
+        if (k > 0) p.appendChild(document.createElement("br"));
+        appendInline(p, plines[k]);
+      }
+      container.appendChild(p);
+    }
+  }
+
+  // ---------- Model-Aware Controls ----------
+  function renderThinkControl() {
+    var box = document.getElementById("think-ctrl");
+    while (box.firstChild) box.removeChild(box.firstChild);
+    if (!serverInfo) { box.style.display = "none"; return; }
+
+    var fam = serverInfo.model_family || "";
+    var lbl = document.createElement("span");
+    lbl.className = "seg-lbl";
+
+    if (fam === "muse_glimmer") {
+      lbl.textContent = "Effort";
+      box.appendChild(lbl);
+      ["low", "medium", "high", "xhigh"].forEach(function (val) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "seg-btn" + (settings.museEffort === val ? " active" : "");
+        b.textContent = val;
+        b.addEventListener("click", function () {
+          settings.museEffort = val;
+          saveSettings();
+          renderThinkControl();
+        });
+        box.appendChild(b);
+      });
+      box.style.display = "inline-flex";
+    } else {
+      lbl.textContent = "Think";
+      box.appendChild(lbl);
+      [["on", "ON"], ["off", "OFF"]].forEach(function (pair) {
+        var b = document.createElement("button");
+        b.type = "button";
+        b.className = "seg-btn" + (settings.thinkMode === pair[0] ? " active" : "");
+        b.textContent = pair[1];
+        b.addEventListener("click", function () {
+          settings.thinkMode = pair[0];
+          saveSettings();
+          renderThinkControl();
+        });
+        box.appendChild(b);
+      });
+      box.style.display = "inline-flex";
+    }
+  }
+
+  function pollServerInfo() {
+    if (document.visibilityState === "hidden") return;
+    fetch(API_BASE + "/get_server_info", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function (info) {
+        var first = !serverInfo;
+        serverInfo = info;
+        document.getElementById("srv-dot").classList.remove("down");
+        document.getElementById("srv-model").textContent = info.served_model_name || "amperegen";
+        document.getElementById("sb-ver").textContent = "v" + (info.version || "0.6.0");
+
+        var specEl = document.getElementById("srv-spec");
+        if (info.speculative_algorithm && info.speculative_algorithm !== "NONE") {
+          specEl.textContent = info.speculative_algorithm + (info.speculative_num_draft_tokens ? (" b=" + info.speculative_num_draft_tokens) : "");
+          specEl.style.display = "inline-block";
+        } else {
+          specEl.style.display = "none";
+        }
+
+        var parts = [];
+        if (info.gpus && info.gpus[0] && info.gpus[0].name) {
+          parts.push(info.gpus[0].name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", ""));
+        }
+        var tel = info.gpu_telemetry || {};
+        if (isFinite(tel.temp_c)) parts.push(Math.round(tel.temp_c) + "°C");
+        if (isFinite(tel.power_w)) parts.push(Math.round(tel.power_w) + "W");
+        document.getElementById("srv-gpu").textContent = parts.join(" · ");
+
+        document.getElementById("btn-attach").style.display = info.vision ? "inline-flex" : "none";
+        if (first) {
+          renderThinkControl();
+          var c = getActiveChat();
+          if (!c || c.messages.length === 0) renderThread();
+        }
+      })
+      .catch(function () {
+        document.getElementById("srv-dot").classList.add("down");
+        if (!serverInfo) document.getElementById("srv-model").textContent = "Server offline";
+      });
+  }
+
+  // ---------- Sidebar Rendering ----------
+  function renderSidebar() {
+    var list = document.getElementById("chat-list");
+    var q = (document.getElementById("chat-search").value || "").trim().toLowerCase();
+    while (list.firstChild) list.removeChild(list.firstChild);
+
+    var filtered = chats.filter(function (c) {
+      if (!q) return true;
+      return (c.title || "").toLowerCase().indexOf(q) >= 0;
+    });
+
+    if (filtered.length === 0) {
+      var emp = document.createElement("div");
+      emp.style.padding = "18px 10px";
+      emp.style.color = "var(--muted)";
+      emp.style.fontSize = "12px";
+      emp.style.textAlign = "center";
+      emp.textContent = q ? "No matching chats" : "No chats yet";
+      list.appendChild(emp);
+    }
+
+    filtered.forEach(function (c) {
+      var row = document.createElement("div");
+      row.className = "chat-item" + (c.id === activeChatId ? " active" : "");
+      row.tabIndex = 0;
+      row.addEventListener("click", function () {
+        if (isGenerating) return;
+        activeChatId = c.id;
+        renderSidebar();
+        renderThread();
+        if (window.innerWidth <= 860) document.getElementById("app").classList.add("sidebar-collapsed");
+      });
+      row.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); row.click(); }
+      });
+
+      var meta = document.createElement("div");
+      meta.className = "chat-item-meta";
+      var t = document.createElement("div");
+      t.className = "chat-item-title";
+      t.textContent = c.title || "New Chat";
+      var sub = document.createElement("div");
+      sub.className = "chat-item-sub";
+      var msgCount = (c.messages || []).length;
+      sub.textContent = msgCount + (msgCount === 1 ? " msg" : " msgs");
+      meta.appendChild(t);
+      meta.appendChild(sub);
+
+      var acts = document.createElement("div");
+      acts.className = "chat-item-acts";
+
+      var btnRen = document.createElement("button");
+      btnRen.type = "button";
+      btnRen.className = "icon-btn";
+      btnRen.title = "Rename";
+      btnRen.textContent = "✎";
+      btnRen.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var next = window.prompt("Rename chat:", c.title || "");
+        if (next && next.trim()) {
+          c.title = next.trim().slice(0, 80);
+          c.updatedAt = Date.now();
+          dbPut(c);
+          renderSidebar();
+        }
+      });
+
+      var btnDel = document.createElement("button");
+      btnDel.type = "button";
+      btnDel.className = "icon-btn danger";
+      btnDel.title = "Delete";
+      btnDel.textContent = "✕";
+      btnDel.addEventListener("click", function (e) {
+        e.stopPropagation();
+        if (isGenerating && c.id === activeChatId) return;
+        chats = chats.filter(function (x) { return x.id !== c.id; });
+        dbDelete(c.id);
+        if (activeChatId === c.id) {
+          activeChatId = chats.length > 0 ? chats[0].id : null;
+        }
+        renderSidebar();
+        renderThread();
+      });
+
+      acts.appendChild(btnRen);
+      acts.appendChild(btnDel);
+      row.appendChild(meta);
+      row.appendChild(acts);
+      list.appendChild(row);
+    });
+
+    document.getElementById("sb-storage").textContent = "IndexedDB · " + chats.length + (chats.length === 1 ? " chat" : " chats");
+  }
+
+  // ---------- Thread Rendering ----------
+  function scrollToBottom(force) {
+    var box = document.getElementById("messages");
+    var nearBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 160;
+    if (force || nearBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function renderWelcome(thread) {
+    var w = document.createElement("div");
+    w.className = "welcome";
+
+    var svgWrap = document.createElement("div");
+    svgWrap.className = "welcome-mark";
+    var logoClone = document.querySelector(".brand svg").cloneNode(true);
+    logoClone.style.inlineSize = "56px";
+    logoClone.style.blockSize = "56px";
+    svgWrap.appendChild(logoClone);
+    w.appendChild(svgWrap);
+
+    var h1 = document.createElement("h1");
+    h1.appendChild(document.createTextNode("Bare-Metal Local AI · "));
+    var sp = document.createElement("span");
+    sp.textContent = serverInfo ? (serverInfo.served_model_name || "amperegen") : "amperegen";
+    h1.appendChild(sp);
+    w.appendChild(h1);
+
+    var caps = document.createElement("div");
+    caps.className = "cap-row";
+    var capItems = [];
+    if (serverInfo) {
+      if (serverInfo.gpus && serverInfo.gpus[0]) capItems.push([serverInfo.gpus[0].name, true]);
+      if (serverInfo.speculative_algorithm && serverInfo.speculative_algorithm !== "NONE") {
+        capItems.push([serverInfo.speculative_algorithm + " b=" + (serverInfo.speculative_num_draft_tokens || 8), true]);
+      }
+      if (serverInfo.vision) capItems.push(["Vision Enabled", true]);
+      if (serverInfo.context_length) capItems.push([Math.round(serverInfo.context_length / 1024) + "K Context", false]);
+    } else {
+      capItems.push(["Connecting to local engine...", false]);
+    }
+    capItems.forEach(function (ci) {
+      var pill = document.createElement("span");
+      pill.className = "cap-pill" + (ci[1] ? " hi" : "");
+      pill.textContent = ci[0];
+      caps.appendChild(pill);
+    });
+    w.appendChild(caps);
+
+    var starters = [
+      ["Systems / Code", "Write a thread-safe C++20 ring buffer with zero dynamic allocations and benchmark notes."],
+      ["Math / Reasoning", "Find all positive integers n such that n^2 + 20n + 11 is a perfect square, step by step."],
+      ["GPU Architecture", "Explain why INT8/NVFP4 Tensor Core GEMMs become bandwidth-bound at batch size 1 and how speculative decoding fixes it."],
+      [serverInfo && serverInfo.vision ? "Multimodal Vision" : "SQL / Analytics",
+       serverInfo && serverInfo.vision
+         ? "Paste or drop a screenshot/diagram into the box below and ask me to analyze it!"
+         : "Design a SQLite WAL schema and rollup query for tracking monthly LLM token usage with zero write blocking."]
+    ];
+
+    var grid = document.createElement("div");
+    grid.className = "starter-grid";
+    starters.forEach(function (st) {
+      var card = document.createElement("button");
+      card.type = "button";
+      card.className = "starter-card";
+      var k = document.createElement("span");
+      k.className = "starter-k";
+      k.textContent = st[0];
+      var t = document.createElement("span");
+      t.className = "starter-t";
+      t.textContent = st[1];
+      card.appendChild(k);
+      card.appendChild(t);
+      card.addEventListener("click", function () {
+        var inp = document.getElementById("prompt-input");
+        inp.value = st[1];
+        inp.focus();
+        if (st[0] !== "Multimodal Vision") sendMessage();
+      });
+      grid.appendChild(card);
+    });
+    w.appendChild(grid);
+    thread.appendChild(w);
+  }
+
+  function buildMessageNode(msg, idx, isLive) {
+    var el = document.createElement("article");
+    el.className = "msg " + msg.role + (msg.error ? " error" : "");
+    el.dataset.idx = String(idx);
+
+    var bubble = document.createElement("div");
+    bubble.className = "msg-bubble";
+
+    if (msg.images && msg.images.length > 0) {
+      var ig = document.createElement("div");
+      ig.className = "msg-imgs";
+      msg.images.forEach(function (src) {
+        var im = document.createElement("img");
+        im.src = src;
+        im.alt = "Attached image";
+        ig.appendChild(im);
+      });
+      bubble.appendChild(ig);
+    }
+
+    if (msg.role === "user") {
+      var ut = document.createElement("div");
+      ut.className = "user-text";
+      ut.textContent = msg.content || "";
+      bubble.appendChild(ut);
+    } else {
+      if (msg.reasoning) {
+        var det = document.createElement("details");
+        det.className = "think-box";
+        if (isLive && !msg.content) det.open = true;
+        var sum = document.createElement("summary");
+        var durTxt = msg.thinkSec ? (" (" + msg.thinkSec.toFixed(1) + "s)") : "";
+        sum.textContent = (isLive && !msg.content) ? ("Thinking" + durTxt + "...") : ("Thought" + durTxt);
+        var tb = document.createElement("div");
+        tb.className = "think-body";
+        tb.textContent = msg.reasoning;
+        det.appendChild(sum);
+        det.appendChild(tb);
+        bubble.appendChild(det);
+      }
+
+      var md = document.createElement("div");
+      md.className = "md-body";
+      renderMarkdown(md, msg.content || "");
+      if (isLive) {
+        var cur = document.createElement("span");
+        cur.className = "streaming-cursor";
+        md.appendChild(cur);
+      }
+      bubble.appendChild(md);
+    }
+
+    el.appendChild(bubble);
+
+    // Footer telemetry + actions
+    var foot = document.createElement("div");
+    foot.className = "msg-foot";
+    if (msg.role === "assistant" && msg.stats) {
+      var s = msg.stats;
+      if (s.tgTps > 0) {
+        var p1 = document.createElement("span");
+        p1.className = "stat-pill speed";
+        p1.textContent = s.tgTps.toFixed(1) + " tok/s";
+        foot.appendChild(p1);
+      }
+      if (s.ttftMs > 0) {
+        var p2 = document.createElement("span");
+        p2.className = "stat-pill";
+        p2.textContent = "TTFT " + (s.ttftMs < 1000 ? (Math.round(s.ttftMs) + " ms") : ((s.ttftMs / 1000).toFixed(2) + " s"));
+        foot.appendChild(p2);
+      }
+      if (s.outToks > 0) {
+        var p3 = document.createElement("span");
+        p3.className = "stat-pill";
+        p3.textContent = s.outToks + " tok";
+        foot.appendChild(p3);
+      }
+      if (s.cachedToks > 0) {
+        var p4 = document.createElement("span");
+        p4.className = "stat-pill cache";
+        p4.textContent = "cached " + s.cachedToks;
+        foot.appendChild(p4);
+      }
+      if (s.finishReason === "length") {
+        var p5 = document.createElement("span");
+        p5.className = "stat-pill warn";
+        p5.textContent = "hit max_tokens";
+        p5.title = "Output reached Max Output Tokens — raise it in ⚙ Params";
+        foot.appendChild(p5);
+      }
+    }
+
+    if (!isLive) {
+      var acts = document.createElement("div");
+      acts.className = "msg-acts";
+
+      var btnCopy = document.createElement("button");
+      btnCopy.type = "button";
+      btnCopy.className = "act-btn";
+      btnCopy.textContent = "Copy";
+      btnCopy.addEventListener("click", function () {
+        if (navigator.clipboard) {
+          navigator.clipboard.writeText(msg.content || "").then(function () {
+            btnCopy.textContent = "Copied!";
+            setTimeout(function () { btnCopy.textContent = "Copy"; }, 1200);
+          });
+        }
+      });
+      acts.appendChild(btnCopy);
+
+      if (msg.role === "user") {
+        var btnEdit = document.createElement("button");
+        btnEdit.type = "button";
+        btnEdit.className = "act-btn";
+        btnEdit.textContent = "Edit & Resend";
+        btnEdit.addEventListener("click", function () {
+          if (isGenerating) return;
+          var chat = getActiveChat();
+          if (!chat) return;
+          var inp = document.getElementById("prompt-input");
+          inp.value = msg.content || "";
+          pendingImages = (msg.images || []).map(function (u) { return { dataUrl: u, name: "image" }; });
+          renderAttachStrip();
+          chat.messages = chat.messages.slice(0, idx);
+          chat.updatedAt = Date.now();
+          dbPut(chat);
+          renderThread();
+          inp.focus();
+        });
+        acts.appendChild(btnEdit);
+      } else {
+        var btnRegen = document.createElement("button");
+        btnRegen.type = "button";
+        btnRegen.className = "act-btn";
+        btnRegen.textContent = "Regenerate";
+        btnRegen.addEventListener("click", function () {
+          if (isGenerating) return;
+          var chat = getActiveChat();
+          if (!chat) return;
+          chat.messages = chat.messages.slice(0, idx);
+          chat.updatedAt = Date.now();
+          dbPut(chat);
+          renderThread();
+          streamAssistantReply(chat);
+        });
+        acts.appendChild(btnRegen);
+      }
+      foot.appendChild(acts);
+    }
+
+    el.appendChild(foot);
+    return el;
+  }
+
+  function renderThread() {
+    var thread = document.getElementById("thread");
+    while (thread.firstChild) thread.removeChild(thread.firstChild);
+    var chat = getActiveChat();
+    if (!chat || !chat.messages || chat.messages.length === 0) {
+      renderWelcome(thread);
+      return;
+    }
+    for (var i = 0; i < chat.messages.length; i++) {
+      var live = isGenerating && i === chat.messages.length - 1 && chat.messages[i].role === "assistant";
+      thread.appendChild(buildMessageNode(chat.messages[i], i, live));
+    }
+    scrollToBottom(true);
+  }
+
+  // ---------- Image Attachments (Vision) ----------
+  function renderAttachStrip() {
+    var strip = document.getElementById("attach-strip");
+    while (strip.firstChild) strip.removeChild(strip.firstChild);
+    strip.classList.toggle("has-items", pendingImages.length > 0);
+    pendingImages.forEach(function (img, idx) {
+      var t = document.createElement("div");
+      t.className = "thumb";
+      var im = document.createElement("img");
+      im.src = img.dataUrl;
+      im.alt = img.name || "attachment";
+      var rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "thumb-rm";
+      rm.textContent = "×";
+      rm.addEventListener("click", function () {
+        pendingImages.splice(idx, 1);
+        renderAttachStrip();
+      });
+      t.appendChild(im);
+      t.appendChild(rm);
+      strip.appendChild(t);
+    });
+  }
+
+  function addImageFiles(fileList) {
+    if (!fileList || !fileList.length) return;
+    Array.prototype.forEach.call(fileList, function (f) {
+      if (!f.type || f.type.indexOf("image/") !== 0) return;
+      var reader = new FileReader();
+      reader.onload = function () {
+        pendingImages.push({ dataUrl: String(reader.result), name: f.name || "image" });
+        renderAttachStrip();
+      };
+      reader.readAsDataURL(f);
+    });
+  }
+
+  // ---------- Streaming Chat Completion ----------
+  function setGeneratingUI(gen) {
+    isGenerating = gen;
+    document.getElementById("btn-send").style.display = gen ? "none" : "inline-flex";
+    document.getElementById("btn-stop").classList.toggle("active", gen);
+    if (!gen) document.getElementById("live-speed").textContent = "";
+  }
+
+  function buildApiMessages(chat) {
+    var out = [];
+    if (chat.systemPrompt && chat.systemPrompt.trim()) {
+      out.push({ role: "system", content: chat.systemPrompt.trim() });
+    }
+    chat.messages.forEach(function (m) {
+      if (m.role === "user" && m.images && m.images.length > 0) {
+        var parts = [];
+        m.images.forEach(function (u) {
+          parts.push({ type: "image_url", image_url: { url: u } });
+        });
+        if (m.content) parts.push({ type: "text", text: m.content });
+        out.push({ role: "user", content: parts });
+      } else {
+        out.push({ role: m.role, content: m.content || "" });
+      }
+    });
+    return out;
+  }
+
+  function streamAssistantReply(chat) {
+    var payload = {
+      model: (serverInfo && serverInfo.served_model_name) ? serverInfo.served_model_name : "amperegen",
+      messages: buildApiMessages(chat),
+      temperature: settings.temperature,
+      top_p: settings.top_p,
+      stream: true,
+      stream_options: { include_usage: true }
+    };
+    if (settings.max_tokens && isFinite(Number(settings.max_tokens)) && Number(settings.max_tokens) >= 16) {
+      payload.max_tokens = Math.round(Number(settings.max_tokens));
+    }
+    if (settings.seed !== "" && isFinite(Number(settings.seed))) {
+      payload.seed = Math.round(Number(settings.seed));
+    }
+    var fam = (serverInfo && serverInfo.model_family) ? serverInfo.model_family : "";
+    if (fam === "muse_glimmer") {
+      payload.reasoning_effort = settings.museEffort || "low";
+    } else if (settings.thinkMode === "off") {
+      payload.chat_template_kwargs = { enable_thinking: false };
+    }
+
+    var assistantMsg = { role: "assistant", content: "", reasoning: "", thinkSec: 0, stats: null };
+    chat.messages.push(assistantMsg);
+    setGeneratingUI(true);
+    renderThread();
+
+    var thread = document.getElementById("thread");
+    var liveIdx = chat.messages.length - 1;
+    var ctrl = new AbortController();
+    activeAbort = ctrl;
+
+    var tStart = performance.now();
+    var tFirstTok = null;
+    var tThinkStart = null;
+    var approxToks = 0;
+    var usage = null;
+    var finishReason = "";
+    var rafPending = false;
+    var rafId = 0;
+    var liveDone = false;
+
+    function refreshLiveNode() {
+      rafPending = false;
+      rafId = 0;
+      if (liveDone) return;
+      var oldNode = thread.querySelector('article[data-idx="' + liveIdx + '"]');
+      var newNode = buildMessageNode(assistantMsg, liveIdx, true);
+      if (oldNode) {
+        // Preserve manual open/close if answer started & autoCollapse is off
+        var oldDet = oldNode.querySelector("details.think-box");
+        var newDet = newNode.querySelector("details.think-box");
+        if (oldDet && newDet && !settings.autoCollapseThink) newDet.open = oldDet.open;
+        thread.replaceChild(newNode, oldNode);
+      } else {
+        thread.appendChild(newNode);
+      }
+      if (tFirstTok !== null) {
+        var elap = Math.max(0.05, (performance.now() - tFirstTok) / 1000);
+        document.getElementById("live-speed").textContent = (approxToks / elap).toFixed(1) + " tok/s · " + approxToks + " tok";
+      }
+      scrollToBottom(false);
+    }
+
+    function scheduleRender() {
+      if (!rafPending && !liveDone) {
+        rafPending = true;
+        rafId = requestAnimationFrame(refreshLiveNode);
+      }
+    }
+
+    fetch(API_BASE + "/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal
+    }).then(function (resp) {
+      if (!resp.ok) {
+        return resp.text().then(function (txt) {
+          throw new Error("HTTP " + resp.status + ": " + txt.slice(0, 240));
+        });
+      }
+      var reader = resp.body.getReader();
+      var decoder = new TextDecoder();
+      var buf = "";
+
+      function pump() {
+        return reader.read().then(function (res) {
+          if (res.done) return;
+          buf += decoder.decode(res.value, { stream: true });
+          var lines = buf.split("\n");
+          buf = lines.pop();
+          for (var i = 0; i < lines.length; i++) {
+            var ln = lines[i].trim();
+            if (!ln || ln.indexOf("data:") !== 0) continue;
+            var raw = ln.slice(5).trim();
+            if (raw === "[DONE]") continue;
+            var obj;
+            try { obj = JSON.parse(raw); } catch (_) { continue; }
+            if (obj.usage) usage = obj.usage;
+            var ch = obj.choices && obj.choices[0];
+            if (ch && ch.finish_reason) finishReason = ch.finish_reason;
+            if (ch && ch.delta) {
+              var rc = ch.delta.reasoning_content;
+              var ct = ch.delta.content;
+              if (rc) {
+                if (tFirstTok === null) tFirstTok = performance.now();
+                if (tThinkStart === null) tThinkStart = performance.now();
+                assistantMsg.reasoning += rc;
+                assistantMsg.thinkSec = (performance.now() - tThinkStart) / 1000;
+                approxToks += Math.max(1, Math.round(rc.length / 4));
+                scheduleRender();
+              }
+              if (ct) {
+                if (tFirstTok === null) tFirstTok = performance.now();
+                if (tThinkStart !== null && assistantMsg.content === "") {
+                  assistantMsg.thinkSec = (performance.now() - tThinkStart) / 1000;
+                }
+                assistantMsg.content += ct;
+                approxToks += Math.max(1, Math.round(ct.length / 4));
+                scheduleRender();
+              }
+            }
+          }
+          return pump();
+        });
+      }
+      return pump();
+    }).catch(function (err) {
+      if (err && err.name === "AbortError") {
+        if (!assistantMsg.content && !assistantMsg.reasoning) assistantMsg.content = "(Generation stopped)";
+      } else {
+        assistantMsg.error = true;
+        assistantMsg.content = "Error: " + (err ? err.message : "request failed");
+      }
+    }).finally(function () {
+      liveDone = true;
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+      rafPending = false;
+      activeAbort = null;
+      var tEnd = performance.now();
+      var ttftMs = (tFirstTok !== null) ? (tFirstTok - tStart) : 0;
+      var decSec = (tFirstTok !== null) ? Math.max(0.01, (tEnd - tFirstTok) / 1000) : 0;
+      var outToks = (usage && usage.completion_tokens) ? usage.completion_tokens : approxToks;
+      var cachedToks = (usage && usage.prompt_tokens_details && usage.prompt_tokens_details.cached_tokens)
+        ? usage.prompt_tokens_details.cached_tokens : 0;
+      if (outToks > 0 && decSec > 0) {
+        assistantMsg.stats = {
+          tgTps: outToks / decSec,
+          ttftMs: ttftMs,
+          outToks: outToks,
+          cachedToks: cachedToks,
+          finishReason: finishReason
+        };
+      }
+      chat.updatedAt = Date.now();
+      dbPut(chat);
+      setGeneratingUI(false);
+      renderSidebar();
+      renderThread();
+    });
+  }
+
+  function sendMessage() {
+    if (isGenerating) return;
+    var inp = document.getElementById("prompt-input");
+    var text = inp.value.trim();
+    if (!text && pendingImages.length === 0) return;
+
+    var chat = getActiveChat();
+    if (!chat) chat = makeNewChat();
+
+    var imgs = pendingImages.map(function (x) { return x.dataUrl; });
+    if (chat.messages.length === 0) {
+      var autoTitle = (text || "Image query").replace(/\s+/g, " ").slice(0, 48);
+      chat.title = autoTitle;
+    }
+    chat.messages.push({ role: "user", content: text, images: imgs });
+    chat.updatedAt = Date.now();
+    inp.value = "";
+    pendingImages = [];
+    renderAttachStrip();
+    dbPut(chat);
+    renderSidebar();
+    streamAssistantReply(chat);
+  }
+
+  // ---------- Event Bindings ----------
+  document.getElementById("btn-new-chat").addEventListener("click", function () {
+    if (!isGenerating) makeNewChat();
+  });
+  document.getElementById("chat-search").addEventListener("input", renderSidebar);
+  document.getElementById("btn-toggle-sb").addEventListener("click", function () {
+    document.getElementById("app").classList.toggle("sidebar-collapsed");
+  });
+  document.getElementById("btn-send").addEventListener("click", sendMessage);
+  document.getElementById("btn-stop").addEventListener("click", function () {
+    if (activeAbort) activeAbort.abort();
+  });
+
+  var promptEl = document.getElementById("prompt-input");
+  promptEl.addEventListener("keydown", function (e) {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      sendMessage();
+    }
+  });
+  promptEl.addEventListener("paste", function (e) {
+    if (!serverInfo || !serverInfo.vision) return;
+    var items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    var imgs = [];
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].type && items[i].type.indexOf("image/") === 0) {
+        var f = items[i].getAsFile();
+        if (f) imgs.push(f);
+      }
+    }
+    if (imgs.length > 0) addImageFiles(imgs);
+  });
+
+  document.getElementById("btn-attach").addEventListener("click", function () {
+    document.getElementById("img-file").click();
+  });
+  document.getElementById("img-file").addEventListener("change", function (e) {
+    addImageFiles(e.target.files);
+    e.target.value = "";
+  });
+
+  var comp = document.getElementById("composer");
+  comp.addEventListener("dragover", function (e) {
+    if (serverInfo && serverInfo.vision) { e.preventDefault(); comp.classList.add("dragover"); }
+  });
+  comp.addEventListener("dragleave", function () { comp.classList.remove("dragover"); });
+  comp.addEventListener("drop", function (e) {
+    comp.classList.remove("dragover");
+    if (serverInfo && serverInfo.vision && e.dataTransfer && e.dataTransfer.files) {
+      e.preventDefault();
+      addImageFiles(e.dataTransfer.files);
+    }
+  });
+
+  // Global keyboard shortcuts
+  window.addEventListener("keydown", function (e) {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (!isGenerating) makeNewChat();
+    } else if (e.key === "Escape" && isGenerating && activeAbort) {
+      activeAbort.abort();
+    }
+  });
+
+  // Settings dialog
+  var dlg = document.getElementById("params-dialog");
+  function syncParamsDialog() {
+    var chat = getActiveChat();
+    document.getElementById("p-sys").value = (chat && chat.systemPrompt) ? chat.systemPrompt : "";
+    document.getElementById("p-temp").value = settings.temperature;
+    document.getElementById("p-temp-val").textContent = Number(settings.temperature).toFixed(2);
+    document.getElementById("p-topp").value = settings.top_p;
+    document.getElementById("p-topp-val").textContent = Number(settings.top_p).toFixed(2);
+    document.getElementById("p-max").value = settings.max_tokens;
+    document.getElementById("p-seed").value = settings.seed;
+    document.getElementById("p-autocollapse").checked = !!settings.autoCollapseThink;
+    var mdl = (serverInfo && serverInfo.served_model_name) ? serverInfo.served_model_name : "amperegen";
+    var url = window.location.origin + API_BASE + "/v1/chat/completions";
+    document.getElementById("p-curl").textContent =
+      'curl ' + url + ' \\\n  -H "Content-Type: application/json" \\\n  -d \'{"model":"' + mdl + '","messages":[{"role":"user","content":"Hello!"}],"stream":true}\'';
+  }
+  document.getElementById("btn-params").addEventListener("click", function () {
+    syncParamsDialog();
+    dlg.showModal();
+  });
+  document.getElementById("p-temp").addEventListener("input", function (e) {
+    document.getElementById("p-temp-val").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("p-topp").addEventListener("input", function (e) {
+    document.getElementById("p-topp-val").textContent = Number(e.target.value).toFixed(2);
+  });
+  document.getElementById("btn-reset-params").addEventListener("click", function () {
+    settings = Object.assign({}, DEFAULT_SETTINGS);
+    saveSettings();
+    syncParamsDialog();
+    renderThinkControl();
+  });
+  function closeParams(save) {
+    if (save) {
+      settings.temperature = parseFloat(document.getElementById("p-temp").value) || 0;
+      settings.top_p = parseFloat(document.getElementById("p-topp").value) || 0.95;
+      var rawMax = document.getElementById("p-max").value.trim();
+      settings.max_tokens = rawMax === "" ? "" : Math.max(16, parseInt(rawMax, 10) || DEFAULT_SETTINGS.max_tokens);
+      settings.seed = document.getElementById("p-seed").value.trim();
+      settings.autoCollapseThink = document.getElementById("p-autocollapse").checked;
+      saveSettings();
+      var chat = getActiveChat();
+      if (chat) {
+        chat.systemPrompt = document.getElementById("p-sys").value;
+        chat.updatedAt = Date.now();
+        dbPut(chat);
+      }
+    }
+    dlg.close();
+  }
+  document.getElementById("btn-save-params").addEventListener("click", function () { closeParams(true); });
+  document.getElementById("btn-close-params").addEventListener("click", function () { closeParams(false); });
+
+  // Export / Import IndexedDB JSON
+  document.getElementById("btn-export").addEventListener("click", function () {
+    var blob = new Blob([JSON.stringify({ version: 1, exportedAt: new Date().toISOString(), chats: chats }, null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "amperegen-chats-" + new Date().toISOString().slice(0, 10) + ".json";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
+  });
+  document.getElementById("btn-import").addEventListener("click", function () {
+    document.getElementById("import-file").click();
+  });
+  document.getElementById("import-file").addEventListener("change", function (e) {
+    var f = e.target.files && e.target.files[0];
+    if (!f) return;
+    var r = new FileReader();
+    r.onload = function () {
+      try {
+        var data = JSON.parse(String(r.result));
+        var arr = Array.isArray(data) ? data : (Array.isArray(data.chats) ? data.chats : []);
+        var ops = arr.map(function (c) {
+          if (!c.id) c.id = uid();
+          return dbPut(c);
+        });
+        Promise.all(ops).then(dbGetAll).then(function (all) {
+          chats = all;
+          if (!activeChatId && chats.length > 0) activeChatId = chats[0].id;
+          renderSidebar();
+          renderThread();
+        });
+      } catch (err) {
+        window.alert("Invalid JSON backup: " + err.message);
+      }
+    };
+    r.readAsText(f);
+    e.target.value = "";
+  });
+
+  // ---------- Theme Switcher (Monochrome Dark / Light) ----------
+  var THEME_KEY = "amperegen_webchat_theme_v1";
+  function applyTheme(t) {
+    var mode = (t === "light") ? "light" : "dark";
+    document.documentElement.setAttribute("data-theme", mode);
+    try { localStorage.setItem(THEME_KEY, mode); } catch (_) {}
+    var b = document.getElementById("btn-theme");
+    if (b) b.textContent = (mode === "light") ? "☾ Dark" : "☀ Light";
+  }
+  document.getElementById("btn-theme").addEventListener("click", function () {
+    var cur = document.documentElement.getAttribute("data-theme") || "dark";
+    applyTheme(cur === "light" ? "dark" : "light");
+  });
+  applyTheme(document.documentElement.getAttribute("data-theme") || "dark");
+
+  // ---------- Boot ----------
+  if (window.innerWidth <= 860) document.getElementById("app").classList.add("sidebar-collapsed");
+  dbGetAll().then(function (all) {
+    chats = all;
+    if (chats.length > 0) activeChatId = chats[0].id;
+    renderSidebar();
+    renderThread();
+  });
+  pollServerInfo();
+  setInterval(pollServerInfo, 4000);
+})();
+</script>
+</body>
+</html>

@@ -74,21 +74,24 @@
   .logo {
     font-weight: 800;
     font-size: 15px;
-    color: var(--nv);
-    letter-spacing: 0.04em;
+    color: var(--text);
+    letter-spacing: 0.03em;
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: 9px;
     white-space: nowrap;
+    text-decoration: none;
   }
-  .logo-sq {
-    display: inline-block;
-    inline-size: 9px;
-    block-size: 9px;
-    border-radius: 2px;
-    background: var(--nv);
-    box-shadow: 0 0 10px var(--nv);
-    flex: 0 0 auto;
+  .logo svg { display: block; inline-size: 22px; block-size: 22px; flex: 0 0 auto; }
+  .logo-accent { color: #8df02b; }
+  .logo-ver {
+    font: 700 10px/1 var(--mono);
+    padding: 3px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    color: #8df02b;
+    background: rgba(118, 185, 0, 0.10);
+    letter-spacing: 0.02em;
   }
   .spec-item {
     font-size: 11.5px;
@@ -97,7 +100,7 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-inline-size: 46ch;
+    max-inline-size: 56ch;
   }
   .spec-item strong { color: var(--text); font-weight: 700; }
   .spec-item strong.hi { color: var(--cyan); }
@@ -147,6 +150,21 @@
   }
   .btn-freeze:hover { border-color: var(--nv); color: var(--text); }
   .btn-freeze.paused { border-color: var(--amber); color: var(--amber); background: rgba(245, 158, 11, 0.10); }
+  .nav-chat {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    text-decoration: none;
+    font: 700 11px/1 var(--mono);
+    letter-spacing: 0.04em;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(118, 185, 0, 0.45);
+    background: rgba(118, 185, 0, 0.10);
+    color: var(--nv);
+    white-space: nowrap;
+  }
+  .nav-chat:hover { background: rgba(118, 185, 0, 0.22); color: var(--text); }
   .updated-ts { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
 
   /* ---------- 6-Cell Primary Matrix ---------- */
@@ -391,6 +409,93 @@
   }
   .footer-strip strong { color: var(--text); font-weight: 700; }
   .foot-group { display: inline-flex; flex-wrap: wrap; gap: 6px 16px; }
+
+  /* ---------- Lifetime SQLite Telemetry Panel ---------- */
+  .life-panel {
+    background: var(--panel);
+    border: 1px solid var(--line-dim);
+    border-radius: 8px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .life-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 14px;
+  }
+  .life-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text);
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+  .life-tabs {
+    display: inline-flex;
+    gap: 4px;
+    background: var(--panel-2);
+    padding: 3px;
+    border-radius: 6px;
+    border: 1px solid var(--line-dim);
+  }
+  .life-tab {
+    appearance: none;
+    cursor: pointer;
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    font: 700 10.5px/1 var(--mono);
+    padding: 5px 9px;
+    border-radius: 4px;
+    letter-spacing: 0.04em;
+  }
+  .life-tab:hover { color: var(--text); }
+  .life-tab.active { background: rgba(118, 185, 0, 0.24); color: var(--nv); }
+  .life-kpis {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 9px;
+  }
+  @media (max-width: 1020px) { .life-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 600px)  { .life-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .life-card {
+    background: var(--panel-2);
+    border: 1px solid var(--line-dim);
+    border-radius: 6px;
+    padding: 9px 11px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-inline-size: 0;
+  }
+  .life-card.hi { border-color: rgba(118, 185, 0, 0.40); }
+  .life-card .lk { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+  .life-card .lv { font-size: 20px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1.1; }
+  .life-card .ls { font-size: 10.5px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .life-grid {
+    display: grid;
+    grid-template-columns: 1.25fr 1fr;
+    gap: 11px;
+  }
+  @media (max-width: 980px) { .life-grid { grid-template-columns: 1fr; } }
+  .life-subbox {
+    background: var(--panel-2);
+    border: 1px solid var(--line-dim);
+    border-radius: 6px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    min-inline-size: 0;
+  }
+  #life-cv { display: block; inline-size: 100%; block-size: 132px; }
 </style>
 </head>
 <body>
@@ -400,11 +505,33 @@
   </div>
 
   <header class="specbar">
-    <span class="logo"><span class="logo-sq"></span><span id="hdr-brand">AMPEREGEN</span></span>
+    <a class="logo" id="hdr-logo" href="/" aria-label="amperegen home">
+      <svg viewBox="0 0 360 360" fill="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="hudLime" x1="60" y1="140" x2="340" y2="330" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#8DF02B"/>
+            <stop offset="65%" stop-color="#76E02E"/>
+            <stop offset="100%" stop-color="#38D678"/>
+          </linearGradient>
+        </defs>
+        <polygon points="156,32 204,32 220,68 140,68" fill="#F2F6FA"/>
+        <polygon points="132,84 228,84 244,120 116,120" fill="#F2F6FA"/>
+        <polygon points="109,136 165,136 149,172 93,172" fill="#F2F6FA"/>
+        <polygon points="195,136 251,136 267,172 211,172" fill="url(#hudLime)"/>
+        <polygon points="85,188 141,188 125,224 69,224" fill="#F2F6FA"/>
+        <polygon points="219,188 275,188 291,224 235,224" fill="url(#hudLime)"/>
+        <polygon points="62,240 298,240 314,276 46,276" fill="url(#hudLime)"/>
+        <polygon points="38,292 96,292 80,328 22,328" fill="url(#hudLime)"/>
+        <polygon points="264,292 322,292 338,328 280,328" fill="url(#hudLime)"/>
+      </svg>
+      <span>ampere<span class="logo-accent">gen</span></span>
+      <span class="logo-ver" id="hdr-ver">v0.6.0</span>
+    </a>
     <span class="spec-item">GPU <strong id="hdr-gpu">detecting...</strong></span>
     <span class="spec-item">MODEL <strong class="hi" id="hdr-model">—</strong></span>
     <span class="spec-item">STACK <strong id="hdr-stack">—</strong></span>
     <span class="spec-right">
+      <a class="nav-chat" id="link-chat" href="/">CHAT ↗</a>
       <button type="button" class="btn-freeze" id="btn-freeze">LIVE</button>
       <span class="status-pill" id="status-pill"><span class="status-dot"></span><span id="status-txt">CONNECTING</span></span>
       <span class="updated-ts" id="updated-ts">—</span>
@@ -539,6 +666,84 @@
       </article>
     </section>
 
+    <section class="life-panel" id="life-panel" aria-label="Persistent lifetime telemetry">
+      <div class="life-head">
+        <div class="life-title">
+          <span>Lifetime Telemetry</span>
+          <span class="mini-tag" id="life-db-tag" style="display:none"></span>
+        </div>
+        <div class="life-tabs" role="tablist" aria-label="Usage timeframe">
+          <button type="button" class="life-tab" data-win="today">TODAY</button>
+          <button type="button" class="life-tab" data-win="7d">7 DAYS</button>
+          <button type="button" class="life-tab active" data-win="30d">30 DAYS</button>
+          <button type="button" class="life-tab" data-win="all">ALL TIME</button>
+        </div>
+      </div>
+
+      <div class="life-kpis">
+        <div class="life-card hi">
+          <span class="lk">Total Tokens</span>
+          <span class="lv" style="color:var(--nv)" id="lf-tot">0</span>
+          <span class="ls" id="lf-tot-sub">in 0 · out 0</span>
+        </div>
+        <div class="life-card">
+          <span class="lk">Prefix Cache Saved</span>
+          <span class="lv" style="color:var(--cyan)" id="lf-cache">0</span>
+          <span class="ls" id="lf-cache-sub">0.0% prompt hit rate</span>
+        </div>
+        <div class="life-card">
+          <span class="lk">Decode Speed</span>
+          <span class="lv" id="lf-tg">—</span>
+          <span class="ls" id="lf-tg-sub">peak — · τ —</span>
+        </div>
+        <div class="life-card">
+          <span class="lk">Requests &amp; Latency</span>
+          <span class="lv" style="color:var(--amber)" id="lf-reqs">0</span>
+          <span class="ls" id="lf-lat-sub">TTFT — · PP —</span>
+        </div>
+        <div class="life-card">
+          <span class="lk">Energy Efficiency</span>
+          <span class="lv" style="color:var(--green)" id="lf-eff">—</span>
+          <span class="ls" id="lf-eff-sub">0.0 Wh · NVML</span>
+        </div>
+      </div>
+
+      <div class="life-grid">
+        <div class="life-subbox">
+          <div class="box-head">
+            <span>Daily Token Volume (Last 30 Days)</span>
+            <span class="trace-leg">
+              <span style="color:var(--nv)">■ Output</span>
+              <span style="color:var(--cyan)">■ Prompt</span>
+            </span>
+          </div>
+          <canvas id="life-cv"></canvas>
+        </div>
+        <div class="life-subbox">
+          <div class="box-head">
+            <span>Usage By Model (All-Time)</span>
+            <span id="lf-db-size" style="color:var(--muted)">—</span>
+          </div>
+          <div class="tbl-wrap" style="min-block-size:120px">
+            <table>
+              <thead>
+                <tr>
+                  <th>Model</th>
+                  <th class="num">Reqs</th>
+                  <th class="num">Tokens</th>
+                  <th class="num">Avg TG</th>
+                  <th class="num">Peak</th>
+                </tr>
+              </thead>
+              <tbody id="lf-model-tbody">
+                <tr class="empty-row"><td colspan="5">No persisted requests yet</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <footer class="footer-strip">
       <div class="foot-group">
         <span>QUANT <strong id="ft-quant">—</strong></span>
@@ -557,8 +762,14 @@
 <script>
 (function () {
   var API_BASE = window.location.pathname.replace(/\/dashboard\/?$/, "");
+  var linkChat = document.getElementById("link-chat");
+  if (linkChat) linkChat.href = API_BASE + "/";
+  var hdrLogo = document.getElementById("hdr-logo");
+  if (hdrLogo) hdrLogo.href = API_BASE + "/";
   var MAX_PTS = 300;
   var paused = false;
+  var activeUsageWin = "30d";
+  var lastUsageData = null;
   var prevGenTok = null, prevPromptTok = null, prevTs = null;
   var peakClientTg = 0, peakClientPp = 0;
 
@@ -588,6 +799,7 @@
 
   function fmtCompact(n) {
     if (!isFinite(n)) return "0";
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
     if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
     if (n >= 1e4) return (n / 1e3).toFixed(1) + "K";
     if (n >= 1e3) return (n / 1e3).toFixed(2) + "K";
@@ -814,15 +1026,16 @@
 
     // Header metadata
     var ver = (info && info.version) ? ("v" + info.version) : "v0.6.0";
-    setText("hdr-brand", "AMPEREGEN // " + ver);
+    setText("hdr-ver", ver);
 
     var gpuTotalGb = 0;
     if (info && info.gpus && info.gpus.length > 0) {
       var g = info.gpus[0];
       gpuTotalGb = g.total_vram_gb || 0;
-      var bw = g.mem_bandwidth_gbs ? (" · " + Math.round(g.mem_bandwidth_gbs) + " GB/s") : "";
-      var sm = g.sm_count ? (" · " + g.sm_count + " SM") : "";
-      setText("hdr-gpu", g.name + " (" + (g.arch || "cuda") + sm + bw + ")");
+      var specs = [];
+      if (g.sm_count) specs.push(g.sm_count + " SM");
+      if (g.mem_bandwidth_gbs) specs.push(Math.round(g.mem_bandwidth_gbs) + " GB/s");
+      setText("hdr-gpu", g.name + (specs.length ? (" (" + specs.join(" · ") + ")") : ""));
     }
     if (info && info.served_model_name) {
       setText("hdr-model", info.served_model_name);
@@ -973,9 +1186,157 @@
     });
   }
 
+  function drawDailyBars(daily) {
+    var cv = document.getElementById("life-cv");
+    if (!cv) return;
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var w = cv.clientWidth || 540;
+    var h = cv.clientHeight || 132;
+    cv.width = Math.round(w * dpr);
+    cv.height = Math.round(h * dpr);
+    var ctx = cv.getContext("2d");
+    ctx.scale(dpr, dpr);
+
+    var pL = 44, pR = 10, pT = 10, pB = 18;
+    var pw = Math.max(40, w - pL - pR);
+    var ph = Math.max(30, h - pT - pB);
+    var arr = daily || [];
+    var n = arr.length || 30;
+    var maxTok = 1000;
+    for (var i = 0; i < arr.length; i++) {
+      var tot = (arr[i].prompt_tokens || 0) + (arr[i].gen_tokens || 0);
+      if (tot > maxTok) maxTok = tot;
+    }
+
+    ctx.strokeStyle = "rgba(118,185,0,0.10)";
+    ctx.lineWidth = 1;
+    ctx.font = "10px ui-monospace, Menlo, Consolas, monospace";
+    for (var g = 0; g <= 2; g++) {
+      var gy = pT + (ph * g) / 2;
+      ctx.beginPath();
+      ctx.moveTo(pL, gy);
+      ctx.lineTo(w - pR, gy);
+      ctx.stroke();
+      ctx.fillStyle = "#6f8699";
+      ctx.textAlign = "left";
+      ctx.fillText(fmtCompact(maxTok * (1 - g / 2)), 2, gy + 3.5);
+    }
+
+    var slot = pw / Math.max(1, n);
+    var bw = Math.max(3, Math.floor(slot * 0.68));
+    for (var k = 0; k < arr.length; k++) {
+      var d = arr[k];
+      var pt = d.prompt_tokens || 0;
+      var gt = d.gen_tokens || 0;
+      var x = pL + k * slot + (slot - bw) / 2;
+      var hIn = (pt / maxTok) * ph;
+      var hOut = (gt / maxTok) * ph;
+      if (pt > 0) {
+        ctx.fillStyle = "rgba(34,211,238,0.55)";
+        ctx.fillRect(x, pT + ph - hIn, bw, Math.max(1, hIn));
+      }
+      if (gt > 0) {
+        ctx.fillStyle = "#76b900";
+        ctx.fillRect(x, pT + ph - hIn - hOut, bw, Math.max(1, hOut));
+      }
+    }
+    if (arr.length > 0) {
+      ctx.fillStyle = "#6f8699";
+      ctx.textAlign = "left";
+      ctx.fillText(arr[0].date.slice(5), pL, h - 3);
+      ctx.textAlign = "right";
+      ctx.fillText(arr[arr.length - 1].date.slice(5), w - pR, h - 3);
+    }
+  }
+
+  function renderUsage(u) {
+    lastUsageData = u;
+    var dbTag = document.getElementById("life-db-tag");
+    if (!u || !u.enabled) {
+      if (dbTag) { dbTag.textContent = "DISABLED"; dbTag.style.display = "inline-block"; }
+      return;
+    }
+    if (dbTag) dbTag.style.display = "none";
+    var kb = (u.db_size_bytes || 0) / 1024;
+    setText("lf-db-size", kb >= 1024 ? ((kb / 1024).toFixed(1) + " MB DB") : (Math.max(1, Math.round(kb)) + " KB DB"));
+
+    var w = (u.windows && u.windows[activeUsageWin]) ? u.windows[activeUsageWin] : {};
+    setText("lf-tot", fmtCompact(w.total_tokens || 0));
+    setText("lf-tot-sub", "in " + fmtCompact(w.prompt_tokens || 0) + " · out " + fmtCompact(w.gen_tokens || 0));
+
+    setText("lf-cache", fmtCompact(w.cached_tokens || 0));
+    setText("lf-cache-sub", fmtNum((w.cache_hit_ratio || 0) * 100, 1) + "% prompt hit rate");
+
+    setText("lf-tg", (w.avg_tg_tps > 0) ? (fmtNum(w.avg_tg_tps, 1) + " tok/s") : "—");
+    setText("lf-tg-sub", "peak " + (w.peak_tg_tps > 0 ? fmtNum(w.peak_tg_tps, 1) : "—") + " · τ " + (w.avg_accept_len > 0 ? fmtNum(w.avg_accept_len, 2) : "—"));
+
+    setText("lf-reqs", fmtInt(w.requests || 0));
+    var avgTtft = (w.avg_ttft_ms > 0) ? fmtTtft(w.avg_ttft_ms / 1000) : "—";
+    var avgPp = (w.avg_pp_tps > 0) ? (fmtCompact(w.avg_pp_tps) + "/s") : "—";
+    setText("lf-lat-sub", "TTFT " + avgTtft + " · PP " + avgPp);
+
+    var wh = w.energy_wh || 0;
+    setText("lf-eff", w.tok_per_wh > 0 ? (fmtCompact(w.tok_per_wh) + " tok/Wh") : "—");
+    setText("lf-eff-sub", (wh >= 1000 ? (fmtNum(wh / 1000, 3) + " kWh") : (fmtNum(wh, 1) + " Wh")) + " measured");
+
+    drawDailyBars(u.daily_30d || []);
+
+    var tbody = document.getElementById("lf-model-tbody");
+    while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
+    var mods = u.by_model || [];
+    if (mods.length === 0) {
+      var tr0 = document.createElement("tr");
+      tr0.className = "empty-row";
+      var td0 = document.createElement("td");
+      td0.colSpan = 5;
+      td0.textContent = "No persisted requests yet";
+      tr0.appendChild(td0);
+      tbody.appendChild(tr0);
+    } else {
+      for (var i = 0; i < Math.min(mods.length, 6); i++) {
+        var rm = mods[i];
+        var tr = document.createElement("tr");
+        var c0 = document.createElement("td");
+        c0.textContent = rm.model || "—";
+        c0.style.maxInlineSize = "22ch";
+        c0.style.overflow = "hidden";
+        c0.style.textOverflow = "ellipsis";
+        var c1 = document.createElement("td"); c1.className = "num"; c1.textContent = fmtInt(rm.requests || 0);
+        var c2 = document.createElement("td"); c2.className = "num"; c2.textContent = fmtCompact(rm.total_tokens || 0);
+        var c3 = document.createElement("td"); c3.className = "num tg-hi"; c3.textContent = rm.avg_tg_tps > 0 ? fmtNum(rm.avg_tg_tps, 1) : "—";
+        var c4 = document.createElement("td"); c4.className = "num"; c4.textContent = rm.peak_tg_tps > 0 ? fmtNum(rm.peak_tg_tps, 1) : "—";
+        tr.appendChild(c0); tr.appendChild(c1); tr.appendChild(c2); tr.appendChild(c3); tr.appendChild(c4);
+        tbody.appendChild(tr);
+      }
+    }
+  }
+
+  Array.prototype.forEach.call(document.querySelectorAll(".life-tab"), function (btn) {
+    btn.addEventListener("click", function () {
+      activeUsageWin = btn.getAttribute("data-win") || "30d";
+      Array.prototype.forEach.call(document.querySelectorAll(".life-tab"), function (b) {
+        b.classList.toggle("active", b === btn);
+      });
+      if (lastUsageData) renderUsage(lastUsageData);
+    });
+  });
+
+  function pollUsage() {
+    if (paused) return;
+    fetch(API_BASE + "/api/usage", { cache: "no-store" })
+      .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+      .then(renderUsage)
+      .catch(function () {});
+  }
+
   poll();
+  pollUsage();
   setInterval(poll, 1000);
-  window.addEventListener("resize", drawTrace);
+  setInterval(pollUsage, 5000);
+  window.addEventListener("resize", function () {
+    drawTrace();
+    if (lastUsageData) drawDailyBars(lastUsageData.daily_30d || []);
+  });
 })();
 </script>
 </body>

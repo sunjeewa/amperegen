@@ -82,6 +82,8 @@ int main(int argc, char** argv) {
         }
         else if (a == "--prefix-cache-slots" && i + 1 < argc) { cfg.prefix_cache_slots = atoi(argv[++i]); cfg.explicit_prefix_cache = true; }
         else if (a == "--no-prefix-cache") { cfg.prefix_cache_slots = 0; cfg.explicit_prefix_cache = true; }
+        else if (a == "--telemetry-db" && i + 1 < argc) { cfg.telemetry_db_path = argv[++i]; cfg.enable_telemetry_db = true; }
+        else if (a == "--no-telemetry-db") { cfg.enable_telemetry_db = false; }
         else if (a == "--decode-log-interval" && i + 1 < argc) cfg.decode_log_interval = atoi(argv[++i]);
         else if (a == "--no-spec") cfg.enable_dflash = false;
         else if (a == "--draft-bf16") cfg.draft_fp8 = false;
@@ -112,6 +114,8 @@ int main(int argc, char** argv) {
                    "  --block-size N              Speculative block size (Qwen4 MTP: 2..8 default 4; Qwen4/Qwen3.8/Inkling2: 2..8; MuseGlimmer DFlash2: 2..16 default 16)\n"
                    "  --kv-pool-gb GB|auto        FP8 KV cache pool size in GB (supports decimals or 'auto'; default: 18 on >=48GB, auto on <48GB)\n"
                    "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24 on >=48GB, 4 on <48GB, 0=off)\n"
+                   "  --telemetry-db PATH         SQLite WAL path for persistent numeric usage stats (default: user app-data dir)\n"
+                   "  --no-telemetry-db           Disable persistent SQLite telemetry DB\n"
                    "  --no-spec                   Disable speculative decoding\n"
                    "  --draft-bf16                Keep draft weights in BF16 instead of FP8\n"
                    "  --bf16-lm-draft             Use BF16 lm_head for draft instead of FP8\n"

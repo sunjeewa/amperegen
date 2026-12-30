@@ -1,5 +1,6 @@
 #include "server/http_server.hpp"
 #include "server/dashboard_html.hpp"  // generated from cpp/server/dashboard.html
+#include "server/webchat_html.hpp"    // generated from cpp/server/webchat.html
 #include "server/inkling2_parser.hpp"
 #include "server/json_lite.hpp"
 #include "server/mistral_parser.hpp"
@@ -239,7 +240,12 @@ void HttpServer::serve() {
         throw std::runtime_error("listen() failed");
     }
 
-    fprintf(stderr, "[server] amperegen OpenAI API listening on http://%s:%d\n", host_.c_str(), port_);
+    fprintf(stderr,
+            "[server] amperegen listening on http://%s:%d\n"
+            "[server]   Web Chat:  http://%s:%d/\n"
+            "[server]   Dashboard: http://%s:%d/dashboard\n"
+            "[server]   OpenAI:    http://%s:%d/v1\n",
+            host_.c_str(), port_, host_.c_str(), port_, host_.c_str(), port_, host_.c_str(), port_);
 
     while (!stop_flag_.load()) {
         struct sockaddr_in caddr {};
@@ -346,7 +352,9 @@ void HttpServer::handle_client(SocketFd fd) {
         return;
     }
 
-    if (method == "GET" && (path == "/health" || path == "/health_generate")) {
+    if (method == "GET" && (path == "/" || path == "/chat" || path == "/chat/")) {
+        handle_webchat(fd);
+    } else if (method == "GET" && (path == "/health" || path == "/health_generate")) {
         handle_health(fd);
     } else if (method == "GET" && path == "/v1/models") {
         handle_models(fd);
@@ -356,6 +364,10 @@ void HttpServer::handle_client(SocketFd fd) {
         handle_server_info(fd);
     } else if (method == "GET" && (path == "/dashboard" || path == "/dashboard/")) {
         handle_dashboard(fd);
+    } else if (method == "GET" && path == "/api/usage") {
+        handle_usage(fd);
+    } else if (method == "GET" && (path == "/favicon.ico" || path == "/favicon.svg")) {
+        handle_favicon(fd);
     } else if (method == "POST" && path == "/v1/completions") {
         handle_completions(fd, body, false);
     } else if (method == "POST" && path == "/v1/chat/completions") {
@@ -525,8 +537,36 @@ void HttpServer::handle_metrics(SocketFd fd) {
     send_response(fd, 200, "OK", "text/plain; version=0.0.4", oss.str());
 }
 
+void HttpServer::handle_webchat(SocketFd fd) {
+    send_response(fd, 200, "OK", "text/html; charset=utf-8", kWebChatHtml);
+}
+
 void HttpServer::handle_dashboard(SocketFd fd) {
     send_response(fd, 200, "OK", "text/html; charset=utf-8", kDashboardHtml);
+}
+
+void HttpServer::handle_usage(SocketFd fd) {
+    send_response(fd, 200, "OK", "application/json", sched_.telemetry_usage_json());
+}
+
+void HttpServer::handle_favicon(SocketFd fd) {
+    static constexpr const char kFaviconSvg[] =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 360 360\" fill=\"none\">"
+        "<rect width=\"360\" height=\"360\" rx=\"64\" fill=\"#04070A\"/>"
+        "<defs><linearGradient id=\"g\" x1=\"60\" y1=\"140\" x2=\"340\" y2=\"330\" gradientUnits=\"userSpaceOnUse\">"
+        "<stop offset=\"0%\" stop-color=\"#8DF02B\"/><stop offset=\"65%\" stop-color=\"#76E02E\"/>"
+        "<stop offset=\"100%\" stop-color=\"#38D678\"/></linearGradient></defs>"
+        "<polygon points=\"156,32 204,32 220,68 140,68\" fill=\"#F2F6FA\"/>"
+        "<polygon points=\"132,84 228,84 244,120 116,120\" fill=\"#F2F6FA\"/>"
+        "<polygon points=\"109,136 165,136 149,172 93,172\" fill=\"#F2F6FA\"/>"
+        "<polygon points=\"195,136 251,136 267,172 211,172\" fill=\"url(#g)\"/>"
+        "<polygon points=\"85,188 141,188 125,224 69,224\" fill=\"#F2F6FA\"/>"
+        "<polygon points=\"219,188 275,188 291,224 235,224\" fill=\"url(#g)\"/>"
+        "<polygon points=\"62,240 298,240 314,276 46,276\" fill=\"url(#g)\"/>"
+        "<polygon points=\"38,292 96,292 80,328 22,328\" fill=\"url(#g)\"/>"
+        "<polygon points=\"264,292 322,292 338,328 280,328\" fill=\"url(#g)\"/>"
+        "</svg>";
+    send_response(fd, 200, "OK", "image/svg+xml", kFaviconSvg);
 }
 
 void HttpServer::handle_server_info(SocketFd fd) {
@@ -628,6 +668,7 @@ void HttpServer::handle_server_info(SocketFd fd) {
     resp["weight_backend"] = sched_.weight_backend_id();
     resp["weight_quant"] = sched_.weight_quant_desc();
     resp["vision"] = sched_.vision_enabled();
+    resp["telemetry_db"] = sched_.telemetry_db_enabled();
     resp["tokenizer"] = "native_cpp_bpe";
     resp["chat_template"] = tok_.has_chat_template() ? "minja" : "none";
     resp["detokenizer"] = "native_cpp_bpe";

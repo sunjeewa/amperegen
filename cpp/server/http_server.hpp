@@ -31,7 +31,10 @@ private:
     void handle_models(SocketFd fd);
     void handle_metrics(SocketFd fd);
     void handle_server_info(SocketFd fd);
+    void handle_webchat(SocketFd fd);
     void handle_dashboard(SocketFd fd);
+    void handle_usage(SocketFd fd);
+    void handle_favicon(SocketFd fd);
     void handle_completions(SocketFd fd, const std::string& body, bool is_chat);
 };
 

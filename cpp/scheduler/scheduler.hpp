@@ -12,6 +12,7 @@
 #include "vision/muse_glimmer_image_processor.hpp"
 #include "vision/qwen4_image_processor.hpp"
 #include "scheduler/nvml_monitor.hpp"
+#include "server/telemetry_db.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -142,6 +143,8 @@ struct EngineConfig {
     size_t kv_pool_bytes = 18ULL * 1024 * 1024 * 1024; // ~589K FP8 KV tokens on 64GB (auto-sized on <48GB)
     int prefix_cache_slots = 24; // Hybrid KV + GDN/SWA + draft cached prefix checkpoints in VRAM (0 = disabled)
     int decode_log_interval = 40; // SGLang-style periodic decode telemetry log interval (steps)
+    std::string telemetry_db_path = ""; // SQLite WAL path (empty = platform default)
+    bool enable_telemetry_db = true;    // Persistent numeric-only telemetry DB (--no-telemetry-db to disable)
     bool explicit_max_running = false;
     bool explicit_chunk_size = false;
     bool explicit_block_size = false;
@@ -371,6 +374,8 @@ public:
         std::lock_guard<std::mutex> lk(recent_req_mu_);
         return std::vector<CompletedRequestTelemetry>(recent_requests_.begin(), recent_requests_.end());
     }
+    bool telemetry_db_enabled() const { return telemetry_db_.is_open(); }
+    std::string telemetry_usage_json() const { return telemetry_db_.snapshot_json(); }
 
     // Submit a new request (optional multimodal vision fields for Qwen4)
     std::shared_ptr<Request> submit(
@@ -471,6 +476,7 @@ private:
     std::thread worker_;
     std::atomic<bool> stop_flag_{false};
     std::atomic<uint64_t> next_req_id_{1};
+    TelemetryDb telemetry_db_;
 
     std::mutex q_mu_;
     std::condition_variable q_cv_;

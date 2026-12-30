@@ -706,6 +706,18 @@ void Scheduler::init(const EngineConfig& config) {
     CUDA_CHECK(cudaMallocHost(&h_meta_, (size_t)max_tok * 4 * sizeof(int32_t)));
     CUDA_CHECK(cudaMallocHost(&h_out_, (size_t)MAX_BS * (cfg.block_size + 4) * sizeof(int32_t)));
 
+    if (cfg.enable_telemetry_db) {
+        std::string db_path = cfg.telemetry_db_path.empty() ? default_telemetry_db_path() : cfg.telemetry_db_path;
+        std::string db_err;
+        if (telemetry_db_.open(db_path, &db_err)) {
+            fprintf(stderr, "[telemetry_db] Async SQLite WAL enabled: %s (numeric-only, zero prompts stored)\n",
+                    db_path.c_str());
+        } else {
+            fprintf(stderr, "[telemetry_db] Warning: failed to open %s (%s); continuing without persistent telemetry\n",
+                    db_path.c_str(), db_err.c_str());
+        }
+    }
+
     fprintf(stderr, "[scheduler] Ready (%s): max_running=%d ctx=%d spec=%s block_size=%d kv_blocks=%d (%d tokens) prefix_cache=%d slots\n",
             model_family_name(),
             cfg.max_running_requests, cfg.context_length, spec_algorithm_name().c_str(), cfg.block_size,
@@ -722,6 +734,7 @@ void Scheduler::stop() {
     stop_flag_.store(true);
     q_cv_.notify_all();
     if (worker_.joinable()) worker_.join();
+    telemetry_db_.close();
 
     for (auto& [k, g] : greedy_spec_graphs_) {
         if (g.exec) cudaGraphExecDestroy(g.exec);
@@ -1130,6 +1143,27 @@ void Scheduler::finish_request(const std::shared_ptr<Request>& req, const std::s
         std::lock_guard<std::mutex> lk(recent_req_mu_);
         recent_requests_.push_front(std::move(rec));
         while (recent_requests_.size() > 8) recent_requests_.pop_back();
+    }
+    if (telemetry_db_.is_open()) {
+        GpuTelemetrySample gtel = nvml_.sample();
+        TelemetryRecord tr;
+        tr.model         = cfg.served_model_name;
+        tr.model_family  = model_family_name();
+        tr.quant         = weight_backend_id();
+        tr.spec_algo     = spec_algorithm_name();
+        tr.gpu_name      = detected_gpus_.empty() ? "" : detected_gpus_[0].name;
+        tr.prompt_tokens = prompt_toks;
+        tr.cached_tokens = req->cached_tokens;
+        tr.gen_tokens    = gen_toks;
+        tr.ttft_ms       = ttft * 1000.0;
+        tr.decode_s      = tg_sec;
+        tr.pp_tps        = pp_tps;
+        tr.tg_tps        = tg_tps;
+        tr.accept_len    = acc_len;
+        tr.power_w       = gtel.available ? gtel.power_w : -1.0;
+        tr.temp_c        = gtel.available ? gtel.temp_c : -1;
+        tr.finish_reason = reason;
+        telemetry_db_.record(std::move(tr));
     }
 
     std::string ts = local_timestamp();

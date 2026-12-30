@@ -44,6 +44,9 @@ Vendored under `third_party/nlohmann/` (Copyright Niels Lohmann, MIT License,
 ## stb_image (Public Domain / MIT)
 Vendored as `third_party/stb_image.h` (v2.34, Sean Barrett / nothings, Unlicense / MIT) for zero-dependency PNG/JPEG/BMP/GIF image decoding in the Qwen4 and Muse-Glimmer multimodal vision preprocessors.
 
+## SQLite (Public Domain)
+Vendored as the official SQLite 3.55.0 amalgamation under `third_party/sqlite3/` (`sqlite3.c`, `sqlite3.h`, Public Domain — [sqlite.org/copyright.html](https://www.sqlite.org/copyright.html)) for zero-dependency, async WAL persistent numeric telemetry (`--telemetry-db`).
+
 ## PCRE2 (BSD-3-Clause) & utf8proc (MIT)
 Used for Unicode regex pre-tokenization (`libpcre2-8`) and Unicode normalization (`libutf8proc`); linked dynamically in local builds or statically in portable release packages (`AMPEREGEN_STATIC_DEPS=ON`).
 
