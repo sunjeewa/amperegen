@@ -1,5 +1,7 @@
 #include "scheduler/scheduler.hpp"
 #include "kernels/kernels.cuh"
+#include "kernels/muse_glimmer_kernels.cuh"
+#include "loader/nvfp4_dequant.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -51,6 +53,14 @@ inline std::string local_timestamp() {
 
 void Scheduler::init(const EngineConfig& config) {
     cfg = config;
+    if (cfg.explicit_blackwell_fp4 || cfg.blackwell_fp4 != "auto") {
+        BlackwellFp4Mode mode = BlackwellFp4Mode::Auto;
+        if (!parse_blackwell_fp4_mode(cfg.blackwell_fp4, mode)) {
+            throw std::runtime_error("Invalid --blackwell-fp4 value '" + cfg.blackwell_fp4 +
+                                     "' (expected: auto | on | off)");
+        }
+        set_blackwell_fp4_mode(mode);
+    }
     detected_gpus_ = enumerate_gpus(/*query_free_vram=*/false);
     if (!detected_gpus_.empty()) {
         int cur_dev = 0;

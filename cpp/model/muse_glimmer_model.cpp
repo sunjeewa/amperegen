@@ -51,13 +51,18 @@ void MuseGlimmerModel::load_weights(const std::string& model_dir, bool force_nvf
     load_muse_glimmer_weights(model_dir, weights, ctx.stream, force_nvfp4_bf16_dequant);
 }
 
-// Packed-NVFP4 decode/verify GEMM: uses fast warp-MMA Split-K + multi-M_TILES kernel
-// for M <= 32, and seamlessly switches to N-tiled dequant + cuBLAS for M > 32
-// (both paths are 100% CUDA-graph safe: zero syncs, zero allocations).
+// Packed-NVFP4 decode/verify GEMM: uses native Blackwell sm_120a/sm_121a FP4 MMA when
+// packed in m16n8k64 layout; otherwise uses sm_80 warp-MMA Split-K + multi-M_TILES
+// for M <= 32 and N-tiled dequant + cuBLAS for M > 32 (all 100% CUDA-graph safe).
 void MuseGlimmerModel::nvfp4_gemm_packed(
     const MuseGlimmerNvfp4Fused& m,
     const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t stream)
 {
+    if (m.m16n8k64_layout) {
+        launch_muse_nvfp4_gemm_sm120(x, m.u8, m.scale, m.tile_s2, out,
+                                     M, (int)m.N, (int)m.K, stream);
+        return;
+    }
     if (M > 32) {
         nvfp4_gemm_prefill(m, x, out, M, stream);
         return;
@@ -67,13 +72,18 @@ void MuseGlimmerModel::nvfp4_gemm_packed(
                            weights.nvfp4.all_normal_scales, stream);
 }
 
-// Packed-NVFP4 prefill GEMM: M <= 32 runs packed TC GEMM directly; M > 32
-// dequantizes into the 256 MiB BF16 tile scratch (single-shot when full matrix
-// fits, or N-tiled per source with ldc=N) and runs cuBLAS Tensor Cores.
+// Packed-NVFP4 prefill GEMM: native Blackwell m16n8k64 FP4 MMA runs directly across all M
+// with zero BF16 weight dequant; sm_80..sm_90 uses packed W4A16 for M <= 32 and N-tiled
+// dequant + cuBLAS for M > 32.
 void MuseGlimmerModel::nvfp4_gemm_prefill(
     const MuseGlimmerNvfp4Fused& m,
     const __nv_bfloat16* x, __nv_bfloat16* out, int M, cudaStream_t stream)
 {
+    if (m.m16n8k64_layout) {
+        launch_muse_nvfp4_gemm_sm120(x, m.u8, m.scale, m.tile_s2, out,
+                                     M, (int)m.N, (int)m.K, stream);
+        return;
+    }
     if (M <= 32) {
         launch_muse_nvfp4_gemm(x, m.u8, m.scale, m.tile_s2, out,
                                M, (int)m.N, (int)m.K,

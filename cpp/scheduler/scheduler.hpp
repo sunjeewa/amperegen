@@ -128,6 +128,7 @@ struct EngineConfig {
     std::string ple_fp8 = "auto";        // Qwen4 FITQ2 exact BF16 PLE -> scaled FP8 E4M3 (20.5 GB): "auto", "on", "off"
     std::string embed_offload = "auto";  // Qwen4 embed_tokens placement: "auto" (cpu on <28GB), "gpu", "cpu"
     std::string dense_fp8 = "auto";      // Qwen4 load-time FP8 dense linears: "auto" (on on <28GB), "on", "off"
+    std::string blackwell_fp4 = "auto";  // Native Blackwell sm_120a/sm_121a FP4 MMA: "auto", "on", "off"
     bool muse_nvfp4_bf16_dequant = false; // MuseGlimmer NVFP4: host-dequant to BF16 at load (fallback; packed is default)
     std::string vision_mode = "auto";    // ViT vision encoder (Qwen4 / MuseGlimmer): "auto" (on if >=26 GiB GPU), "on", "off"
     int vision_max_pixels = 4194304;     // Max pixels per image (default 2048x2048)
@@ -151,6 +152,7 @@ struct EngineConfig {
     bool explicit_kv_pool = false;
     bool explicit_prefix_cache = false;
     bool explicit_draft_dir = false;
+    bool explicit_blackwell_fp4 = false;
 };
 
 struct EngineMetrics {

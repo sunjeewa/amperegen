@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -276,6 +277,83 @@ TEST(MuseGlimmerCpuTest, MinjaSameAsUniqueSortAndSystemPrefix) {
     Json msgs = Json::Array{Json::Object{{"role", "user"}, {"content", "hi"}}};
     std::string out = tok.render_chat_text(msgs, nullptr, nullptr, true);
     EXPECT_EQ(out, "<|begin_of_text|><|start|>system<|message|>A,a,b:False,True,True<|eot|><|start|>user<|message|>hi<|eot|>");
+}
+
+TEST(MuseGlimmerCpuTest, BlackwellFp4E2M1AndUe4m3QuantMathAndModeParsing) {
+    // 1) Runtime mode parser
+    BlackwellFp4Mode m = BlackwellFp4Mode::Off;
+    EXPECT_TRUE(parse_blackwell_fp4_mode("auto", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::Auto);
+    EXPECT_STREQ(blackwell_fp4_mode_name(m), "auto");
+
+    EXPECT_TRUE(parse_blackwell_fp4_mode("ON", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::On);
+    EXPECT_STREQ(blackwell_fp4_mode_name(m), "on");
+    EXPECT_TRUE(parse_blackwell_fp4_mode("1", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::On);
+    EXPECT_TRUE(parse_blackwell_fp4_mode("true", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::On);
+
+    EXPECT_TRUE(parse_blackwell_fp4_mode("off", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::Off);
+    EXPECT_STREQ(blackwell_fp4_mode_name(m), "off");
+    EXPECT_TRUE(parse_blackwell_fp4_mode("0", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::Off);
+    EXPECT_TRUE(parse_blackwell_fp4_mode("FALSE", m));
+    EXPECT_EQ(m, BlackwellFp4Mode::Off);
+
+    EXPECT_FALSE(parse_blackwell_fp4_mode("", m));
+    EXPECT_FALSE(parse_blackwell_fp4_mode("maybe", m));
+    EXPECT_FALSE(parse_blackwell_fp4_mode("2", m));
+
+    // 2) E2M1 RNE encoder: exact round-trip for all 16 codes including -0.0f
+    for (uint8_t nib = 0; nib < 16; ++nib) {
+        EXPECT_EQ(float_to_e2m1_nibble_rne(e2m1_nibble_to_float(nib)), nib) << "nib=" << (int)nib;
+    }
+    // Exact tie-to-even midpoints (positive & negative)
+    struct MidCase { float val; uint8_t pos_nib; uint8_t neg_nib; };
+    const MidCase mids[] = {
+        {0.25f, 0x0u, 0x8u}, // tie between 0 (even) and 0.5 (odd) -> 0
+        {0.75f, 0x2u, 0xAu}, // tie between 0.5 (odd) and 1.0 (even) -> 1.0
+        {1.25f, 0x2u, 0xAu}, // tie between 1.0 (even) and 1.5 (odd) -> 1.0
+        {1.75f, 0x4u, 0xCu}, // tie between 1.5 (odd) and 2.0 (even) -> 2.0
+        {2.50f, 0x4u, 0xCu}, // tie between 2.0 (even) and 3.0 (odd) -> 2.0
+        {3.50f, 0x6u, 0xEu}, // tie between 3.0 (odd) and 4.0 (even) -> 4.0
+        {5.00f, 0x6u, 0xEu}, // tie between 4.0 (even) and 6.0 (odd) -> 4.0
+    };
+    for (const auto& mc : mids) {
+        EXPECT_EQ(float_to_e2m1_nibble_rne(mc.val), mc.pos_nib) << "val=" << mc.val;
+        EXPECT_EQ(float_to_e2m1_nibble_rne(-mc.val), mc.neg_nib) << "val=" << -mc.val;
+        // 1 ULP above any midpoint must always move to the upper code
+        const float up = std::nextafter(mc.val, 10.0f);
+        EXPECT_GT(float_to_e2m1_nibble_rne(up) & 7u, (mc.val == 0.25f || mc.val == 1.25f || mc.val == 2.5f || mc.val == 5.0f) ? (mc.pos_nib & 7u) : ((mc.pos_nib & 7u) - 1u));
+    }
+    // Saturation at +/-6.0
+    EXPECT_EQ(float_to_e2m1_nibble_rne(6.01f), 0x7u);
+    EXPECT_EQ(float_to_e2m1_nibble_rne(1000.0f), 0x7u);
+    EXPECT_EQ(float_to_e2m1_nibble_rne(-6.01f), 0xFu);
+    EXPECT_EQ(float_to_e2m1_nibble_rne(-1000.0f), 0xFu);
+
+    // 3) UE4M3 RNE encoder: exact round-trip for all 127 finite non-negative codes 0x00..0x7E
+    for (uint8_t code = 0; code <= 0x7Eu; ++code) {
+        EXPECT_EQ(float_to_ue4m3_byte_rne(e4m3_byte_to_float(code)), code) << "code=" << (int)code;
+    }
+    // Non-positive, NaN, and overflow clamping (never produces 0x7F NaN!)
+    EXPECT_EQ(float_to_ue4m3_byte_rne(0.0f), 0x00u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(-0.0f), 0x00u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(-5.0f), 0x00u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(std::numeric_limits<float>::quiet_NaN()), 0x00u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(448.0f), 0x7Eu);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(449.0f), 0x7Eu);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(1e12f), 0x7Eu);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(std::numeric_limits<float>::infinity()), 0x7Eu);
+    // Subnormal RNE midpoints & subnormal->normal carry (7.5 * 2^-9 -> 0x08)
+    constexpr float kSubUlp = 1.0f / 512.0f; // 2^-9
+    EXPECT_EQ(float_to_ue4m3_byte_rne(0.5f * kSubUlp), 0x00u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(std::nextafter(0.5f * kSubUlp, 1.0f)), 0x01u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(1.5f * kSubUlp), 0x02u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(6.5f * kSubUlp), 0x06u);
+    EXPECT_EQ(float_to_ue4m3_byte_rne(7.5f * kSubUlp), 0x08u);
 }
 
 } // namespace

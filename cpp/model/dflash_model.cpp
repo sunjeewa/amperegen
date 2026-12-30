@@ -43,6 +43,12 @@ inline void dflash_nvfp4_linear(
     cudaStream_t stream
 ) {
     if (M <= 0) return;
+    if (m.m16n8k64_layout) {
+        launch_muse_nvfp4_gemm_sm120(
+            X, m.u8, m.scale, m.tile_s2, Y,
+            M, (int)m.N, (int)m.K, stream);
+        return;
+    }
     if (M <= 32) {
         launch_muse_nvfp4_gemm(
             X, m.u8, m.scale, m.tile_s2, Y,

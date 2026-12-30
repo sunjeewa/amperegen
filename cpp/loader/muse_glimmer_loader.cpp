@@ -1,4 +1,5 @@
 #include "loader/muse_glimmer_loader.hpp"
+#include "kernels/muse_glimmer_kernels.cuh"
 #include "kernels/qwen4_kernels.cuh"
 #include "loader/muse_glimmer_quant.hpp"
 #include "loader/nvfp4_dequant.hpp"
@@ -544,6 +545,7 @@ struct Nvfp4PackCtx {
     cudaEvent_t ev[2] = {nullptr, nullptr};
     size_t stage_cap = 0;
     int cur_buf = 0;
+    bool use_m16n8k64 = false;
     cudaStream_t stream = nullptr;
 };
 
@@ -565,8 +567,13 @@ void pack_nvfp4_source(
                                 pc.h_stage, pc.ev, pc.stage_cap, pc.cur_buf, pc.stream);
     copy_host_to_dev_double_buf(sf.data_ptr(sn), pc.raw_scale, sc_bytes,
                                 pc.h_stage, pc.ev, pc.stage_cap, pc.cur_buf, pc.stream);
-    qwen4_pack_nvfp4_u8_mma_launch(pc.raw_u8, fused_u8 + tile_begin * 512,
-                                   (int)spec.out_dim, (int)spec.in_dim, pc.stream);
+    if (pc.use_m16n8k64) {
+        muse_pack_nvfp4_u8_m16n8k64_launch(pc.raw_u8, fused_u8 + tile_begin * 512,
+                                           (int)spec.out_dim, (int)spec.in_dim, pc.stream);
+    } else {
+        qwen4_pack_nvfp4_u8_mma_launch(pc.raw_u8, fused_u8 + tile_begin * 512,
+                                       (int)spec.out_dim, (int)spec.in_dim, pc.stream);
+    }
     qwen4_pack_nvfp4_scale_mma_launch(pc.raw_scale, fused_scale + tile_begin * 64,
                                       (int)spec.out_dim, (int)spec.in_dim, pc.stream, pc.d_flag);
 }
@@ -584,6 +591,7 @@ MuseGlimmerNvfp4Fused pack_nvfp4_fused(
     MuseGlimmerNvfp4Fused m;
     m.N = N;
     m.K = K;
+    m.m16n8k64_layout = pc.use_m16n8k64;
     m.u8 = arena.alloc_typed<uint8_t>(N * K / 2);
     m.scale = arena.alloc_typed<uint8_t>(N * K / 16);
     m.tile_s2 = arena.alloc_typed<float>(N / 16);
@@ -679,9 +687,11 @@ void load_muse_glimmer_nvfp4_packed_impl(
         throw std::runtime_error(msg);
     }
 
+    const bool use_m16n8k64 = blackwell_fp4_enabled();
     fprintf(stderr,
-            "[muse_glimmer] Loading NVFP4 (modelopt W4A16/NVFP4 g16) PACKED "
+            "[muse_glimmer] Loading NVFP4 (modelopt %s g16) PACKED "
             "(L=%d [%d SWA-%d + %d Global-NoPE], H=%d, inter=%d, Q/KV=%d/%d, vocab=%d): %.2f GiB weights + %.2f GiB dequant scratch...\n",
+            use_m16n8k64 ? "Blackwell sm_120a m16n8k64 FP4 MMA" : "W4A16/NVFP4",
             cfg.num_layers, cfg.num_local_layers, cfg.sliding_window, cfg.num_global_layers,
             cfg.hidden_size, cfg.intermediate_size, cfg.num_q_heads, cfg.num_kv_heads,
             cfg.vocab_size,
@@ -706,6 +716,7 @@ void load_muse_glimmer_nvfp4_packed_impl(
     pc.stage_cap = STAGE_BYTES;
     pc.cur_buf = 0;
     pc.stream = stream;
+    pc.use_m16n8k64 = use_m16n8k64;
 
     try {
         // Temporary device scratch for raw uploads (largest source = lm_head/embed).

@@ -61,6 +61,14 @@ int main(int argc, char** argv) {
                 cfg.dense_fp8 = "on";
             }
         }
+        else if (a == "--blackwell-fp4") {
+            cfg.explicit_blackwell_fp4 = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                cfg.blackwell_fp4 = argv[++i];
+            } else {
+                cfg.blackwell_fp4 = "on";
+            }
+        }
         else if (a == "--vision") {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
                 cfg.vision_mode = argv[++i];
@@ -101,6 +109,7 @@ int main(int argc, char** argv) {
                    "  --ple-fp8 [MODE]            Qwen4 FITQ2 BF16 PLE -> scaled FP8 E4M3 (41GB->20.5GB): auto | on | off (default: auto = on on <52GB RAM)\n"
                    "  --embed-offload MODE        Qwen4 embed_tokens placement: auto | gpu | cpu (default: auto; GPU on >=28GB, pinned host on <28GB)\n"
                    "  --dense-fp8 [MODE]          Qwen4 load-time FP8 E4M3 dense linears: auto | on | full | off (default: auto = on for <28GB GPUs)\n"
+                   "  --blackwell-fp4 [MODE]      Native Blackwell sm_120a/sm_121a FP4 MMA: auto | on | off (default: auto; env AMPEREGEN_BLACKWELL_FP4)\n"
                    "  --muse-nvfp4-dequant        MuseGlimmer NVFP4: force host BF16 dequant fallback instead of packed NVFP4\n"
                    "  --vision [MODE]             ViT vision encoder (Qwen4 ~0.89 GB, MuseGlimmer ~1.75 GB): auto | on | off (default: auto = on on >=26GB GPUs)\n"
                    "  --no-vision                 Disable vision encoder\n"

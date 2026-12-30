@@ -1,5 +1,6 @@
 #include "loader/model_loader.hpp"
 #include "kernels/fitq_kernels.cuh"
+#include "kernels/muse_glimmer_kernels.cuh"
 #include "kernels/qwen4_kernels.cuh"
 #include "loader/fitq.hpp"
 #include "loader/safetensors.hpp"
@@ -64,6 +65,8 @@ MuseGlimmerNvfp4Fused pack_draft_nvfp4_fused(
     m.tile_s2 = arena.alloc_typed<float>(N / 16);
 
     const size_t KT = K / 64;
+    const bool use_m16n8k64 = blackwell_fp4_enabled();
+    m.m16n8k64_layout = use_m16n8k64;
     std::vector<float> h_ts2(N / 16, 0.0f);
     size_t tile_begin = 0;
     size_t row_begin = 0;
@@ -99,7 +102,11 @@ MuseGlimmerNvfp4Fused pack_draft_nvfp4_fused(
         std::memcpy(up.h_stage, sf.data_ptr(sn), sc_bytes);
         CUDA_CHECK(cudaMemcpyAsync(raw_scale, up.h_stage, sc_bytes, cudaMemcpyHostToDevice, stream));
 
-        qwen4_pack_nvfp4_u8_mma_launch(raw_u8, m.u8 + tile_begin * 512, (int)s.rows, (int)K, stream);
+        if (use_m16n8k64) {
+            muse_pack_nvfp4_u8_m16n8k64_launch(raw_u8, m.u8 + tile_begin * 512, (int)s.rows, (int)K, stream);
+        } else {
+            qwen4_pack_nvfp4_u8_mma_launch(raw_u8, m.u8 + tile_begin * 512, (int)s.rows, (int)K, stream);
+        }
         qwen4_pack_nvfp4_scale_mma_launch(raw_scale, m.scale + tile_begin * 64, (int)s.rows, (int)K, stream, d_flag);
 
         tile_begin += (s.rows / 16) * KT;
@@ -122,6 +129,7 @@ MuseGlimmerNvfp4Fused slice_nvfp4_rows(
     MuseGlimmerNvfp4Fused out;
     out.N = row_count;
     out.K = src.K;
+    out.m16n8k64_layout = src.m16n8k64_layout;
     const size_t KT = src.K / 64;
     const size_t tile_off = (row_start / 16) * KT;
     out.u8 = src.u8 + tile_off * 512;
