@@ -2633,6 +2633,38 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
         EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE prefill T=" << t_test << " vs graphed decode mismatch";
     }
 
+    // 64-token tiles (NG=8) against 32-token tiles on one expert with full tiles.
+    {
+        std::vector<int32_t> skewed((size_t)T_PF * 8, 5);
+        CUDA_CHECK(cudaMemcpy(d_ids, skewed.data(), skewed.size() * 4, cudaMemcpyHostToDevice));
+        qwen4_moe_fitq_prefill_launch(
+            d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
+            d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
+            d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
+            d_out_sorted, d_out_pf, T_PF, st, nullptr, nullptr, d_esort, 32);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<__nv_bfloat16> got32((size_t)T_PF * H);
+        CUDA_CHECK(cudaMemcpy(got32.data(), d_out_pf, got32.size() * 2, cudaMemcpyDeviceToHost));
+
+        qwen4_moe_fitq_prefill_launch(
+            d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
+            d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
+            d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
+            d_out_sorted, d_out_pf, T_PF, st, nullptr, nullptr, d_esort, 64);
+        CUDA_CHECK(cudaStreamSynchronize(st));
+        std::vector<__nv_bfloat16> got64((size_t)T_PF * H);
+        CUDA_CHECK(cudaMemcpy(got64.data(), d_out_pf, got64.size() * 2, cudaMemcpyDeviceToHost));
+        double err2 = 0.0, ref2 = 0.0;
+        for (size_t i = 0; i < got32.size(); ++i) {
+            double a = __bfloat162float(got64[i]);
+            double b = __bfloat162float(got32[i]);
+            ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+            err2 += (a - b) * (a - b);
+            ref2 += b * b;
+        }
+        EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE tile 64 vs tile 32 mismatch";
+    }
+
     cudaGraphExecDestroy(graph_exec);
     cudaGraphDestroy(graph);
     cudaFree(d_x); cudaFree(d_w13_out); cudaFree(d_out_sorted); cudaFree(d_out_pf); cudaFree(d_out_dec);

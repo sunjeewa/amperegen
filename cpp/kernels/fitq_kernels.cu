@@ -2522,10 +2522,11 @@ qwen4_fitq_moe_pf_gemm_kernel(
     }
 }
 
-// High-throughput BM=32 Grouped Prefill W13 / W2 tile kernel (Block=256, WARPS_N=8, NI=1)!
-// Cuts register pressure in half (~68 regs vs 146!), doubles warps/CTA, and runs 8-warp parallel epilogue!
-template <int N, int K, bool IS_W13>
-__global__ void __launch_bounds__(256, 3)
+// High-throughput Grouped Prefill W13 / W2 tile kernel (Block=256, WARPS_N=8, NI=1).
+// NG is the number of 8-token MMA groups reused per decoded K-step:
+//   NG=4 -> BM=32 tile (MIN_BLOCKS=3), NG=8 -> BM=64 tile (MIN_BLOCKS=2, 2x weight reuse at T>=2048).
+template <int N, int K, bool IS_W13, int NG, int MIN_BLOCKS>
+__global__ void __launch_bounds__(256, MIN_BLOCKS)
 qwen4_fitq_moe_pf_gemm_bm32_kernel(
     const int4* __restrict__ tile_meta,
     const int32_t* __restrict__ num_tiles_ptr,
@@ -2542,7 +2543,7 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
     const int4 tm = tile_meta[t_idx];
     const int e = tm.x;
     const int start = tm.y;
-    const int cnt = tm.z; // 1..32
+    const int cnt = tm.z; // 1..NG*8
     const int n_base = blockIdx.x * 128;
 
     const FitqExpertDesc desc = descs[e];
@@ -2555,13 +2556,13 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
     constexpr int N_TILES = N >> 4;
     const int n_blks = K / b_a8;
 
-    __shared__ int s_idx[32];
+    __shared__ int s_idx[NG * 8];
     union __align__(16) Pf32Sh {
         struct {
-            __align__(16) uint32_t s_w[8][2][128]; // 8 KB
-            __align__(16) uint32_t s_a[3][32][12]; // 4.5 KB (48B stride = 0-way bank conflicts for gid=0..7)
+            __align__(16) uint32_t s_w[8][2][128];     // 8 KB
+            __align__(16) uint32_t s_a[3][NG * 8][12]; // 48B stride = 0-way bank conflicts for gid=0..7
         } kloop;
-        float s_ep[8][128];                        // 4 KB
+        float s_ep[8][128];                            // 4 KB
     };
     __shared__ Pf32Sh sh;
 
@@ -2572,17 +2573,17 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
 
     const int row_tile = (n_base >> 4) + wid;
     const uint32_t* a_u32 = reinterpret_cast<const uint32_t*>(x_i8);
-    float acc_f32[4][4];
-    int32_t acc_blk[4][4];
+    float acc_f32[NG][4];
+    int32_t acc_blk[NG][4];
     #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
+    for (int mi = 0; mi < NG; ++mi) {
         acc_f32[mi][0] = acc_f32[mi][1] = acc_f32[mi][2] = acc_f32[mi][3] = 0.0f;
         acc_blk[mi][0] = acc_blk[mi][1] = acc_blk[mi][2] = acc_blk[mi][3] = 0;
     }
 
     auto flush_blk = [&](int bi) {
         #pragma unroll
-        for (int mi = 0; mi < 4; ++mi) {
+        for (int mi = 0; mi < NG; ++mi) {
             int lm0 = mi * 8 + tgrp * 2;
             int lm1 = lm0 + 1;
             float sc0 = (lm0 < cnt) ? __ldg(x_scale + (size_t)s_idx[lm0] * n_blks + bi) : 0.0f;
@@ -2597,7 +2598,7 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
 
     auto load_a = [&](int st, int kb) {
         int kb4 = kb >> 2;
-        if (tid < 64) {
+        if (tid < NG * 16) {
             int lm = tid >> 1;
             int half = tid & 1;
             uint32_t* dst = &sh.kloop.s_a[st][lm][half << 2];
@@ -2637,7 +2638,7 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
                 decode_fitq_q4_k32_smem(qs, sh.kloop.s_w[wid][st_w], a0, a1, a2, a3);
             }
             #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
+            for (int mi = 0; mi < NG; ++mi) {
                 uint32_t b0 = sh.kloop.s_a[st_a][mi * 8 + gid][tgrp];
                 uint32_t b1 = sh.kloop.s_a[st_a][mi * 8 + gid][4 + tgrp];
                 mma_s8_m16n8k32(a0, a1, a2, a3, b0, b1,
@@ -2672,7 +2673,7 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
             uint32_t a0, a1, a2, a3;
             decode_fitq_low_k32_smem(ls, sh.kloop.s_w[wid][st_w], a0, a1, a2, a3);
             #pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
+            for (int mi = 0; mi < NG; ++mi) {
                 uint32_t b0 = sh.kloop.s_a[st_a][mi * 8 + gid][tgrp];
                 uint32_t b1 = sh.kloop.s_a[st_a][mi * 8 + gid][4 + tgrp];
                 mma_s8_m16n8k32(a0, a1, a2, a3, b0, b1,
@@ -2684,7 +2685,8 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
             st_w ^= 1;
         }
     } else {
-        for (int mi = 0; mi < 4; ++mi) {
+        #pragma unroll 1
+        for (int mi = 0; mi < NG; ++mi) {
             int sub_base = mi * 8;
             if (sub_base >= cnt) break;
             int sub_cnt = min(8, cnt - sub_base);
@@ -2704,8 +2706,8 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
     int lr1 = lr0 + 8;
     float sr0 = __ldg(desc.s_row_eff + n_base + lr0);
     float sr1 = __ldg(desc.s_row_eff + n_base + lr1);
-    #pragma unroll
-    for (int mi = 0; mi < 4; ++mi) {
+    #pragma unroll 1
+    for (int mi = 0; mi < NG; ++mi) {
         int m_tile_base = mi * 8;
         if (m_tile_base >= cnt) break;
         int m_cnt = min(8, cnt - m_tile_base);
@@ -3746,14 +3748,14 @@ void qwen4_moe_fitq_prefill_launch(
     cudaStream_t stream,
     const __nv_bfloat16* sh_down,
     const __nv_bfloat16* w_sh_gate,
-    int32_t* d_expert_sorted
+    int32_t* d_expert_sorted,
+    int force_tile_m
 ) {
     if (T <= 0) return;
     const int total_pairs = T * Qwen4Config::TOP_K;
-    const bool use_bm32 = (T >= 128);
-    const int max_tiles = use_bm32
-        ? ((total_pairs + 31) / 32 + Qwen4Config::NUM_EXPERTS)
-        : ((total_pairs + 7) / 8 + Qwen4Config::NUM_EXPERTS);
+    int tile_m = (T >= 2048) ? 64 : (T >= 128) ? 32 : 8;
+    if (force_tile_m == 8 || force_tile_m == 32 || force_tile_m == 64) tile_m = force_tile_m;
+    const int max_tiles = (total_pairs + tile_m - 1) / tile_m + Qwen4Config::NUM_EXPERTS;
     const int b_a8_w13 = fitq_kernel_effective_b_a8(Qwen4Config::HIDDEN_SIZE, a8_block_size);
     const int b_a8_w2  = fitq_kernel_effective_b_a8(Qwen4Config::MOE_INTER, a8_block_size);
 
@@ -3761,7 +3763,10 @@ void qwen4_moe_fitq_prefill_launch(
         x_in, w13_in_signs, d_x_i8, d_x_scale, d_x_wsum,
         T, Qwen4Config::HIDDEN_SIZE, w13_rot_in, a8_block_size, stream);
 
-    if (use_bm32) {
+    if (tile_m == 64) {
+        fitq_moe_pf_hist_tiles_kernel<64><<<1, Qwen4Config::NUM_EXPERTS, 0, stream>>>(
+            topk_ids, d_cur, d_tile_meta, d_num_tiles, total_pairs);
+    } else if (tile_m == 32) {
         fitq_moe_pf_hist_tiles_kernel<32><<<1, Qwen4Config::NUM_EXPERTS, 0, stream>>>(
             topk_ids, d_cur, d_tile_meta, d_num_tiles, total_pairs);
     } else {
@@ -3773,8 +3778,12 @@ void qwen4_moe_fitq_prefill_launch(
         topk_ids, topk_weights, d_cur, d_tok_idx, d_src2dst, d_w_sorted, d_expert_sorted, total_pairs);
 
     dim3 g_w13(Qwen4Config::MOE_W13_ROWS / 128, max_tiles);
-    if (use_bm32) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true><<<g_w13, 256, 0, stream>>>(
+    if (tile_m == 64) {
+        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 8, 2><<<g_w13, 256, 0, stream>>>(
+            d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
+            d_w13_descs, d_w13_sorted, b_a8_w13);
+    } else if (tile_m == 32) {
+        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 4, 3><<<g_w13, 256, 0, stream>>>(
             d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
             d_w13_descs, d_w13_sorted, b_a8_w13);
     } else {
@@ -3794,8 +3803,12 @@ void qwen4_moe_fitq_prefill_launch(
     }
 
     dim3 g_w2(Qwen4Config::HIDDEN_SIZE / 128, max_tiles);
-    if (use_bm32) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false><<<g_w2, 256, 0, stream>>>(
+    if (tile_m == 64) {
+        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 8, 2><<<g_w2, 256, 0, stream>>>(
+            d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
+            d_w2_descs, d_out_sorted, b_a8_w2);
+    } else if (tile_m == 32) {
+        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 4, 3><<<g_w2, 256, 0, stream>>>(
             d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
             d_w2_descs, d_out_sorted, b_a8_w2);
     } else {

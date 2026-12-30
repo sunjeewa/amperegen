@@ -235,7 +235,8 @@ void qwen4_moe_fitq_prefill_launch(
     cudaStream_t stream,
     const __nv_bfloat16* sh_down = nullptr,
     const __nv_bfloat16* w_sh_gate = nullptr,
-    int32_t* d_expert_sorted = nullptr);
+    int32_t* d_expert_sorted = nullptr,
+    int force_tile_m = 0);
 
 // 4) FITQ 2.0 Lookup Tables (int8row, exact BF16, packedrow):
 //    - Qwen4 embed_tokens int8row -> repeat 4x into hc_hidden [T, 8192]
