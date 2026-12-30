@@ -52,6 +52,7 @@
 | **Qwen4-35B-A3B** + DFlash2 (`CMP 170HX 80GB`, 250W)\*\* | 80 GB | **410 tok/s** | **662 tok/s** | **17.8K tok/s** | **63 ms** | **697 tok/s** | 1.58M |
 | **Qwen4-35B-A3B** + DFlash2 (`CMP 170HX 64GB`, 210W) | 64 GB | **349 tok/s** | **519 tok/s** | **12.0K tok/s** | **99 ms** (7.9x) | **541 tok/s** | 1.18M-2.37M |
 | **Qwen4-35B-A3B-FITQ2-1.75bpw** + DFlash2 (`RTX 3060 12GB`) | 12 GB | **153 tok/s** | **244 tok/s** | **2.2K tok/s** | — | — | 69K |
+| **Muse-Glimmer-1.5-30B** (dense + Vision) + DFlash2 `b=16` (`RTX 5090`, 575W) | 32 GB | **412 tok/s** | **1,018 tok/s** | **4.1K tok/s** | **204 ms** (10.5x) | **399 tok/s** | 428K |
 | **Muse-Glimmer-1.5-30B** (dense) + DFlash2 `b=16` (`CMP 170HX 80GB`) | 80 GB | **246 tok/s** | **589 tok/s** | **3.1K tok/s** | **253 ms** (11.5x) | **317 tok/s** | 645K |
 | **Mistral 5 Nano (`NemoChonk-95B`)** + MTP `b=4` (`CMP 170HX 80GB`) | 80 GB | **95 tok/s** | **114 tok/s** | **5.3K tok/s** | **362 ms** (4.8x) | **194 tok/s** | 1.24M |
 
