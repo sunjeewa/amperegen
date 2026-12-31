@@ -52,24 +52,37 @@ jobs:
             -DCMAKE_CUDA_ARCHITECTURES="80;120"
           ninja -C build
 
-      - name: Verify zero register spills on Muse-Glimmer NVFP4 kernels (sm_80 & sm_120a)
+      - name: Verify zero register spills & clean cross-arch codegen (sm_80, sm_120, sm_120a)
         shell: bash
         run: |
           set -o pipefail
-          nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
-            -Icpp -DAMPEREGEN_COMPILED_SM120A=1 -DAMPEREGEN_COMPILED_SM121A=0 \
-            -gencode arch=compute_80,code=sm_80 \
-            -gencode arch=compute_120a,code=sm_120a \
-            --ptxas-options=-v -c cpp/kernels/muse_glimmer_nvfp4.cu -o /tmp/muse_nvfp4_check.o 2>&1 | tee /tmp/ptxas.log
-          if grep -E "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)" /tmp/ptxas.log; then
-            echo "ERROR: Register spill detected in muse_glimmer_nvfp4.cu!"
-            exit 1
-          fi
-          # Also verify plain sm_120 (without 'a') compiles cleanly with zero errors/warnings
-          nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
-            -Icpp -DAMPEREGEN_COMPILED_SM120A=0 -DAMPEREGEN_COMPILED_SM121A=0 \
-            -gencode arch=compute_120,code=sm_120 \
-            -c cpp/kernels/muse_glimmer_nvfp4.cu -o /tmp/muse_nvfp4_sm120.o
+          for src in cpp/kernels/muse_glimmer_nvfp4.cu cpp/kernels/qwen4_moe.cu; do
+            base=$(basename "$src" .cu)
+            echo "=== ptxas -v spill check: $src (sm_80 & sm_120a) ==="
+            nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
+              -Icpp -DAMPEREGEN_COMPILED_SM120A=1 -DAMPEREGEN_COMPILED_SM121A=0 \
+              -gencode arch=compute_80,code=sm_80 \
+              -gencode arch=compute_120a,code=sm_120a \
+              --ptxas-options=-v -c "$src" -o "/tmp/${base}_check.o" 2>&1 | tee "/tmp/ptxas_${base}.log"
+            if grep -E "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)" "/tmp/ptxas_${base}.log"; then
+              echo "ERROR: Register spill detected in $src!"
+              exit 1
+            fi
+            echo "=== sm_80-only zero-warning check: $src ==="
+            nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
+              -Icpp -DAMPEREGEN_COMPILED_SM120A=0 -DAMPEREGEN_COMPILED_SM121A=0 \
+              -gencode arch=compute_80,code=sm_80 \
+              -c "$src" -o "/tmp/${base}_sm80.o" 2>&1 | tee "/tmp/warn_${base}_sm80.log"
+            if grep -E "warning:" "/tmp/warn_${base}_sm80.log"; then
+              echo "ERROR: Compiler warning detected in sm_80-only build of $src!"
+              exit 1
+            fi
+            echo "=== plain sm_120 (no 'a') compile-safety check: $src ==="
+            nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
+              -Icpp -DAMPEREGEN_COMPILED_SM120A=0 -DAMPEREGEN_COMPILED_SM121A=0 \
+              -gencode arch=compute_120,code=sm_120 \
+              -c "$src" -o "/tmp/${base}_sm120.o"
+          done
 
       - name: Run CPU GoogleTest suites & verify binary linkage
         run: |

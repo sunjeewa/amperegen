@@ -1,4 +1,5 @@
 #include "loader/qwen4_loader.hpp"
+#include "kernels/muse_glimmer_kernels.cuh"
 #include "kernels/qwen4_kernels.cuh"
 #include "loader/fitq.hpp"
 #include "loader/safetensors.hpp"
@@ -2109,8 +2110,16 @@ void load_qwen4_weights(
                 std::memcpy(&h_w13_s2[e * 2 + 1], sf.data_ptr(ep + ".up_proj.weight_scale_2"), 4);
                 std::memcpy(&h_w2_s2[e], sf.data_ptr(ep + ".down_proj.weight_scale_2"), 4);
             });
+            const bool use_m16n8k64 = blackwell_fp4_enabled();
+            if (l == 0 && use_m16n8k64) {
+                fprintf(stderr, "[qwen4] Packing 40L NVFP4 MoE experts in native Blackwell sm_120a/sm_121a m16n8k64 FP4 MMA layout (0 extra VRAM)\n");
+            }
             CUDA_CHECK(cudaMemcpyAsync(d_stage, h_stage, W13_U8_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
-            qwen4_pack_nvfp4_u8_mma_launch(d_stage, lw.moe.w13_u8, (int)(E * W13_ROWS), (int)H, stream);
+            if (use_m16n8k64) {
+                muse_pack_nvfp4_u8_m16n8k64_launch(d_stage, lw.moe.w13_u8, (int)(E * W13_ROWS), (int)H, stream);
+            } else {
+                qwen4_pack_nvfp4_u8_mma_launch(d_stage, lw.moe.w13_u8, (int)(E * W13_ROWS), (int)H, stream);
+            }
             CUDA_CHECK(cudaMemcpyAsync(lw.moe.w13_scale2, h_w13_s2.data(), E * 2 * sizeof(float), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(lw.moe.w2_scale2, h_w2_s2.data(), E * sizeof(float), cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -2134,12 +2143,17 @@ void load_qwen4_weights(
             CUDA_CHECK(cudaMemsetAsync(d_non_normal, 0, sizeof(int32_t), stream));
             CUDA_CHECK(cudaMemcpyAsync(d_stage, h_stage, W13_SC_LAYER_BYTES + W2_U8_LAYER_BYTES + W2_SC_LAYER_BYTES, cudaMemcpyHostToDevice, stream));
             qwen4_pack_nvfp4_scale_mma_launch(d_w13_sc, lw.moe.w13_scale, (int)(E * W13_ROWS), (int)H, stream, d_non_normal);
-            qwen4_pack_nvfp4_u8_mma_launch(d_w2_u8, lw.moe.w2_u8, (int)(E * H), (int)I, stream);
+            if (use_m16n8k64) {
+                muse_pack_nvfp4_u8_m16n8k64_launch(d_w2_u8, lw.moe.w2_u8, (int)(E * H), (int)I, stream);
+            } else {
+                qwen4_pack_nvfp4_u8_mma_launch(d_w2_u8, lw.moe.w2_u8, (int)(E * H), (int)I, stream);
+            }
             qwen4_pack_nvfp4_scale_mma_launch(d_w2_sc, lw.moe.w2_scale, (int)(E * H), (int)I, stream, d_non_normal);
             int32_t h_non_normal = 1;
             CUDA_CHECK(cudaMemcpyAsync(&h_non_normal, d_non_normal, sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
             lw.moe.all_normal_scales = (h_non_normal == 0);
+            lw.moe.m16n8k64_layout = use_m16n8k64;
         }
 
         // Release temporary GPU staging buffer before allocating PLE arena (0 persistent VRAM overhead!)

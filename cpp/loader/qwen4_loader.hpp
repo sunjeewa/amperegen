@@ -83,6 +83,7 @@ struct Qwen4MoeLayerWeights {
     uint8_t* w2_scale = nullptr;
     float* w2_scale2 = nullptr;
     bool all_normal_scales = false; // Proven at load time: every FP8 E4M3 scale byte is in [0x08..0x7E]
+    bool m16n8k64_layout = false;   // True when w13_u8/w2_u8 are packed in Blackwell m16n8k64 layout
 
     // FITQ mixed-code routed experts (256 experts, per-expert t2..t6 / plain8):
     bool is_fitq_moe = false;

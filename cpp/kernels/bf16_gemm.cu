@@ -1,4 +1,5 @@
 #include "kernels/bf16_gemm.cuh"
+#include "kernels/blackwell_pdl.cuh"
 #include "runtime/cuda_utils.cuh"
 #include <algorithm>
 #include <cmath>
@@ -103,6 +104,7 @@ bf16_tc_gemm_tn_kernel(
         w_hi_ptr[nt] = reinterpret_cast<const uint4*>(B_b + (size_t)r_hi * K) + t;
     }
 
+    pdl_wait();
     if (kt_start < kt_end) {
         auto load_sX_stage = [&](int kt, int st) {
             int k_base = kt << 6;
@@ -206,6 +208,7 @@ bf16_tc_gemm_tn_kernel(
         }
     }
 
+    pdl_trigger_secondary();
     if constexpr (HAS_SPLITK) {
         float* ys = Y_split + ((size_t)blockIdx.y * batch_count + b) * M * N;
         #pragma unroll
@@ -325,6 +328,7 @@ bf16_tc_gemm_warpk_kernel(
         w_hi_ptr[nt] = reinterpret_cast<const uint4*>(B_b + (size_t)r_hi * K) + t;
     }
 
+    pdl_wait();
     auto load_warp_sX = [&](int kt, int st) {
         int k_base = kt << 6;
         constexpr int TOTAL_VEC = (M_TILES * 8) * 8;
@@ -432,6 +436,7 @@ bf16_tc_gemm_warpk_kernel(
     }
     __syncthreads();
 
+    pdl_trigger_secondary();
     __nv_bfloat16* c_bf16_b = C_bf16 ? (C_bf16 + (size_t)b * M * ld_c) : nullptr;
     float* c_f32_b = C_f32 ? (C_f32 + (size_t)b * M * ld_c) : nullptr;
     const int total_out = M * BN;
@@ -469,6 +474,7 @@ __global__ void bf16_splitk_reduce_kernel(
 ) {
     size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_elems) return;
+    pdl_wait();
     float sum = 0.0f;
     for (int s = 0; s < split_k; ++s) {
         sum += Y_split[(size_t)s * total_elems + idx];
@@ -479,6 +485,7 @@ __global__ void bf16_splitk_reduce_kernel(
         else if (C_bf16) sum += __bfloat162float(C_bf16[dst_idx]);
     }
     sum = apply_softcap(sum, softcap, inv_softcap);
+    pdl_trigger_secondary();
     if (C_bf16) C_bf16[dst_idx] = __float2bfloat16(sum);
     if (C_f32) C_f32[dst_idx] = sum;
 }
@@ -507,8 +514,8 @@ void dispatch_bf16_tc_mt(
     if (N >= 16384) {
         int n_blocks = (N + 127) / 128;
         dim3 grid(n_blocks, 1, batch_count);
-        bf16_tc_gemm_tn_kernel<4, 2, M_TILES, false><<<grid, 128, 0, stream>>>(
-            A, B, C_bf16, C_f32, nullptr, M, N, K, stride_c, 1, batch_count, accumulate, softcap, inv_softcap);
+        launch_kernel_pdl(bf16_tc_gemm_tn_kernel<4, 2, M_TILES, false>, grid, dim3(128), 0, stream,
+            A, B, C_bf16, C_f32, static_cast<float*>(nullptr), M, N, K, stride_c, 1, batch_count, accumulate, softcap, inv_softcap);
         return;
     }
 
@@ -519,7 +526,7 @@ void dispatch_bf16_tc_mt(
         if (K <= 8192 && total_kt >= 4) {
             int n_blocks = (N + 31) / 32;
             dim3 grid(n_blocks, 1, batch_count);
-            bf16_tc_gemm_warpk_kernel<4, 2, M_TILES><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(bf16_tc_gemm_warpk_kernel<4, 2, M_TILES>, grid, dim3(128), 0, stream,
                 A, B, C_bf16, C_f32, M, N, K, stride_c, accumulate, softcap, inv_softcap);
             return;
         }
@@ -539,13 +546,13 @@ void dispatch_bf16_tc_mt(
         }
         dim3 grid(n_blocks, split_k, batch_count);
         if (split_k == 1) {
-            bf16_tc_gemm_tn_kernel<2, 2, M_TILES, false><<<grid, 64, 0, stream>>>(
-                A, B, C_bf16, C_f32, nullptr, M, N, K, stride_c, 1, batch_count, accumulate, softcap, inv_softcap);
+            launch_kernel_pdl(bf16_tc_gemm_tn_kernel<2, 2, M_TILES, false>, grid, dim3(64), 0, stream,
+                A, B, C_bf16, C_f32, static_cast<float*>(nullptr), M, N, K, stride_c, 1, batch_count, accumulate, softcap, inv_softcap);
         } else {
-            bf16_tc_gemm_tn_kernel<2, 2, M_TILES, true><<<grid, 64, 0, stream>>>(
-                A, B, nullptr, nullptr, scratch, M, N, K, stride_c, split_k, batch_count, false, 0.0f, 0.0f);
+            launch_kernel_pdl(bf16_tc_gemm_tn_kernel<2, 2, M_TILES, true>, grid, dim3(64), 0, stream,
+                A, B, static_cast<__nv_bfloat16*>(nullptr), static_cast<float*>(nullptr), scratch, M, N, K, stride_c, split_k, batch_count, false, 0.0f, 0.0f);
             int r_blocks = (int)((total_out + 255) / 256);
-            bf16_splitk_reduce_kernel<<<r_blocks, 256, 0, stream>>>(
+            launch_kernel_pdl(bf16_splitk_reduce_kernel, dim3(r_blocks), dim3(256), 0, stream,
                 scratch, C_bf16, C_f32, total_out, N, stride_c, split_k, accumulate, softcap, inv_softcap);
         }
         return;
@@ -557,12 +564,12 @@ void dispatch_bf16_tc_mt(
     dim3 grid(n_blocks_16, 1, batch_count);
     if constexpr (M_TILES == 1) {
         if (total_kt >= 8) {
-            bf16_tc_gemm_warpk_kernel<8, 1, 1><<<grid, 256, 0, stream>>>(
+            launch_kernel_pdl(bf16_tc_gemm_warpk_kernel<8, 1, 1>, grid, dim3(256), 0, stream,
                 A, B, C_bf16, C_f32, M, N, K, stride_c, accumulate, softcap, inv_softcap);
             return;
         }
     }
-    bf16_tc_gemm_warpk_kernel<4, 1, M_TILES><<<grid, 128, 0, stream>>>(
+    launch_kernel_pdl(bf16_tc_gemm_warpk_kernel<4, 1, M_TILES>, grid, dim3(128), 0, stream,
         A, B, C_bf16, C_f32, M, N, K, stride_c, accumulate, softcap, inv_softcap);
 }
 

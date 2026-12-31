@@ -25,6 +25,7 @@
 //     dflash fc & kv_only.
 // ============================================================================
 #include "kernels/muse_glimmer_kernels.cuh"
+#include "kernels/blackwell_pdl.cuh"
 #include "kernels/nvfp4_mma_common.cuh"
 #include "loader/nvfp4_dequant.hpp"
 #include "runtime/cuda_utils.cuh"
@@ -201,6 +202,7 @@ __device__ __forceinline__ uint2 ld_w_stream_u2(const uint2* ptr, uint64_t polic
 #endif
 }
 
+#if AMPEREGEN_HAS_BLACKWELL_FP4
 __device__ __forceinline__ uint32_t ld_w_stream_u32(const uint32_t* ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t v;
@@ -213,6 +215,7 @@ __device__ __forceinline__ uint32_t ld_w_stream_u32(const uint32_t* ptr, uint64_
     return __ldcg(ptr);
 #endif
 }
+#endif
 
 __device__ __forceinline__ uint4 ld_x_persist_u4(const uint4* ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
@@ -227,6 +230,7 @@ __device__ __forceinline__ uint4 ld_x_persist_u4(const uint4* ptr, uint64_t poli
 #endif
 }
 
+#if AMPEREGEN_HAS_BLACKWELL_FP4
 __device__ __forceinline__ uint32_t ld_x_persist_u32(const uint32_t* ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t v;
@@ -239,6 +243,7 @@ __device__ __forceinline__ uint32_t ld_x_persist_u32(const uint32_t* ptr, uint64
     return __ldg(ptr);
 #endif
 }
+#endif
 
 __device__ __forceinline__ void st_global_cg_f4(float4* ptr, float4 v) {
     asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
@@ -409,9 +414,10 @@ muse_nvfp4_cutlass_gemm_kernel(
         const uint4* w_base = reinterpret_cast<const uint4*>(w_u8) + (size_t)nt * KT * 32 + lane;
         const uint2* s_base = reinterpret_cast<const uint2*>(w_scale) + (size_t)nt * KT * 8 + g;
 
-        load_sx_stage<M_TILES>(x, sX[0], tok0, cnt, K, j_start, tid, x_policy);
         uint4 w = ld_w_stream_u4(w_base + (size_t)j_start * 32, w_policy);
         uint2 s = ld_w_stream_u2(s_base + (size_t)j_start * 8, w_policy);
+        pdl_wait();
+        load_sx_stage<M_TILES>(x, sX[0], tok0, cnt, K, j_start, tid, x_policy);
         __syncthreads();
 
         int cur = 0;
@@ -464,6 +470,8 @@ muse_nvfp4_cutlass_gemm_kernel(
                 __syncthreads();
             }
         }
+    } else {
+        pdl_wait();
     }
 
     if constexpr (HAS_SPLITK) {
@@ -496,6 +504,7 @@ muse_nvfp4_cutlass_gemm_kernel(
 
         // Deterministic fixed-order reduction s = 0 .. split_k - 1 (bit-exact across runs!)
         const float outer = tile_scale2[nt] * 128.0f;
+        pdl_trigger_secondary();
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -522,6 +531,7 @@ muse_nvfp4_cutlass_gemm_kernel(
         }
     } else {
         const float outer = tile_scale2[nt] * 128.0f;
+        pdl_trigger_secondary();
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             const int col0 = mt * 8 + 2 * t;
@@ -653,19 +663,19 @@ void dispatch_nvfp4_gemm_mt(
     dim3 grid((unsigned)n_blocks, (unsigned)split_k, (unsigned)z_blocks);
     if (split_k > 1) {
         if (all_normal_scales) {
-            muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, true><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, true>, grid, dim3(128), 0, stream,
                 x, w_u8, w_scale, tile_scale2, out, scratch, counters, T, N, K, split_k);
         } else {
-            muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, true><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, true>, grid, dim3(128), 0, stream,
                 x, w_u8, w_scale, tile_scale2, out, scratch, counters, T, N, K, split_k);
         }
     } else {
         if (all_normal_scales) {
-            muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, false><<<grid, 128, 0, stream>>>(
-                x, w_u8, w_scale, tile_scale2, out, nullptr, nullptr, T, N, K, 1);
+            launch_kernel_pdl(muse_nvfp4_cutlass_gemm_kernel<M_TILES, true, false>, grid, dim3(128), 0, stream,
+                x, w_u8, w_scale, tile_scale2, out, static_cast<float*>(nullptr), static_cast<int32_t*>(nullptr), T, N, K, 1);
         } else {
-            muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, false><<<grid, 128, 0, stream>>>(
-                x, w_u8, w_scale, tile_scale2, out, nullptr, nullptr, T, N, K, 1);
+            launch_kernel_pdl(muse_nvfp4_cutlass_gemm_kernel<M_TILES, false, false>, grid, dim3(128), 0, stream,
+                x, w_u8, w_scale, tile_scale2, out, static_cast<float*>(nullptr), static_cast<int32_t*>(nullptr), T, N, K, 1);
         }
     }
     CUDA_CHECK(cudaGetLastError());
@@ -774,6 +784,7 @@ muse_nvfp4_quantize_act_kernel(
     const uint4* x4 = reinterpret_cast<const uint4*>(x + (size_t)tok * (size_t)K);
     const int n8 = K >> 3;
 
+    pdl_wait();
     // Pass 1: row-wise amax (vectorized 16B loads)
     float local_amax = 0.0f;
     for (int i = tid; i < n8; i += 256) {
@@ -798,6 +809,7 @@ muse_nvfp4_quantize_act_kernel(
     uint2* dst_u8_2 = reinterpret_cast<uint2*>(act_u8 + (size_t)tok * (size_t)(K >> 1));
     uint8_t* dst_sc = act_scale + (size_t)tok * (size_t)n16;
 
+    pdl_trigger_secondary();
     for (int blk = tid; blk < n16; blk += 256) {
         const uint4 v0 = __ldg(x4 + blk * 2 + 0);
         const uint4 v1 = __ldg(x4 + blk * 2 + 1);
@@ -929,9 +941,11 @@ muse_nvfp4_sm120_cutlass_gemm_kernel(
         // w_scale uint2[tile, g] = {row g 4B, row g+8 4B} -> uint32[tile, 2*g + (t&1)] directly feeds SFA!
         const uint32_t* s_base = reinterpret_cast<const uint32_t*>(w_scale) + (size_t)nt * KT * 16 + g * 2 + (t & 1);
 
-        load_sb_sm120_stage<M_TILES>(act_u8, act_scale, sB[0], sSB[0], tok0, cnt, K, j_start, tid, x_policy);
+        // Static weight load is independent of producer's activation writes -> hide cold latency before pdl_wait()!
         uint4 w = ld_w_stream_u4(w_base + (size_t)j_start * 32, w_policy);
         uint32_t sfa = ld_w_stream_u32(s_base + (size_t)j_start * 16, w_policy);
+        pdl_wait();
+        load_sb_sm120_stage<M_TILES>(act_u8, act_scale, sB[0], sSB[0], tok0, cnt, K, j_start, tid, x_policy);
         __syncthreads();
 
         int cur = 0;
@@ -966,6 +980,8 @@ muse_nvfp4_sm120_cutlass_gemm_kernel(
                 __syncthreads();
             }
         }
+    } else {
+        pdl_wait();
     }
 
     if constexpr (HAS_SPLITK) {
@@ -993,6 +1009,7 @@ muse_nvfp4_sm120_cutlass_gemm_kernel(
         if (!s_is_last) return;
 
         const float w_s2 = tile_scale2[nt];
+        pdl_trigger_secondary();
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -1021,6 +1038,7 @@ muse_nvfp4_sm120_cutlass_gemm_kernel(
         }
     } else {
         const float w_s2 = tile_scale2[nt];
+        pdl_trigger_secondary();
         #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             const int col0 = mt * 8 + 2 * t;
@@ -1139,9 +1157,10 @@ muse_nvfp4_m16n8k64_w4a16_kernel(
         const uint4* w_base = reinterpret_cast<const uint4*>(w_u8) + (size_t)nt * KT * 32 + lane;
         const uint2* s_base = reinterpret_cast<const uint2*>(w_scale) + (size_t)nt * KT * 8 + g;
 
-        load_sx_m16n8k64_stage(x_row, sX[0], j_start, tid, x_policy);
         uint4 w = ld_w_stream_u4(w_base + (size_t)j_start * 32, w_policy);
         uint2 s = ld_w_stream_u2(s_base + (size_t)j_start * 8, w_policy);
+        pdl_wait();
+        load_sx_m16n8k64_stage(x_row, sX[0], j_start, tid, x_policy);
         __syncthreads();
 
         int cur = 0;
@@ -1171,6 +1190,8 @@ muse_nvfp4_m16n8k64_w4a16_kernel(
                 __syncthreads();
             }
         }
+    } else {
+        pdl_wait();
     }
 
     // Reduce across the 4 K-lanes t = 0..3 within each quad
@@ -1199,6 +1220,7 @@ muse_nvfp4_m16n8k64_w4a16_kernel(
         __syncthreads();
         if (!s_is_last) return;
 
+        pdl_trigger_secondary();
         if (t == 0) {
             float sum_lo = 0.0f, sum_hi = 0.0f;
             for (int s = 0; s < split_k; ++s) {
@@ -1212,6 +1234,7 @@ muse_nvfp4_m16n8k64_w4a16_kernel(
             out[row + nb + g + 8] = __float2bfloat16_rn(sum_hi * outer);
         }
     } else {
+        pdl_trigger_secondary();
         if (t == 0) {
             const float outer = tile_scale2[nt] * 128.0f;
             const size_t row = (size_t)tok * (size_t)N;
@@ -1258,13 +1281,13 @@ void dispatch_nvfp4_sm120_mt(
 
     dim3 grid((unsigned)n_blocks, (unsigned)split_k, (unsigned)z_blocks);
     if (split_k > 1) {
-        muse_nvfp4_sm120_cutlass_gemm_kernel<M_TILES, true><<<grid, 128, 0, stream>>>(
+        launch_kernel_pdl(muse_nvfp4_sm120_cutlass_gemm_kernel<M_TILES, true>, grid, dim3(128), 0, stream,
             act_u8, act_scale, act_scale2, w_u8, w_scale, tile_scale2,
             out, scratch, counters, T, N, K, split_k);
     } else {
-        muse_nvfp4_sm120_cutlass_gemm_kernel<M_TILES, false><<<grid, 128, 0, stream>>>(
+        launch_kernel_pdl(muse_nvfp4_sm120_cutlass_gemm_kernel<M_TILES, false>, grid, dim3(128), 0, stream,
             act_u8, act_scale, act_scale2, w_u8, w_scale, tile_scale2,
-            out, nullptr, nullptr, T, N, K, 1);
+            out, static_cast<float*>(nullptr), static_cast<int32_t*>(nullptr), T, N, K, 1);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -1361,7 +1384,8 @@ void launch_muse_nvfp4_quantize_act(
     if ((K % 64) != 0) {
         throw std::runtime_error("launch_muse_nvfp4_quantize_act: K must be a multiple of 64");
     }
-    muse_nvfp4_quantize_act_kernel<<<(unsigned)T, 256, 0, stream>>>(x, act_u8, act_scale, act_scale2, K);
+    launch_kernel_pdl(muse_nvfp4_quantize_act_kernel, dim3((unsigned)T), dim3(256), 0, stream,
+        x, act_u8, act_scale, act_scale2, K);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1424,11 +1448,11 @@ void launch_muse_nvfp4_gemm_m16n8k64_w4a16(
 
     dim3 grid((unsigned)n_blocks, (unsigned)split_k, (unsigned)T);
     if (split_k > 1) {
-        muse_nvfp4_m16n8k64_w4a16_kernel<true><<<grid, 128, 0, stream>>>(
+        launch_kernel_pdl(muse_nvfp4_m16n8k64_w4a16_kernel<true>, grid, dim3(128), 0, stream,
             x, w_u8, w_scale, tile_scale2, out, scratch, counters, N, K, split_k);
     } else {
-        muse_nvfp4_m16n8k64_w4a16_kernel<false><<<grid, 128, 0, stream>>>(
-            x, w_u8, w_scale, tile_scale2, out, nullptr, nullptr, N, K, 1);
+        launch_kernel_pdl(muse_nvfp4_m16n8k64_w4a16_kernel<false>, grid, dim3(128), 0, stream,
+            x, w_u8, w_scale, tile_scale2, out, static_cast<float*>(nullptr), static_cast<int32_t*>(nullptr), N, K, 1);
     }
     CUDA_CHECK(cudaGetLastError());
 }
