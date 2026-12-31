@@ -845,6 +845,7 @@ muse_nvfp4_quantize_act_kernel(
     }
 }
 
+#if AMPEREGEN_HAS_BLACKWELL_FP4
 // Cooperatively stage quantized activations act_u8 / act_scale for K-tile `j` into SMEM
 // matching exact PTX mma.m16n8k64 B-fragment (`sB[mt][lane]`) and SFB (`sSB[mt][g]`).
 template <int M_TILES>
@@ -883,6 +884,7 @@ __device__ __forceinline__ void load_sb_sm120_stage(
         }
     }
 }
+#endif
 
 // Native Blackwell (sm_120a / sm_121a) Block-Scaled NVFP4 TN GEMM:
 //   - Single hardware `mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64` per 64 K
