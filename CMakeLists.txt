@@ -7,6 +7,7 @@ option(AMPEREGEN_PORTABLE "Build portable x86-64-v3 binaries instead of -march=n
 option(AMPEREGEN_STATIC_DEPS "Statically link cudart, pcre2, utf8proc, libstdc++, libgcc for portable packages" OFF)
 option(AMPEREGEN_BUNDLE_CUDA "Bundle cuBLAS and cuBLASLt shared libraries in install/CPack packages" OFF)
 option(AMPEREGEN_STRIP_INSTALL "Strip installed amperegen executables (never touches bundled CUDA libs)" OFF)
+option(AMPEREGEN_ENABLE_BLACKWELL_FP4 "Upgrade sm_120/sm_121 targets to sm_120a/sm_121a for native Blackwell FP4 MMA (CUDA 12.8+)" ON)
 if(WIN32)
     option(AMPEREGEN_FETCH_TEXT_DEPS "Build static pcre2 and utf8proc via FetchContent instead of PkgConfig" ON)
 else()
@@ -31,7 +32,50 @@ else()
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
     set(CMAKE_CUDA_EXTENSIONS OFF)
-    message(STATUS "amperegen CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES}")
+
+    # Blackwell block-scaled FP4 Tensor Core MMA (mma.sync.aligned.kind::mxf4nvf4) requires
+    # arch-accelerated targets (sm_120a / sm_121a). Upgrade plain 120/121 targets on CUDA 12.8+/12.9+
+    # while leaving sm_80..sm_90 and portable virtual PTX targets untouched.
+    if(AMPEREGEN_ENABLE_BLACKWELL_FP4 AND CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA"
+       AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        foreach(_arch_var IN ITEMS CMAKE_CUDA_ARCHITECTURES CMAKE_CUDA_ARCHITECTURES_NATIVE)
+            if(DEFINED ${_arch_var} AND NOT "${${_arch_var}}" STREQUAL "")
+                set(_rewritten_archs "")
+                foreach(_a IN LISTS ${_arch_var})
+                    if(_a MATCHES "^120(-real|-virtual)?$")
+                        list(APPEND _rewritten_archs "120a-real")
+                    elseif(_a MATCHES "^121(-real|-virtual)?$"
+                           AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.9")
+                        list(APPEND _rewritten_archs "121a-real")
+                    else()
+                        list(APPEND _rewritten_archs "${_a}")
+                    endif()
+                endforeach()
+                set(${_arch_var} "${_rewritten_archs}")
+            endif()
+        endforeach()
+        if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native"
+           AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE
+           AND CMAKE_CUDA_ARCHITECTURES_NATIVE MATCHES "12[01]a-real")
+            set(CMAKE_CUDA_ARCHITECTURES "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+        endif()
+    endif()
+
+    set(AMPEREGEN_COMPILED_SM120A_FLAG 0)
+    set(AMPEREGEN_COMPILED_SM121A_FLAG 0)
+    set(_effective_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
+    if(_effective_cuda_archs STREQUAL "native" AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+        set(_effective_cuda_archs "${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+    endif()
+    foreach(_a IN LISTS _effective_cuda_archs)
+        if(_a MATCHES "^120[af](-real|-virtual)?$")
+            set(AMPEREGEN_COMPILED_SM120A_FLAG 1)
+        endif()
+        if(_a MATCHES "^121[af](-real|-virtual)?$" OR _a MATCHES "^120f(-real|-virtual)?$")
+            set(AMPEREGEN_COMPILED_SM121A_FLAG 1)
+        endif()
+    endforeach()
+    message(STATUS "amperegen CUDA architectures: ${CMAKE_CUDA_ARCHITECTURES} (Blackwell FP4: sm_120a=${AMPEREGEN_COMPILED_SM120A_FLAG}, sm_121a=${AMPEREGEN_COMPILED_SM121A_FLAG})")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -370,6 +414,8 @@ if(NOT AMPEREGEN_CPU_ONLY)
 
     target_compile_definitions(amperegen_core PUBLIC
         ${AMPEREGEN_WEIGHT_DEFINES}
+        AMPEREGEN_COMPILED_SM120A=${AMPEREGEN_COMPILED_SM120A_FLAG}
+        AMPEREGEN_COMPILED_SM121A=${AMPEREGEN_COMPILED_SM121A_FLAG}
     )
 
     target_include_directories(amperegen_core PUBLIC

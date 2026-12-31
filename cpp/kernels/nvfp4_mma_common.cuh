@@ -6,7 +6,31 @@
 //   epilogue applies scale2 * 128.0f to cancel the 2^-7 exactly.
 #include <cuda_fp16.h>
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
+
+// Compile-time guard for native Blackwell block-scaled FP4 Tensor Core MMA
+// (mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64, PTX 8.7+).
+// Active ONLY when compiling for arch/family-accelerated sm_120a/sm_120f (CUDA 12.8+)
+// or sm_121a/sm_121f (CUDA 12.9+). Always 0 on sm_80..sm_90 and plain sm_120/sm_121.
+#if defined(__CUDA_ARCH__) && defined(__CUDACC_VER_MAJOR__) && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 8)) && \
+    ((__CUDA_ARCH__ == 1200 && \
+      (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))) || \
+     (__CUDA_ARCH__ == 1210 && \
+      (defined(__CUDA_ARCH_FEAT_SM121_ALL) || defined(__CUDA_ARCH_SPECIFIC__) || defined(__CUDA_ARCH_FAMILY_SPECIFIC__))))
+#  define AMPEREGEN_HAS_BLACKWELL_FP4 1
+#else
+#  define AMPEREGEN_HAS_BLACKWELL_FP4 0
+#endif
+
+// Hardware cvt.rn.satfinite.e2m1x2.f32 PTX instruction is native on sm_120a/sm_120f (RTX 5090 / PRO 6000);
+// sm_121a (DGX Spark GB10) uses the branchless software RNE E2M1 encoder to avoid slow emulation / ptxas rejection.
+#if AMPEREGEN_HAS_BLACKWELL_FP4 && (__CUDA_ARCH__ == 1200)
+#  define AMPEREGEN_HAS_BLACKWELL_E2M1_CVT 1
+#else
+#  define AMPEREGEN_HAS_BLACKWELL_E2M1_CVT 0
+#endif
 
 namespace amperegen {
 namespace nvfp4 {
@@ -153,6 +177,99 @@ __device__ __forceinline__ void mma_nvfp4_block16_hmul2(
           "r"(*reinterpret_cast<const uint32_t*>(&a3)),
           "r"(xv.x), "r"(xv.y));
 }
+
+// ============================================================================
+// Blackwell (sm_120a / sm_121a) Block-Scaled FP4 (NVFP4 E2M1 + UE4M3) Helpers
+// ============================================================================
+
+// Branchless round-to-nearest-even FP32 -> E2M1 nibble (bit 3 = sign, bits 2:0 = magnitude 0..7).
+// Matches hardware cvt.rn.satfinite.e2m1x2.f32 bit-for-bit on all finite inputs.
+__device__ __forceinline__ uint32_t e2m1_nib_f32_rne(float v) {
+    const uint32_t u = __float_as_uint(v);
+    const uint32_t sign = (u >> 28) & 8u;
+    const uint32_t mag = u & 0x7FFFFFFFu;
+    const uint32_t code =
+        (uint32_t)(mag >= 0x3E800001u) +
+        (uint32_t)(mag >= 0x3F400000u) +
+        (uint32_t)(mag >= 0x3FA00001u) +
+        (uint32_t)(mag >= 0x3FE00000u) +
+        (uint32_t)(mag >= 0x40200001u) +
+        (uint32_t)(mag >= 0x40600000u) +
+        (uint32_t)(mag >= 0x40A00001u);
+    return sign | code;
+}
+
+// Pack 8 FP32 values into 8 contiguous E2M1 nibbles (v0 in bits 3:0 .. v7 in bits 31:28).
+// Uses native F2FP.SATFINITE.E2M1.F32 + PACK_AB_MERGE_C on sm_120a, and branchless RNE on sm_121a / sm_80..90.
+__device__ __forceinline__ uint32_t pack_f32x8_to_e2m1x8_rne(
+    float v0, float v1, float v2, float v3,
+    float v4, float v5, float v6, float v7
+) {
+#if AMPEREGEN_HAS_BLACKWELL_E2M1_CVT
+    uint32_t bits;
+    asm(
+        "{\n"
+        ".reg .b8 byte0, byte1, byte2, byte3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte1, %4, %3;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte2, %6, %5;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 byte3, %8, %7;\n"
+        "mov.b32 %0, {byte0, byte1, byte2, byte3};\n"
+        "}\n"
+        : "=r"(bits)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3),
+          "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+    return bits;
+#else
+    return (e2m1_nib_f32_rne(v0) <<  0) |
+           (e2m1_nib_f32_rne(v1) <<  4) |
+           (e2m1_nib_f32_rne(v2) <<  8) |
+           (e2m1_nib_f32_rne(v3) << 12) |
+           (e2m1_nib_f32_rne(v4) << 16) |
+           (e2m1_nib_f32_rne(v5) << 20) |
+           (e2m1_nib_f32_rne(v6) << 24) |
+           (e2m1_nib_f32_rne(v7) << 28);
+#endif
+}
+
+// Convert non-negative FP32 -> unsigned FP8 UE4M3 (0x00..0x7E, max finite 448.0, bit 7 always 0).
+__device__ __forceinline__ uint8_t f32_to_ue4m3_rn(float v) {
+    v = fminf(fmaxf(v, 0.0f), 448.0f);
+    return static_cast<uint8_t>(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3) & 0x7Fu);
+}
+
+#if AMPEREGEN_HAS_BLACKWELL_FP4
+// Native Blackwell sm_120a/sm_121a NVFP4 block-scaled MMA (16x8x64, E2M1 x E2M1, UE4M3 block-16 scales):
+//   A (16x64 E2M1, row-major): lane (g=lane>>2, t=lane&3) holds:
+//     a0 = row g,   k =  0 + 8*t + (0..7)
+//     a1 = row g+8, k =  0 + 8*t + (0..7)
+//     a2 = row g,   k = 32 + 8*t + (0..7)
+//     a3 = row g+8, k = 32 + 8*t + (0..7)
+//   B (64x8 E2M1, col-major): lane (g, t) holds:
+//     b0 = col g,   k =  0 + 8*t + (0..7)
+//     b1 = col g,   k = 32 + 8*t + (0..7)
+//   SFA (16x4 UE4M3, scale_vec::4X, tidA=0, bidA=0):
+//     lane (g, t=0) supplies row g   scales {k_blk=0..3}; lane (g, t=1) supplies row g+8 scales {k_blk=0..3}
+//   SFB (4x8 UE4M3, scale_vec::4X, tidB=0, bidB=0):
+//     lane (g, t=0) supplies col g   scales {k_blk=0..3}
+//   D/C (16x8 FP32): standard SM80_16x8_Row accumulator layout.
+__device__ __forceinline__ void mma_nvfp4_m16n8k64_ue4m3(
+    float& c0, float& c1, float& c2, float& c3,
+    uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+    uint32_t b0, uint32_t b1,
+    uint32_t sfa, uint32_t sfb
+) {
+    constexpr uint16_t kZero = 0u;
+    asm volatile(
+        "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3),
+          "r"(b0), "r"(b1),
+          "r"(sfa), "h"(kZero), "h"(kZero),
+          "r"(sfb), "h"(kZero), "h"(kZero));
+}
+#endif
 
 __device__ __forceinline__ float subwarp_sum16(float v) {
     #pragma unroll

@@ -36,6 +36,7 @@ struct MuseGlimmerNvfp4Fused {
     float* tile_s2 = nullptr;  // [N/16] per-tile global scale
     size_t N = 0;
     size_t K = 0;
+    bool m16n8k64_layout = false; // true when u8 is packed in native Blackwell m16n8k64 layout
     std::vector<Source> sources;
 };
 

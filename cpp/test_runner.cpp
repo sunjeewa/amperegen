@@ -4975,6 +4975,19 @@ int main(int argc, char** argv) {
         else if (a == "--draft-bf16") draft_fp8 = false;
         else if (a == "--bf16-lm-draft") fp8_lm_draft = false;
         else if (a == "--no-graph") use_graph = false;
+        else if (a == "--blackwell-fp4") {
+            std::string val = "on";
+            if (i + 1 < argc && argv[i + 1][0] != '-') {
+                val = argv[++i];
+            }
+            BlackwellFp4Mode bmode = BlackwellFp4Mode::Auto;
+            if (!parse_blackwell_fp4_mode(val, bmode)) {
+                fprintf(stderr, "FATAL: Invalid --blackwell-fp4 value '%s' (expected: auto | on | off)\n",
+                        val.c_str());
+                return 1;
+            }
+            set_blackwell_fp4_mode(bmode);
+        }
     }
 
     try {

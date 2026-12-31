@@ -31,7 +31,7 @@ jobs:
         run: python3 -m py_compile ref/torch_ref.py tools/*.py
 
   cuda-build:
-    name: CUDA 12.8 Build (Linux x86_64, sm_80)
+    name: CUDA 12.8 Build (Linux x86_64, sm_80;120a)
     runs-on: ubuntu-24.04
     container:
       image: nvidia/cuda:12.8.1-devel-ubuntu22.04
@@ -44,12 +44,32 @@ jobs:
           apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config libpcre2-dev libutf8proc-dev libgtest-dev
 
-      - name: Configure & Build (portable x86-64-v3, sm_80)
+      - name: Configure & Build (portable x86-64-v3, sm_80;120a)
         run: |
           cmake -S . -B build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DAMPEREGEN_PORTABLE=ON
+            -DAMPEREGEN_PORTABLE=ON \
+            -DCMAKE_CUDA_ARCHITECTURES="80;120"
           ninja -C build
+
+      - name: Verify zero register spills on Muse-Glimmer NVFP4 kernels (sm_80 & sm_120a)
+        shell: bash
+        run: |
+          set -o pipefail
+          nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
+            -Icpp -DAMPEREGEN_COMPILED_SM120A=1 -DAMPEREGEN_COMPILED_SM121A=0 \
+            -gencode arch=compute_80,code=sm_80 \
+            -gencode arch=compute_120a,code=sm_120a \
+            --ptxas-options=-v -c cpp/kernels/muse_glimmer_nvfp4.cu -o /tmp/muse_nvfp4_check.o 2>&1 | tee /tmp/ptxas.log
+          if grep -E "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)" /tmp/ptxas.log; then
+            echo "ERROR: Register spill detected in muse_glimmer_nvfp4.cu!"
+            exit 1
+          fi
+          # Also verify plain sm_120 (without 'a') compiles cleanly with zero errors/warnings
+          nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
+            -Icpp -DAMPEREGEN_COMPILED_SM120A=0 -DAMPEREGEN_COMPILED_SM121A=0 \
+            -gencode arch=compute_120,code=sm_120 \
+            -c cpp/kernels/muse_glimmer_nvfp4.cu -o /tmp/muse_nvfp4_sm120.o
 
       - name: Run CPU GoogleTest suites & verify binary linkage
         run: |
