@@ -103,7 +103,7 @@ __global__ void muse_normed_embed_lookup_kernel(
 // ============================================================================
 template <bool GEMMA_PLUS_ONE>
 __global__ void muse_rmsnorm_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
     int num_tokens,
@@ -155,7 +155,7 @@ __global__ void muse_rmsnorm_kernel(
 // ============================================================================
 template <bool NEXT_PLUS_ONE>
 __global__ void muse_post_norm_add_next_norm_kernel(
-    const __nv_bfloat16* __restrict__ sub_out,
+    const __nv_bfloat16* sub_out,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ post_w,
     const __nv_bfloat16* __restrict__ next_w,

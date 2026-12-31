@@ -271,33 +271,48 @@ struct L2PinState {
     size_t max_persist_bytes = 0;
     size_t max_window_bytes = 0;
     size_t reserved_persist_bytes = 0;
-    bool supported = false; // true when L2 >= 48 MiB, persisting L2 > 0, and AMPEREGEN_L2_PIN != off
+    bool supported = false; // true when opted in, L2 >= 48 MiB, and persisting L2 > 0
 };
 
+// Persistent L2 cache pinning is OPT-IN (AMPEREGEN_L2_PIN=1/on/true). Reserving a large L2 set-aside
+// by default starves weights/activations of untouched kernels (measured on RTX 5090: HC +17%,
+// MoE route +26%, GDN out +23% with a 50% set-aside), so the out-of-the-box default is off.
 inline bool l2_pin_env_enabled() {
     if (const char* env = std::getenv("AMPEREGEN_L2_PIN")) {
-        if (std::string(env) == "0" || std::string(env) == "off" ||
-            std::string(env) == "OFF" || std::string(env) == "false" ||
-            std::string(env) == "FALSE") {
-            return false;
-        }
+        const std::string v(env);
+        return v == "1" || v == "on" || v == "ON" || v == "true" || v == "TRUE";
     }
-    return true;
+    return false;
+}
+
+inline L2PinState& l2_pin_cached_state() {
+    static L2PinState state{};
+    return state;
+}
+
+inline bool& l2_pin_initialized_flag() {
+    static bool initialized = false;
+    return initialized;
 }
 
 // Query & reserve persistent L2 cache capacity on GPUs with >= 48 MiB L2 (e.g. RTX 4090 72 MiB,
 // RTX 5090 96 MiB, H100 50 MiB, B200 126 MiB). Safe no-op on smaller L2 GPUs (e.g. 40 MiB A100/CMP 170HX)
-// or when AMPEREGEN_L2_PIN=off. Must be called outside CUDA graph capture.
-inline L2PinState configure_l2_persisting_cache(size_t requested_bytes = 0, bool log_once = true) {
-    static L2PinState cached{};
-    static bool initialized = false;
+// and unless opted in via AMPEREGEN_L2_PIN=on (or force_enable=true for tests/tools).
+// Default set-aside is 25% of L2 (capped by the device max). Must be called outside CUDA graph capture.
+inline L2PinState configure_l2_persisting_cache(
+    size_t requested_bytes = 0,
+    bool log_once = true,
+    bool force_enable = false
+) {
     static bool logged = false;
-
-    if (!l2_pin_env_enabled()) {
+    if (!force_enable && !l2_pin_env_enabled()) {
         return L2PinState{};
     }
 
+    L2PinState& cached = l2_pin_cached_state();
+    bool& initialized = l2_pin_initialized_flag();
     if (!initialized) {
+        cached = L2PinState{};
         int dev = 0;
         int l2_sz = 0, max_persist = 0, max_win = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
@@ -311,7 +326,7 @@ inline L2PinState configure_l2_persisting_cache(size_t requested_bytes = 0, bool
             if (cached.l2_bytes >= MIN_L2_BYTES &&
                 cached.max_persist_bytes > 0 &&
                 cached.max_window_bytes > 0) {
-                size_t target = (requested_bytes > 0) ? requested_bytes : (cached.l2_bytes / 2);
+                size_t target = (requested_bytes > 0) ? requested_bytes : (cached.l2_bytes / 4);
                 if (target > cached.max_persist_bytes) target = cached.max_persist_bytes;
                 if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) == cudaSuccess) {
                     cached.reserved_persist_bytes = target;
@@ -338,16 +353,18 @@ inline L2PinState configure_l2_persisting_cache(size_t requested_bytes = 0, bool
 
 // Pin a contiguous device memory window in persistent L2 cache for all subsequent launches on `stream`.
 // Must be called outside CUDA graph capture (graph launches automatically inherit the stream's L2 policy
-// or persist set-aside lines across decode steps). Gracefully no-ops on <48 MiB L2 GPUs or during capture.
+// or persist set-aside lines across decode steps). Gracefully no-ops when not opted in, on <48 MiB L2 GPUs,
+// or during capture.
 inline bool pin_l2_window(
     cudaStream_t stream,
     const void* base_ptr,
     size_t num_bytes,
     float hit_ratio = 1.0f,
-    const char* label = nullptr
+    const char* label = nullptr,
+    bool force_enable = false
 ) {
     if (!stream || !base_ptr || num_bytes == 0) return false;
-    L2PinState st = configure_l2_persisting_cache();
+    L2PinState st = configure_l2_persisting_cache(0, true, force_enable);
     if (!st.supported || st.reserved_persist_bytes == 0) return false;
 
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
@@ -371,7 +388,7 @@ inline bool pin_l2_window(
     attr.accessPolicyWindow.num_bytes = win_bytes;
     attr.accessPolicyWindow.hitRatio = hr;
     attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
     if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
         cudaGetLastError();
         return false;
@@ -398,6 +415,18 @@ inline void reset_l2_window(cudaStream_t stream) {
     if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
         cudaGetLastError();
     }
+}
+
+// Release the persisting L2 set-aside (limit -> 0, flush persisting lines) and forget the cached state,
+// so a later configure_l2_persisting_cache() re-queries from scratch. Must be called outside capture.
+inline void release_l2_persisting_cache() {
+    L2PinState& cached = l2_pin_cached_state();
+    if (cached.supported) {
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) cudaGetLastError();
+        if (cudaCtxResetPersistingL2Cache() != cudaSuccess) cudaGetLastError();
+    }
+    cached = L2PinState{};
+    l2_pin_initialized_flag() = false;
 }
 
 struct CudaContext {
@@ -438,7 +467,8 @@ struct CudaContext {
     }
 
     void destroy() {
-        if (stream) reset_l2_window(stream);
+        // Only touch the stream access-policy window when pinning was actually configured.
+        if (stream && l2_pin_cached_state().supported) reset_l2_window(stream);
         if (cublas_workspace) { cudaFree(cublas_workspace); cublas_workspace = nullptr; }
         if (cublas_lt) { cublasLtDestroy(cublas_lt); cublas_lt = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }

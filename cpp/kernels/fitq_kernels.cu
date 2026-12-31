@@ -459,7 +459,7 @@ __device__ __forceinline__ void epilogue_warp_rot128_store_f32_weighted(
 template <typename InT, bool DO_ROT128>
 __global__ void __launch_bounds__(256, 4)
 fitq_rot128_quant_a8_b128_kernel(
-    const InT* __restrict__ x_in,         // [M, K]
+    const InT* x_in,                      // [M, K] (PDL producer-written: no __restrict__)
     const uint32_t* __restrict__ in_signs,// [K / 32] or nullptr
     int8_t* __restrict__ a_i8_out,        // [M, K]
     float* __restrict__ act_scale_out,    // [M, K / 128]
@@ -820,9 +820,10 @@ __device__ __forceinline__ void decode_fitq2_tile_k32_smem(
 template <int CODE_ID, int BM, int WARPS, int NI, bool SPLIT_K, bool OUT_F32 = false, bool SUB_K16 = false>
 __global__ void __launch_bounds__(WARPS * 32)
 fitq_gemm_m16n8k32_kernel(
-    const int8_t* __restrict__ a_i8,        // [M, K]
-    const float* __restrict__ act_scale,    // [M, n_a8_blks]
-    const float* __restrict__ act_wsum,     // [M]
+    // PDL producer-written inputs: no __restrict__ (coherent loads after pdl_wait()).
+    const int8_t* a_i8,                     // [M, K]
+    const float* act_scale,                 // [M, n_a8_blks]
+    const float* act_wsum,                  // [M]
     const void* __restrict__ w_data,
     const float* __restrict__ s_row_eff,    // [N]
     const uint32_t* __restrict__ out_signs, // [ceil(N/32)] or nullptr
@@ -889,8 +890,8 @@ fitq_gemm_m16n8k32_kernel(
         for (int mi = 0; mi < NM; ++mi) {
             int gm0 = m_base + mi * 8 + tgrp * 2;
             int gm1 = gm0 + 1;
-            float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + blk_idx) : 0.0f;
-            float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + blk_idx) : 0.0f;
+            float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + blk_idx] : 0.0f;
+            float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + blk_idx] : 0.0f;
             #pragma unroll
             for (int ni = 0; ni < NI; ++ni) {
                 acc_f32[ni][mi][0] = fmaf(static_cast<float>(acc_blk[ni][mi][0]), sc0, acc_f32[ni][mi][0]);
@@ -928,8 +929,8 @@ fitq_gemm_m16n8k32_kernel(
                     __syncwarp();
                     const int kb4 = kb >> 2;
                     const int rem4 = min(8, k4 - kb4);
-                    uint32_t b0 = (valid_m && tgrp < rem4) ? __ldg(a_row + kb4 + tgrp) : 0u;
-                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? __ldg(a_row + kb4 + 4 + tgrp) : 0u;
+                    uint32_t b0 = (valid_m && tgrp < rem4) ? a_row[kb4 + tgrp] : 0u;
+                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? a_row[kb4 + 4 + tgrp] : 0u;
                     uint32_t a0, a1, a2, a3;
                     decode_fitq2_tile_k32_smem<CODE_ID>(sh.kloop.s_w[wid][st], row_tile0, kb, N, K, lane, a0, a1, a2, a3);
                     if constexpr (SUB_K16) {
@@ -959,8 +960,8 @@ fitq_gemm_m16n8k32_kernel(
 
                     const int kb4 = kb >> 2;
                     const int rem4 = min(8, k4 - kb4);
-                    uint32_t b0 = (valid_m && tgrp < rem4) ? __ldg(a_row + kb4 + tgrp) : 0u;
-                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? __ldg(a_row + kb4 + 4 + tgrp) : 0u;
+                    uint32_t b0 = (valid_m && tgrp < rem4) ? a_row[kb4 + tgrp] : 0u;
+                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? a_row[kb4 + 4 + tgrp] : 0u;
 
                     uint32_t a0, a1, a2, a3;
                     decode_fitq2_tile_k32_smem<CODE_ID>(sh.kloop.s_w[wid][0], row_tile0 + 0, kb, N, K, lane, a0, a1, a2, a3);
@@ -968,8 +969,8 @@ fitq_gemm_m16n8k32_kernel(
                         int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                         mma_s8_m16n8k32(a0, a1, 0u, 0u, b0, 0u, t0, t1, t2, t3);
                         int gm0 = m_base + tgrp * 2, gm1 = gm0 + 1;
-                        float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                        float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                        float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                        float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                         acc_f32[0][0][0] = fmaf((float)t0, sc0, acc_f32[0][0][0]);
                         acc_f32[0][0][1] = fmaf((float)t1, sc1, acc_f32[0][0][1]);
                         acc_f32[0][0][2] = fmaf((float)t2, sc0, acc_f32[0][0][2]);
@@ -977,8 +978,8 @@ fitq_gemm_m16n8k32_kernel(
                         if (kb + 16 < k_end) {
                             t0 = t1 = t2 = t3 = 0;
                             mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1, t0, t1, t2, t3);
-                            sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                            sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                            sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                            sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                             acc_f32[0][0][0] = fmaf((float)t0, sc0, acc_f32[0][0][0]);
                             acc_f32[0][0][1] = fmaf((float)t1, sc1, acc_f32[0][0][1]);
                             acc_f32[0][0][2] = fmaf((float)t2, sc0, acc_f32[0][0][2]);
@@ -1002,8 +1003,8 @@ fitq_gemm_m16n8k32_kernel(
                         int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                         mma_s8_m16n8k32(a0, a1, 0u, 0u, b0, 0u, t0, t1, t2, t3);
                         int gm0 = m_base + tgrp * 2, gm1 = gm0 + 1;
-                        float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                        float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                        float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                        float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                         acc_f32[1][0][0] = fmaf((float)t0, sc0, acc_f32[1][0][0]);
                         acc_f32[1][0][1] = fmaf((float)t1, sc1, acc_f32[1][0][1]);
                         acc_f32[1][0][2] = fmaf((float)t2, sc0, acc_f32[1][0][2]);
@@ -1011,8 +1012,8 @@ fitq_gemm_m16n8k32_kernel(
                         if (kb + 16 < k_end) {
                             t0 = t1 = t2 = t3 = 0;
                             mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1, t0, t1, t2, t3);
-                            sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                            sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                            sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                            sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                             acc_f32[1][0][0] = fmaf((float)t0, sc0, acc_f32[1][0][0]);
                             acc_f32[1][0][1] = fmaf((float)t1, sc1, acc_f32[1][0][1]);
                             acc_f32[1][0][2] = fmaf((float)t2, sc0, acc_f32[1][0][2]);
@@ -1073,8 +1074,8 @@ fitq_gemm_m16n8k32_kernel(
                         int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                         mma_s8_m16n8k32(a0, a1, 0u, 0u, b0_arr[mi], 0u, t0, t1, t2, t3);
                         int gm0 = m_base + mi * 8 + tgrp * 2, gm1 = gm0 + 1;
-                        float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                        float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                        float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                        float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                         acc_f32[0][mi][0] = fmaf((float)t0, sc0, acc_f32[0][mi][0]);
                         acc_f32[0][mi][1] = fmaf((float)t1, sc1, acc_f32[0][mi][1]);
                         acc_f32[0][mi][2] = fmaf((float)t2, sc0, acc_f32[0][mi][2]);
@@ -1082,8 +1083,8 @@ fitq_gemm_m16n8k32_kernel(
                         if (kb + 16 < k_end) {
                             t0 = t1 = t2 = t3 = 0;
                             mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1_arr[mi], t0, t1, t2, t3);
-                            sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                            sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                            sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                            sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                             acc_f32[0][mi][0] = fmaf((float)t0, sc0, acc_f32[0][mi][0]);
                             acc_f32[0][mi][1] = fmaf((float)t1, sc1, acc_f32[0][mi][1]);
                             acc_f32[0][mi][2] = fmaf((float)t2, sc0, acc_f32[0][mi][2]);
@@ -1112,8 +1113,8 @@ fitq_gemm_m16n8k32_kernel(
                             int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                             mma_s8_m16n8k32(a0, a1, 0u, 0u, b0_arr[mi], 0u, t0, t1, t2, t3);
                             int gm0 = m_base + mi * 8 + tgrp * 2, gm1 = gm0 + 1;
-                            float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                            float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                            float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                            float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                             acc_f32[1][mi][0] = fmaf((float)t0, sc0, acc_f32[1][mi][0]);
                             acc_f32[1][mi][1] = fmaf((float)t1, sc1, acc_f32[1][mi][1]);
                             acc_f32[1][mi][2] = fmaf((float)t2, sc0, acc_f32[1][mi][2]);
@@ -1121,8 +1122,8 @@ fitq_gemm_m16n8k32_kernel(
                             if (kb + 16 < k_end) {
                                 t0 = t1 = t2 = t3 = 0;
                                 mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1_arr[mi], t0, t1, t2, t3);
-                                sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                                sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                                sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                                sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                                 acc_f32[1][mi][0] = fmaf((float)t0, sc0, acc_f32[1][mi][0]);
                                 acc_f32[1][mi][1] = fmaf((float)t1, sc1, acc_f32[1][mi][1]);
                                 acc_f32[1][mi][2] = fmaf((float)t2, sc0, acc_f32[1][mi][2]);
@@ -1256,8 +1257,9 @@ fitq_gemm_m16n8k32_kernel(
 // Split-K reduction + factored centre + s_row_eff + rot_out epilogue -> BF16
 __global__ void __launch_bounds__(128)
 fitq_splitk_reduce_epilogue_kernel(
-    const float* __restrict__ splitk_buf,   // [split_k, M, N]
-    const float* __restrict__ act_wsum,     // [M]
+    // PDL producer-written inputs: no __restrict__ (coherent loads after pdl_wait()).
+    const float* splitk_buf,                // [split_k, M, N]
+    const float* act_wsum,                  // [M]
     const float* __restrict__ s_row_eff,    // [N]
     const uint32_t* __restrict__ out_signs, // [ceil(N/32)] or nullptr
     __nv_bfloat16* __restrict__ Y,          // [M, ld_y]

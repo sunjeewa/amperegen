@@ -107,7 +107,7 @@ __device__ __forceinline__ float block_reduce_sum(float v) {
 // ============================================================================
 template <bool GEMMA_PLUS_ONE, bool FUSED_ADD>
 __global__ void rmsnorm_5120_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
@@ -387,7 +387,7 @@ void launch_attn_output_gate(
 // K9a: SwiGLU silu_mul (gate_up [T, 2*inter] -> out [T, inter])
 // ============================================================================
 __global__ void silu_mul_kernel(
-    const __nv_bfloat162* __restrict__ gate_up,
+    const __nv_bfloat162* gate_up,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat162* __restrict__ out,
     int T,
     int inter2

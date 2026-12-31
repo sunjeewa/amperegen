@@ -384,8 +384,9 @@ __global__ void qwen4_hc_inject_add_kernel(
 __global__ void __launch_bounds__(256)
 qwen4_hc_inject_add_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ h_inout,
-    const __nv_bfloat16* __restrict__ sub_out,
-    const __nv_bfloat16* __restrict__ inj_logits,
+    // PDL consumer: producer-written inputs are NOT __restrict__ (no ld.global.nc hoisted above pdl_wait()).
+    const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* inj_logits,
     const __nv_bfloat16* __restrict__ next_norm_w,
     __nv_bfloat16* __restrict__ next_hc_normed,
     int T,
@@ -449,7 +450,7 @@ qwen4_hc_inject_add_rmsnorm_kernel(
 __global__ void __launch_bounds__(256)
 qwen4_hc_inject_add_rmsnorm_inj_kernel(
     __nv_bfloat16* __restrict__ h_inout,
-    const __nv_bfloat16* __restrict__ sub_out,
+    const __nv_bfloat16* sub_out,             // PDL producer-written: no __restrict__
     const __nv_bfloat16* inj_logits,
     const __nv_bfloat16* __restrict__ next_norm_w,
     const __nv_bfloat16* __restrict__ next_w_inject,
@@ -589,7 +590,7 @@ __device__ __forceinline__ float dot8_f(const float a[8], const float b[8]) {
 template <int M_CONST>
 __global__ void __launch_bounds__(256, 6)
 qwen4_hc_down_inj_fused_kernel(
-    const __nv_bfloat16* __restrict__ x,          // [M, 8192]
+    const __nv_bfloat16* x,                       // [M, 8192] (PDL producer-written: coherent loads)
     const __nv_bfloat16* __restrict__ w_down_inj, // [260 or 256, 8192]
     __nv_bfloat16* __restrict__ down_out,         // [M, 256]
     __nv_bfloat16* __restrict__ inj_out           // [M, 4] (nullable)
@@ -623,7 +624,7 @@ qwen4_hc_down_inj_fused_kernel(
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             float xf[8];
-            unpack_bf16x8(__ldg(x4 + (size_t)m * K_VEC + idx), xf);
+            unpack_bf16x8(x4[(size_t)m * K_VEC + idx], xf);
             acc[m] += dot8_f(wf, xf);
         }
     }
@@ -661,7 +662,7 @@ qwen4_hc_down_inj_fused_kernel(
 template <int SK>
 __global__ void __launch_bounds__(256)
 qwen4_hc_down_inj_tc_kernel(
-    const __nv_bfloat16* __restrict__ x,          // [M, 8192]
+    const __nv_bfloat16* x,                       // [M, 8192] (PDL producer-written: coherent loads)
     const __nv_bfloat16* __restrict__ w_down_inj, // [260 or 256, 8192]
     __nv_bfloat16* __restrict__ down_out,         // [M, 256]
     __nv_bfloat16* __restrict__ inj_out,          // [M, 4] (nullable)
@@ -705,7 +706,7 @@ qwen4_hc_down_inj_tc_kernel(
     #pragma unroll
     for (int it = 0; it < ITERS; ++it) {
         int kv = kv_base + it * 4;
-        xv[it]  = x4_g  ? __ldg(x4_g + kv)   : make_uint4(0, 0, 0, 0);
+        xv[it]  = x4_g  ? x4_g[kv] : make_uint4(0, 0, 0, 0);
     }
 
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
@@ -778,9 +779,9 @@ qwen4_hc_down_inj_tc_kernel(
 // ============================================================================
 __global__ void __launch_bounds__(256)
 qwen4_hc_up_mix_tc_kernel(
-    const __nv_bfloat16* __restrict__ hc_down,   // [M, 256]
+    const __nv_bfloat16* hc_down,                // [M, 256]  (PDL producer-written: coherent loads)
     const __nv_bfloat16* __restrict__ w_up,      // [8192, 256]
-    const __nv_bfloat16* __restrict__ hc_normed, // [M, 8192]
+    const __nv_bfloat16* hc_normed,              // [M, 8192] (PDL producer-written: coherent loads)
     __nv_bfloat16* __restrict__ mixed_out,       // [M, 2048]
     int M
 ) {
@@ -826,7 +827,7 @@ qwen4_hc_up_mix_tc_kernel(
     {
         int m = tid >> 5;
         int kv = (tid & 31) << 3;
-        uint4 v = (m < M) ? __ldg(reinterpret_cast<const uint4*>(hc_down + (size_t)m * R + kv))
+        uint4 v = (m < M) ? *reinterpret_cast<const uint4*>(hc_down + (size_t)m * R + kv)
                           : make_uint4(0, 0, 0, 0);
         *reinterpret_cast<uint4*>(&sh.sDown[m][kv]) = v;
     }
@@ -883,7 +884,7 @@ qwen4_hc_up_mix_tc_kernel(
         #pragma unroll
         for (int cc = 0; cc < 4; ++cc) {
             float u = __bfloat162float(__float2bfloat16(sh.sUp[0][cc][dl][m] + sh.sUp[1][cc][dl][m]));
-            float h = __bfloat162float(__ldg(&hc_normed[(size_t)m * HCH + cc * H + d]));
+            float h = __bfloat162float(hc_normed[(size_t)m * HCH + cc * H + d]);
             acc = fmaf(sigmoid_f(u), h, acc);
         }
         mixed_out[(size_t)m * H + d] = __float2bfloat16(acc * (1.0f / (float)Qwen4Config::HC_COUNT));

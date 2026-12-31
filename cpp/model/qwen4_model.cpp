@@ -233,7 +233,6 @@ void q4_run_qsa_qkv(
 void Qwen4Model::init_context() {
     ctx.init();
     bf16_gemm_ensure_scratch();
-    qwen4_moe_ensure_scratch();
 }
 
 void Qwen4Model::load_weights(

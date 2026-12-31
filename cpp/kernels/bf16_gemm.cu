@@ -39,7 +39,7 @@ __device__ __forceinline__ float apply_softcap(float v, float softcap, float inv
 template <int WARPS_N, int NT, int M_TILES, bool HAS_SPLITK>
 __global__ void __launch_bounds__(WARPS_N * 32)
 bf16_tc_gemm_tn_kernel(
-    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* A,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     const __nv_bfloat16* __restrict__ B,
     __nv_bfloat16* __restrict__ C_bf16,
     float* __restrict__ C_f32,
@@ -271,7 +271,7 @@ bf16_tc_gemm_tn_kernel(
 template <int WARPS_K, int NT, int M_TILES>
 __global__ void __launch_bounds__(WARPS_K * 32)
 bf16_tc_gemm_warpk_kernel(
-    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* A,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     const __nv_bfloat16* __restrict__ B,
     __nv_bfloat16* __restrict__ C_bf16,
     float* __restrict__ C_f32,
@@ -461,7 +461,7 @@ bf16_tc_gemm_warpk_kernel(
 }
 
 __global__ void bf16_splitk_reduce_kernel(
-    const float* __restrict__ Y_split,
+    const float* Y_split,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat16* __restrict__ C_bf16,
     float* __restrict__ C_f32,
     size_t total_elems,

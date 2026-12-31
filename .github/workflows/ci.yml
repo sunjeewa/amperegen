@@ -56,7 +56,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          for src in cpp/kernels/muse_glimmer_nvfp4.cu cpp/kernels/qwen4_moe.cu; do
+          for src in cpp/kernels/muse_glimmer_nvfp4.cu cpp/kernels/qwen4_moe.cu cpp/kernels/qwen4_hc_ple.cu; do
             base=$(basename "$src" .cu)
             echo "=== ptxas -v spill check: $src (sm_80 & sm_120a) ==="
             nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
@@ -69,11 +69,11 @@ jobs:
                 echo "ERROR: Register spill detected in $src!"
                 exit 1
               fi
-            else
+            elif [ "$base" = "qwen4_moe" ]; then
               awk '
                 /Compiling entry function / {
                   cur = $0
-                  in_target = (cur ~ /(sm120|quantize_k512|quantize_k2048|sh_down_sum8|sum8_kernel|scatter_reduce)/)
+                  in_target = (cur ~ /(sm120|nvfp4_w13_tc|nvfp4_w2_tc|quantize_k512|quantize_k2048|sh_down_sum8|sum8_kernel|scatter_reduce)/)
                   if (in_target) checked++
                   next
                 }
@@ -82,7 +82,28 @@ jobs:
                   bad++
                 }
                 END {
-                  print "Checked " (checked + 0) " Blackwell/PDL kernel instantiations in qwen4_moe.cu."
+                  print "Checked " (checked + 0) " Blackwell/W4A16/PDL kernel instantiations in qwen4_moe.cu."
+                  if (checked < 40) {
+                    print "ERROR: Expected >=40 checked instantiations, got " (checked + 0)
+                    exit 1
+                  }
+                  if (bad > 0) exit 1
+                }
+              ' "/tmp/ptxas_${base}.log"
+            else
+              awk '
+                /Compiling entry function / {
+                  cur = $0
+                  in_target = (cur ~ /(hc_inject_add_rmsnorm|hc_down_inj_fused|hc_down_inj_tc|hc_up_mix_tc)/)
+                  if (in_target) checked++
+                  next
+                }
+                in_target && /([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)/ {
+                  print "ERROR: Register spill detected in " cur ": " $0
+                  bad++
+                }
+                END {
+                  print "Checked " (checked + 0) " PDL HC kernel instantiations in qwen4_hc_ple.cu."
                   if (checked < 20) {
                     print "ERROR: Expected >=20 checked instantiations, got " (checked + 0)
                     exit 1

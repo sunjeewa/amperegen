@@ -667,15 +667,13 @@ void qwen4_moe_add_shared_gated_launch(
     int T,
     cudaStream_t stream);
 
-// Pre-allocate small static Blackwell MoE activation scratch before CUDA graph capture (idempotent).
-void qwen4_moe_ensure_scratch();
-
 // Fused sm_80 / Blackwell sm_120a NVFP4 MoE Decode (T <= 16, 100% CUDA-graph safe, auto expert-grouped for T >= 2!)
 // w13 layout: [256, 1024, 1024] u8 (rows 0..511 gate, 512..1023 up), w13_scale2 [256, 2]
 // If out == nullptr: skips moe_sum8 (caller fuses sum8 into qwen4_moe_sh_down_sum8_tc_launch!).
 // If already_grouped == true: skips group_experts kernel (already done by route_topk8_and_group!).
-// If m16n8k64_layout == true: weights are packed via muse_pack_nvfp4_u8_m16n8k64_launch and
-// dispatched to native Blackwell sm_120a/sm_121a m16n8k64 block-scaled FP4 Tensor Core MMA.
+// If m16n8k64_layout == true: weights are packed via muse_pack_nvfp4_u8_m16n8k64_launch (Layout-2, shared
+// with the Blackwell W4A4 prefill) and read directly by W4A16 mma.m16n8k16 HMMA on every sm_80+ GPU
+// (0 extra VRAM, 0 activation quantizers, exact for normal + subnormal scales, bit-exact T=1 vs T=8).
 void qwen4_moe_nvfp4_decode_launch(
     const __nv_bfloat16* x,           // [T, 2048]
     const int32_t* topk_ids,          // [T * 8]

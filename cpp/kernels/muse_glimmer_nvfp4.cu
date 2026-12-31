@@ -217,16 +217,18 @@ __device__ __forceinline__ uint32_t ld_w_stream_u32(const uint32_t* ptr, uint64_
 }
 #endif
 
+// Coherent + volatile activation loads: no .nc so ptxas cannot hoist them above pdl_wait()
+// or serve stale non-coherent cache lines written by the preceding PDL producer kernel.
 __device__ __forceinline__ uint4 ld_x_persist_u4(const uint4* ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint4 v;
-    asm("ld.global.nc.L1::evict_last.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+    asm volatile("ld.global.L1::evict_last.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
         : "l"(ptr), "l"(policy));
     return v;
 #else
     (void)policy;
-    return __ldg(ptr);
+    return *ptr;
 #endif
 }
 
@@ -234,13 +236,13 @@ __device__ __forceinline__ uint4 ld_x_persist_u4(const uint4* ptr, uint64_t poli
 __device__ __forceinline__ uint32_t ld_x_persist_u32(const uint32_t* ptr, uint64_t policy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint32_t v;
-    asm("ld.global.nc.L1::evict_last.L2::cache_hint.u32 %0, [%1], %2;"
+    asm volatile("ld.global.L1::evict_last.L2::cache_hint.u32 %0, [%1], %2;"
         : "=r"(v)
         : "l"(ptr), "l"(policy));
     return v;
 #else
     (void)policy;
-    return __ldg(ptr);
+    return *ptr;
 #endif
 }
 #endif
@@ -321,7 +323,7 @@ __device__ __forceinline__ float e2m1_nibble_to_f32(uint32_t nib) {
 // bank-conflict-free MMA-B-paired FP16 uint2 sX[M_TILES][4][32] with X_SCALE = 1.0f.
 template <int M_TILES>
 __device__ __forceinline__ void load_sx_stage(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,
     uint2 (&sX)[M_TILES][4][32],
     int tok0, int cnt, int K, int j, int tid,
     uint64_t x_policy
@@ -369,7 +371,7 @@ __device__ __forceinline__ void load_sx_stage(
 template <int M_TILES, bool ALL_NORMAL_SCALES, bool HAS_SPLITK>
 __global__ void __launch_bounds__(128)
 muse_nvfp4_cutlass_gemm_kernel(
-    const __nv_bfloat16* __restrict__ x,        // [T, K]
+    const __nv_bfloat16* x,                     // [T, K] (PDL producer-written: coherent loads)
     const uint8_t* __restrict__ w_u8,           // packed uint4[N/16, K/64, 32]
     const uint8_t* __restrict__ w_scale,        // packed uint2[N/16, K/64, 8]
     const float* __restrict__ tile_scale2,      // [N/16] per-tile global scale
@@ -773,7 +775,7 @@ muse_dequant_nvfp4_m16n8k64_kernel(
 // Per-row global scale: row_s2 = row_amax / (6.0 * 448.0), keeping normal UE4M3 precision from 1e-12 to >1e4.
 __global__ void __launch_bounds__(256)
 muse_nvfp4_quantize_act_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,  // PDL producer-written: coherent loads after pdl_wait()
     uint8_t* __restrict__ act_u8,
     uint8_t* __restrict__ act_scale,
     float* __restrict__ act_scale2,
@@ -788,7 +790,7 @@ muse_nvfp4_quantize_act_kernel(
     // Pass 1: row-wise amax (vectorized 16B loads)
     float local_amax = 0.0f;
     for (int i = tid; i < n8; i += 256) {
-        const uint4 v = __ldg(x4 + i);
+        const uint4 v = x4[i];
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -811,8 +813,8 @@ muse_nvfp4_quantize_act_kernel(
 
     pdl_trigger_secondary();
     for (int blk = tid; blk < n16; blk += 256) {
-        const uint4 v0 = __ldg(x4 + blk * 2 + 0);
-        const uint4 v1 = __ldg(x4 + blk * 2 + 1);
+        const uint4 v0 = x4[blk * 2 + 0];
+        const uint4 v1 = x4[blk * 2 + 1];
         const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
         const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
         const float2 a0 = __bfloat1622float2(p0[0]);
@@ -850,8 +852,8 @@ muse_nvfp4_quantize_act_kernel(
 // matching exact PTX mma.m16n8k64 B-fragment (`sB[mt][lane]`) and SFB (`sSB[mt][g]`).
 template <int M_TILES>
 __device__ __forceinline__ void load_sb_sm120_stage(
-    const uint8_t* __restrict__ act_u8,
-    const uint8_t* __restrict__ act_scale,
+    const uint8_t* act_u8,
+    const uint8_t* act_scale,
     uint2 (&sB)[M_TILES][32],
     uint32_t (&sSB)[M_TILES][8],
     int tok0, int cnt, int K, int j, int tid,
@@ -894,9 +896,10 @@ __device__ __forceinline__ void load_sb_sm120_stage(
 template <int M_TILES, bool HAS_SPLITK>
 __global__ void __launch_bounds__(128)
 muse_nvfp4_sm120_cutlass_gemm_kernel(
-    const uint8_t* __restrict__ act_u8,         // [T, K/2]
-    const uint8_t* __restrict__ act_scale,      // [T, K/16] UE4M3
-    const float* __restrict__ act_scale2,       // [T] per-row global scale
+    // PDL producer-written activation inputs: no __restrict__ (coherent loads after pdl_wait()).
+    const uint8_t* act_u8,                      // [T, K/2]
+    const uint8_t* act_scale,                   // [T, K/16] UE4M3
+    const float* act_scale2,                    // [T] per-row global scale
     const uint8_t* __restrict__ w_u8,           // m16n8k64 packed uint4[N/16, K/64, 32]
     const uint8_t* __restrict__ w_scale,        // packed uint2[N/16, K/64, 8] (viewed as uint32[N/16, K/64, 16])
     const float* __restrict__ tile_scale2,      // [N/16]
@@ -1086,7 +1089,7 @@ __device__ __forceinline__ float dot_e2m1x8_h2x4_f32(uint32_t w32, __half2 sc_h2
 
 // Stage 64 BF16 elements of one token row into 8 uint4s with (0,4),(1,5),(2,6),(3,7) half2 pairing.
 __device__ __forceinline__ void load_sx_m16n8k64_stage(
-    const __nv_bfloat16* __restrict__ x_row,
+    const __nv_bfloat16* x_row,
     uint4 (&sX)[8],
     int j, int tid,
     uint64_t x_policy)
@@ -1117,7 +1120,7 @@ __device__ __forceinline__ void load_sx_m16n8k64_stage(
 template <bool HAS_SPLITK>
 __global__ void __launch_bounds__(128)
 muse_nvfp4_m16n8k64_w4a16_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,  // PDL producer-written: coherent loads after pdl_wait()
     const uint8_t* __restrict__ w_u8,
     const uint8_t* __restrict__ w_scale,
     const float* __restrict__ tile_scale2,
