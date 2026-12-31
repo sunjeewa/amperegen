@@ -7,6 +7,7 @@
 // tpurtell/sparkinfer-glmrt (https://github.com/tpurtell/sparkinfer-glmrt), Apache-2.0.
 
 #include "kernels/fitq_kernels.cuh"
+#include "kernels/blackwell_pdl.cuh"
 #include "model/qwen4_config.hpp"
 #include "runtime/cuda_utils.cuh"
 
@@ -458,7 +459,7 @@ __device__ __forceinline__ void epilogue_warp_rot128_store_f32_weighted(
 template <typename InT, bool DO_ROT128>
 __global__ void __launch_bounds__(256, 4)
 fitq_rot128_quant_a8_b128_kernel(
-    const InT* __restrict__ x_in,         // [M, K]
+    const InT* x_in,                      // [M, K] (PDL producer-written: no __restrict__)
     const uint32_t* __restrict__ in_signs,// [K / 32] or nullptr
     int8_t* __restrict__ a_i8_out,        // [M, K]
     float* __restrict__ act_scale_out,    // [M, K / 128]
@@ -480,6 +481,7 @@ fitq_rot128_quant_a8_b128_kernel(
     __shared__ float s_wsum[8];
     float warp_wsum = 0.0f;
 
+    pdl_wait();
     for (int blk = wid; blk < n_blks; blk += 8) {
         const int base = blk << 7; // blk * 128
         float v[4];
@@ -535,6 +537,7 @@ fitq_rot128_quant_a8_b128_kernel(
 
     if (lane == 0) s_wsum[wid] = warp_wsum;
     __syncthreads();
+    pdl_trigger_secondary();
     if (tid == 0) {
         float tot = 0.0f;
         #pragma unroll
@@ -817,9 +820,10 @@ __device__ __forceinline__ void decode_fitq2_tile_k32_smem(
 template <int CODE_ID, int BM, int WARPS, int NI, bool SPLIT_K, bool OUT_F32 = false, bool SUB_K16 = false>
 __global__ void __launch_bounds__(WARPS * 32)
 fitq_gemm_m16n8k32_kernel(
-    const int8_t* __restrict__ a_i8,        // [M, K]
-    const float* __restrict__ act_scale,    // [M, n_a8_blks]
-    const float* __restrict__ act_wsum,     // [M]
+    // PDL producer-written inputs: no __restrict__ (coherent loads after pdl_wait()).
+    const int8_t* a_i8,                     // [M, K]
+    const float* act_scale,                 // [M, n_a8_blks]
+    const float* act_wsum,                  // [M]
     const void* __restrict__ w_data,
     const float* __restrict__ s_row_eff,    // [N]
     const uint32_t* __restrict__ out_signs, // [ceil(N/32)] or nullptr
@@ -886,8 +890,8 @@ fitq_gemm_m16n8k32_kernel(
         for (int mi = 0; mi < NM; ++mi) {
             int gm0 = m_base + mi * 8 + tgrp * 2;
             int gm1 = gm0 + 1;
-            float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + blk_idx) : 0.0f;
-            float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + blk_idx) : 0.0f;
+            float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + blk_idx] : 0.0f;
+            float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + blk_idx] : 0.0f;
             #pragma unroll
             for (int ni = 0; ni < NI; ++ni) {
                 acc_f32[ni][mi][0] = fmaf(static_cast<float>(acc_blk[ni][mi][0]), sc0, acc_f32[ni][mi][0]);
@@ -903,6 +907,7 @@ fitq_gemm_m16n8k32_kernel(
     const int k4 = K >> 2;
     const uint32_t* a_u32 = reinterpret_cast<const uint32_t*>(a_i8);
 
+    pdl_wait();
     if (k_start < k_end) {
         if constexpr (BM == 8) {
             const int gm = m_base + gid;
@@ -924,8 +929,8 @@ fitq_gemm_m16n8k32_kernel(
                     __syncwarp();
                     const int kb4 = kb >> 2;
                     const int rem4 = min(8, k4 - kb4);
-                    uint32_t b0 = (valid_m && tgrp < rem4) ? __ldg(a_row + kb4 + tgrp) : 0u;
-                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? __ldg(a_row + kb4 + 4 + tgrp) : 0u;
+                    uint32_t b0 = (valid_m && tgrp < rem4) ? a_row[kb4 + tgrp] : 0u;
+                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? a_row[kb4 + 4 + tgrp] : 0u;
                     uint32_t a0, a1, a2, a3;
                     decode_fitq2_tile_k32_smem<CODE_ID>(sh.kloop.s_w[wid][st], row_tile0, kb, N, K, lane, a0, a1, a2, a3);
                     if constexpr (SUB_K16) {
@@ -955,8 +960,8 @@ fitq_gemm_m16n8k32_kernel(
 
                     const int kb4 = kb >> 2;
                     const int rem4 = min(8, k4 - kb4);
-                    uint32_t b0 = (valid_m && tgrp < rem4) ? __ldg(a_row + kb4 + tgrp) : 0u;
-                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? __ldg(a_row + kb4 + 4 + tgrp) : 0u;
+                    uint32_t b0 = (valid_m && tgrp < rem4) ? a_row[kb4 + tgrp] : 0u;
+                    uint32_t b1 = (valid_m && (4 + tgrp) < rem4) ? a_row[kb4 + 4 + tgrp] : 0u;
 
                     uint32_t a0, a1, a2, a3;
                     decode_fitq2_tile_k32_smem<CODE_ID>(sh.kloop.s_w[wid][0], row_tile0 + 0, kb, N, K, lane, a0, a1, a2, a3);
@@ -964,8 +969,8 @@ fitq_gemm_m16n8k32_kernel(
                         int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                         mma_s8_m16n8k32(a0, a1, 0u, 0u, b0, 0u, t0, t1, t2, t3);
                         int gm0 = m_base + tgrp * 2, gm1 = gm0 + 1;
-                        float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                        float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                        float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                        float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                         acc_f32[0][0][0] = fmaf((float)t0, sc0, acc_f32[0][0][0]);
                         acc_f32[0][0][1] = fmaf((float)t1, sc1, acc_f32[0][0][1]);
                         acc_f32[0][0][2] = fmaf((float)t2, sc0, acc_f32[0][0][2]);
@@ -973,8 +978,8 @@ fitq_gemm_m16n8k32_kernel(
                         if (kb + 16 < k_end) {
                             t0 = t1 = t2 = t3 = 0;
                             mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1, t0, t1, t2, t3);
-                            sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                            sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                            sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                            sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                             acc_f32[0][0][0] = fmaf((float)t0, sc0, acc_f32[0][0][0]);
                             acc_f32[0][0][1] = fmaf((float)t1, sc1, acc_f32[0][0][1]);
                             acc_f32[0][0][2] = fmaf((float)t2, sc0, acc_f32[0][0][2]);
@@ -998,8 +1003,8 @@ fitq_gemm_m16n8k32_kernel(
                         int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                         mma_s8_m16n8k32(a0, a1, 0u, 0u, b0, 0u, t0, t1, t2, t3);
                         int gm0 = m_base + tgrp * 2, gm1 = gm0 + 1;
-                        float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                        float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                        float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                        float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                         acc_f32[1][0][0] = fmaf((float)t0, sc0, acc_f32[1][0][0]);
                         acc_f32[1][0][1] = fmaf((float)t1, sc1, acc_f32[1][0][1]);
                         acc_f32[1][0][2] = fmaf((float)t2, sc0, acc_f32[1][0][2]);
@@ -1007,8 +1012,8 @@ fitq_gemm_m16n8k32_kernel(
                         if (kb + 16 < k_end) {
                             t0 = t1 = t2 = t3 = 0;
                             mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1, t0, t1, t2, t3);
-                            sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                            sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                            sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                            sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                             acc_f32[1][0][0] = fmaf((float)t0, sc0, acc_f32[1][0][0]);
                             acc_f32[1][0][1] = fmaf((float)t1, sc1, acc_f32[1][0][1]);
                             acc_f32[1][0][2] = fmaf((float)t2, sc0, acc_f32[1][0][2]);
@@ -1069,8 +1074,8 @@ fitq_gemm_m16n8k32_kernel(
                         int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                         mma_s8_m16n8k32(a0, a1, 0u, 0u, b0_arr[mi], 0u, t0, t1, t2, t3);
                         int gm0 = m_base + mi * 8 + tgrp * 2, gm1 = gm0 + 1;
-                        float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                        float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                        float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                        float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                         acc_f32[0][mi][0] = fmaf((float)t0, sc0, acc_f32[0][mi][0]);
                         acc_f32[0][mi][1] = fmaf((float)t1, sc1, acc_f32[0][mi][1]);
                         acc_f32[0][mi][2] = fmaf((float)t2, sc0, acc_f32[0][mi][2]);
@@ -1078,8 +1083,8 @@ fitq_gemm_m16n8k32_kernel(
                         if (kb + 16 < k_end) {
                             t0 = t1 = t2 = t3 = 0;
                             mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1_arr[mi], t0, t1, t2, t3);
-                            sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                            sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                            sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                            sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                             acc_f32[0][mi][0] = fmaf((float)t0, sc0, acc_f32[0][mi][0]);
                             acc_f32[0][mi][1] = fmaf((float)t1, sc1, acc_f32[0][mi][1]);
                             acc_f32[0][mi][2] = fmaf((float)t2, sc0, acc_f32[0][mi][2]);
@@ -1108,8 +1113,8 @@ fitq_gemm_m16n8k32_kernel(
                             int32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
                             mma_s8_m16n8k32(a0, a1, 0u, 0u, b0_arr[mi], 0u, t0, t1, t2, t3);
                             int gm0 = m_base + mi * 8 + tgrp * 2, gm1 = gm0 + 1;
-                            float sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4)) : 0.0f;
-                            float sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4)) : 0.0f;
+                            float sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4)] : 0.0f;
+                            float sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4)] : 0.0f;
                             acc_f32[1][mi][0] = fmaf((float)t0, sc0, acc_f32[1][mi][0]);
                             acc_f32[1][mi][1] = fmaf((float)t1, sc1, acc_f32[1][mi][1]);
                             acc_f32[1][mi][2] = fmaf((float)t2, sc0, acc_f32[1][mi][2]);
@@ -1117,8 +1122,8 @@ fitq_gemm_m16n8k32_kernel(
                             if (kb + 16 < k_end) {
                                 t0 = t1 = t2 = t3 = 0;
                                 mma_s8_m16n8k32(0u, 0u, a2, a3, 0u, b1_arr[mi], t0, t1, t2, t3);
-                                sc0 = (gm0 < M) ? __ldg(act_scale + (size_t)gm0 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
-                                sc1 = (gm1 < M) ? __ldg(act_scale + (size_t)gm1 * n_a8_blks + (kb >> 4) + 1) : 0.0f;
+                                sc0 = (gm0 < M) ? act_scale[(size_t)gm0 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
+                                sc1 = (gm1 < M) ? act_scale[(size_t)gm1 * n_a8_blks + (kb >> 4) + 1] : 0.0f;
                                 acc_f32[1][mi][0] = fmaf((float)t0, sc0, acc_f32[1][mi][0]);
                                 acc_f32[1][mi][1] = fmaf((float)t1, sc1, acc_f32[1][mi][1]);
                                 acc_f32[1][mi][2] = fmaf((float)t2, sc0, acc_f32[1][mi][2]);
@@ -1238,6 +1243,7 @@ fitq_gemm_m16n8k32_kernel(
             }
             __syncthreads();
             for (int lm = 0; lm < m_cnt; ++lm) {
+                if (mi + 1 == NM && lm + 1 == m_cnt) pdl_trigger_secondary();
                 void* dst_row = OUT_F32
                     ? static_cast<void*>(static_cast<float*>(Y_void) + (size_t)(m_tile_base + lm) * ld_y)
                     : static_cast<void*>(static_cast<__nv_bfloat16*>(Y_void) + (size_t)(m_tile_base + lm) * ld_y);
@@ -1251,8 +1257,9 @@ fitq_gemm_m16n8k32_kernel(
 // Split-K reduction + factored centre + s_row_eff + rot_out epilogue -> BF16
 __global__ void __launch_bounds__(128)
 fitq_splitk_reduce_epilogue_kernel(
-    const float* __restrict__ splitk_buf,   // [split_k, M, N]
-    const float* __restrict__ act_wsum,     // [M]
+    // PDL producer-written inputs: no __restrict__ (coherent loads after pdl_wait()).
+    const float* splitk_buf,                // [split_k, M, N]
+    const float* act_wsum,                  // [M]
     const float* __restrict__ s_row_eff,    // [N]
     const uint32_t* __restrict__ out_signs, // [ceil(N/32)] or nullptr
     __nv_bfloat16* __restrict__ Y,          // [M, ld_y]
@@ -1269,6 +1276,7 @@ fitq_splitk_reduce_epilogue_kernel(
     int tid = threadIdx.x;
     int r = n_base + tid;
 
+    pdl_wait();
     __shared__ float s_y[128];
     float sum = 0.0f;
     if (r < N) {
@@ -1282,6 +1290,7 @@ fitq_splitk_reduce_epilogue_kernel(
     }
     s_y[tid] = sum;
     __syncthreads();
+    pdl_trigger_secondary();
     epilogue_rot_out_128_store<false>(s_y, out_signs, Y + (size_t)m * ld_y, n_base, N, rot_out, tid);
 }
 
@@ -1308,13 +1317,13 @@ void launch_fitq_gemm_typed(
     if (out_f32) {
         dim3 grid((N + 127) / 128, (M + 7) / 8, 1);
         if (sub_k16) {
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, true, true><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, true, true>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                Y_void, nullptr, M, N, K, ld_y, W.rot_out, b_a8, 1);
+                Y_void, static_cast<float*>(nullptr), M, N, K, ld_y, W.rot_out, b_a8, 1);
         } else {
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, true, false><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, true, false>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                Y_void, nullptr, M, N, K, ld_y, W.rot_out, b_a8, 1);
+                Y_void, static_cast<float*>(nullptr), M, N, K, ld_y, W.rot_out, b_a8, 1);
         }
         return;
     }
@@ -1340,17 +1349,17 @@ void launch_fitq_gemm_typed(
     if (split_k > 1) {
         if (M <= 8) {
             dim3 grid((N + 63) / 64, 1, split_k);
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 1, true, false, false><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 1, true, false, false>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                nullptr, d_splitk_buf, M, N, K, ld_y, W.rot_out, b_a8, split_k);
+                static_cast<void*>(nullptr), d_splitk_buf, M, N, K, ld_y, W.rot_out, b_a8, split_k);
         } else {
             dim3 grid((N + 127) / 128, (M + 31) / 32, split_k);
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 32, 4, 2, true, false, false><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 32, 4, 2, true, false, false>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                nullptr, d_splitk_buf, M, N, K, ld_y, W.rot_out, b_a8, split_k);
+                static_cast<void*>(nullptr), d_splitk_buf, M, N, K, ld_y, W.rot_out, b_a8, split_k);
         }
         dim3 rgrid((N + 127) / 128, M, 1);
-        fitq_splitk_reduce_epilogue_kernel<<<rgrid, 128, 0, stream>>>(
+        launch_kernel_pdl(fitq_splitk_reduce_epilogue_kernel, rgrid, dim3(128), 0, stream,
             d_splitk_buf, act_wsum, W.s_row_eff, W.out_signs,
             static_cast<__nv_bfloat16*>(Y_void), fitq_centre_s8<CODE_ID>(),
             M, N, ld_y, W.rot_out, split_k);
@@ -1360,24 +1369,24 @@ void launch_fitq_gemm_typed(
     if (M <= 8) {
         dim3 grid((N + 127) / 128, (M + 7) / 8, 1);
         if (sub_k16) {
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, false, true><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, false, true>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                Y_void, nullptr, M, N, K, ld_y, W.rot_out, b_a8, 1);
+                Y_void, static_cast<float*>(nullptr), M, N, K, ld_y, W.rot_out, b_a8, 1);
         } else {
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, false, false><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 8, 4, 2, false, false, false>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                Y_void, nullptr, M, N, K, ld_y, W.rot_out, b_a8, 1);
+                Y_void, static_cast<float*>(nullptr), M, N, K, ld_y, W.rot_out, b_a8, 1);
         }
     } else {
         dim3 grid((N + 127) / 128, (M + 31) / 32, 1);
         if (sub_k16) {
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 32, 4, 2, false, false, true><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 32, 4, 2, false, false, true>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                Y_void, nullptr, M, N, K, ld_y, W.rot_out, b_a8, 1);
+                Y_void, static_cast<float*>(nullptr), M, N, K, ld_y, W.rot_out, b_a8, 1);
         } else {
-            fitq_gemm_m16n8k32_kernel<CODE_ID, 32, 4, 2, false, false, false><<<grid, 128, 0, stream>>>(
+            launch_kernel_pdl(fitq_gemm_m16n8k32_kernel<CODE_ID, 32, 4, 2, false, false, false>, grid, dim3(128), 0, stream,
                 a_i8, act_scale, act_wsum, W.data, W.s_row_eff, W.out_signs,
-                Y_void, nullptr, M, N, K, ld_y, W.rot_out, b_a8, 1);
+                Y_void, static_cast<float*>(nullptr), M, N, K, ld_y, W.rot_out, b_a8, 1);
         }
     }
 }
@@ -3308,11 +3317,11 @@ void launch_rot_in_quant_a8_impl(
     int b_a8 = fitq_kernel_effective_b_a8(K, a8_block_size);
     if (b_a8 == 128 && (K & 127) == 0 && (rot_in == 128 || rot_in == 1)) {
         if (rot_in == 128) {
-            fitq_rot128_quant_a8_b128_kernel<InT, true><<<M, 256, 0, stream>>>(
+            launch_kernel_pdl(fitq_rot128_quant_a8_b128_kernel<InT, true>, dim3(M), dim3(256), 0, stream,
                 x_in, in_signs, a_i8_out, act_scale_out, act_wsum_out, M, K);
         } else {
-            fitq_rot128_quant_a8_b128_kernel<InT, false><<<M, 256, 0, stream>>>(
-                x_in, nullptr, a_i8_out, act_scale_out, act_wsum_out, M, K);
+            launch_kernel_pdl(fitq_rot128_quant_a8_b128_kernel<InT, false>, dim3(M), dim3(256), 0, stream,
+                x_in, static_cast<const uint32_t*>(nullptr), a_i8_out, act_scale_out, act_wsum_out, M, K);
         }
         return;
     }

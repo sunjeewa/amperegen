@@ -1,4 +1,5 @@
 #include "kernels/muse_glimmer_kernels.cuh"
+#include "kernels/blackwell_pdl.cuh"
 #include "runtime/cuda_utils.cuh"
 #include <algorithm>
 #include <cfloat>
@@ -102,7 +103,7 @@ __global__ void muse_normed_embed_lookup_kernel(
 // ============================================================================
 template <bool GEMMA_PLUS_ONE>
 __global__ void muse_rmsnorm_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
     int num_tokens,
@@ -116,6 +117,7 @@ __global__ void muse_rmsnorm_kernel(
     const uint4* w_row = reinterpret_cast<const uint4*>(weight);
     uint4* o_row = reinterpret_cast<uint4*>(out + (size_t)row * hidden_size);
 
+    pdl_wait();
     float sum_sq = 0.0f;
     for (int i = threadIdx.x; i < vec_n; i += 256) {
         uint4 xv = x_row[i];
@@ -128,6 +130,7 @@ __global__ void muse_rmsnorm_kernel(
     }
     float inv_rms = rsqrtf(block_reduce_sum<256>(sum_sq) / (float)hidden_size + eps);
 
+    pdl_trigger_secondary();
     for (int i = threadIdx.x; i < vec_n; i += 256) {
         uint4 xv = x_row[i];
         uint4 wv = w_row[i];
@@ -152,7 +155,7 @@ __global__ void muse_rmsnorm_kernel(
 // ============================================================================
 template <bool NEXT_PLUS_ONE>
 __global__ void muse_post_norm_add_next_norm_kernel(
-    const __nv_bfloat16* __restrict__ sub_out,
+    const __nv_bfloat16* sub_out,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ post_w,
     const __nv_bfloat16* __restrict__ next_w,
@@ -169,6 +172,7 @@ __global__ void muse_post_norm_add_next_norm_kernel(
     uint4* r_row = reinterpret_cast<uint4*>(residual + (size_t)row * hidden_size);
     const uint4* pw_row = reinterpret_cast<const uint4*>(post_w);
 
+    pdl_wait();
     // Pass 1: RMS of sub_out
     float sum_sq_post = 0.0f;
     for (int i = threadIdx.x; i < vec_n; i += 256) {
@@ -184,6 +188,7 @@ __global__ void muse_post_norm_add_next_norm_kernel(
 
     // Pass 2: centered post-norm (rounded to BF16) + residual add (rounded to BF16) + accumulate next RMS
     const bool do_next = (next_out != nullptr && next_w != nullptr);
+    if (!do_next) pdl_trigger_secondary();
     float sum_sq_next = 0.0f;
     for (int i = threadIdx.x; i < vec_n; i += 256) {
         uint4 sv = s_row[i];
@@ -216,6 +221,7 @@ __global__ void muse_post_norm_add_next_norm_kernel(
     float inv_next = rsqrtf(block_reduce_sum<256>(sum_sq_next) / (float)hidden_size + next_eps);
     const uint4* nw_row = reinterpret_cast<const uint4*>(next_w);
     uint4* o_row = reinterpret_cast<uint4*>(next_out + (size_t)row * hidden_size);
+    pdl_trigger_secondary();
     for (int i = threadIdx.x; i < vec_n; i += 256) {
         uint4 rv = r_row[i];
         uint4 nwv = nw_row[i];
@@ -1141,10 +1147,10 @@ void launch_muse_rmsnorm(
 ) {
     if (num_tokens <= 0) return;
     if (gemma_plus_one) {
-        muse_rmsnorm_kernel<true><<<num_tokens, 256, 0, stream>>>(
+        launch_kernel_pdl(muse_rmsnorm_kernel<true>, dim3(num_tokens), dim3(256), 0, stream,
             x, weight, out, num_tokens, hidden_size, eps);
     } else {
-        muse_rmsnorm_kernel<false><<<num_tokens, 256, 0, stream>>>(
+        launch_kernel_pdl(muse_rmsnorm_kernel<false>, dim3(num_tokens), dim3(256), 0, stream,
             x, weight, out, num_tokens, hidden_size, eps);
     }
 }
@@ -1164,11 +1170,11 @@ void launch_muse_post_norm_add_next_norm(
 ) {
     if (num_tokens <= 0) return;
     if (next_gemma_plus_one) {
-        muse_post_norm_add_next_norm_kernel<true><<<num_tokens, 256, 0, stream>>>(
+        launch_kernel_pdl(muse_post_norm_add_next_norm_kernel<true>, dim3(num_tokens), dim3(256), 0, stream,
             sub_out, residual, post_w, next_w, next_out,
             num_tokens, hidden_size, post_eps, next_eps);
     } else {
-        muse_post_norm_add_next_norm_kernel<false><<<num_tokens, 256, 0, stream>>>(
+        launch_kernel_pdl(muse_post_norm_add_next_norm_kernel<false>, dim3(num_tokens), dim3(256), 0, stream,
             sub_out, residual, post_w, next_w, next_out,
             num_tokens, hidden_size, post_eps, next_eps);
     }

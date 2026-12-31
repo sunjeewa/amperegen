@@ -538,6 +538,12 @@ void Qwen4Model::init_workspace_and_pools(
     CUDA_CHECK(cudaMemcpyAsync(pools.d_gdn_dt_bias_ptrs, h_dt, sizeof(h_dt), cudaMemcpyHostToDevice, ctx.stream));
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
 
+    // Phase 3: Pin hot state arena (GDN SSM/conv + QSA tail + PLE states) in L2 on >=48 MiB L2 GPUs.
+    if (pools.state_arena.base() != nullptr && pools.state_arena.used() > 0) {
+        pin_l2_window(ctx.stream, pools.state_arena.base(), pools.state_arena.used(), 1.0f,
+                      "Qwen4 state_arena (GDN/QSA/PLE)");
+    }
+
     fprintf(stderr,
             "[qwen4] Pools ready: KV+idx=%d blocks (%d tokens, %.2f GB) | states=%d slots (%.2f GB) | ws=%.2f GB\n",
             pools.num_kv_blocks, pools.num_kv_blocks * Qwen4Config::KV_BLOCK_SIZE,
@@ -824,7 +830,7 @@ void Qwen4Model::run_moe_layer(
               mw.w13_u8, mw.w13_scale, mw.w13_scale2,
               mw.w2_u8, mw.w2_scale, mw.w2_scale2,
               ws.moe_mid, ws.moe_partial_f32, ws.moe_grp_buf,
-              nullptr, T, stream, /*already_grouped=*/true, mw.all_normal_scales);
+              nullptr, T, stream, /*already_grouped=*/true, mw.all_normal_scales, mw.m16n8k64_layout);
           Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr); }
 
         { Q4_PROF_BEGIN(prof ? &prof->moe_shared_ms : nullptr, stream);
@@ -841,20 +847,21 @@ void Qwen4Model::run_moe_layer(
       Q4_PROF_END(prof ? &prof->moe_route_ms : nullptr); }
 
     // 2) Routed NVFP4 experts + BF16 Shared Expert:
-    //    - T <= 16: grouped decode kernel (MAX_CNT=4) + separate shared expert
-    //    - T > 16 (BOTH prefill AND C>=3..16 multi-request spec-verify!):
+    //    - Small T (T <= 16 on sm_80, T < 16 on Blackwell): grouped decode kernel (MAX_CNT=4) + separate shared expert
+    //    - Large T / batched verify (T >= 16 on Blackwell, T > 16 on sm_80):
     //      100%-GPU, zero-sync, CUDA-graph-safe Grouped NVFP4 TC kernel (BM=8/16/32/64),
     //      with graph-capturable aux_stream L2 expert weight prefetch overlapped with shared expert
     //      and fused shared-gate dot + add inside scatter_reduce!
     (void)force_decode_kernel;
-    if (T <= 16) {
+    const bool use_decode = mw.m16n8k64_layout ? (T < 16) : (T <= 16);
+    if (use_decode) {
         { Q4_PROF_BEGIN(prof ? &prof->moe_nvfp4_ms : nullptr, stream);
           qwen4_moe_nvfp4_decode_launch(
               x_in, ws.topk_ids, ws.topk_weights,
               mw.w13_u8, mw.w13_scale, mw.w13_scale2,
               mw.w2_u8, mw.w2_scale, mw.w2_scale2,
               ws.moe_mid, ws.moe_partial_f32, ws.moe_grp_buf,
-              out, T, stream, false, mw.all_normal_scales);
+              out, T, stream, false, mw.all_normal_scales, mw.m16n8k64_layout);
           Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr); }
 
         { Q4_PROF_BEGIN(prof ? &prof->moe_shared_ms : nullptr, stream);
@@ -864,7 +871,7 @@ void Qwen4Model::run_moe_layer(
           Q4_PROF_END(prof ? &prof->moe_shared_ms : nullptr); }
     } else {
         // Overlap graph-capturable L2 prefetch of selected experts' W13 on aux_stream
-        // with Shared Expert GEMMs when active expert working set fits cleanly in 40 MB L2 (T <= 512),
+        // with Shared Expert GEMMs when active expert working set fits cleanly in L2 (T <= 512),
         // then fuse shared-gate dot & add into scatter_reduce!
         { Q4_PROF_BEGIN(prof ? &prof->moe_shared_ms : nullptr, stream);
           const bool do_l2_pf = (T <= 512 && ctx.aux_stream && ws.moe_ev_fork && ws.moe_ev_join);
@@ -892,7 +899,7 @@ void Qwen4Model::run_moe_layer(
               reinterpret_cast<uint2*>(ws.moe_mid),
               ws.moe_out_sorted, out,
               T, stream, mw.all_normal_scales,
-              ws.sh_down, mw.w_sh_gate);
+              ws.sh_down, mw.w_sh_gate, mw.m16n8k64_layout);
           Q4_PROF_END(prof ? &prof->moe_nvfp4_ms : nullptr); }
     }
 }

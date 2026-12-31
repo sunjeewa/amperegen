@@ -667,10 +667,13 @@ void qwen4_moe_add_shared_gated_launch(
     int T,
     cudaStream_t stream);
 
-// Fused sm_80 NVFP4 MoE Decode (T <= 16, 100% CUDA-graph safe, auto expert-grouped for T >= 2!)
+// Fused sm_80 / Blackwell sm_120a NVFP4 MoE Decode (T <= 16, 100% CUDA-graph safe, auto expert-grouped for T >= 2!)
 // w13 layout: [256, 1024, 1024] u8 (rows 0..511 gate, 512..1023 up), w13_scale2 [256, 2]
 // If out == nullptr: skips moe_sum8 (caller fuses sum8 into qwen4_moe_sh_down_sum8_tc_launch!).
 // If already_grouped == true: skips group_experts kernel (already done by route_topk8_and_group!).
+// If m16n8k64_layout == true: weights are packed via muse_pack_nvfp4_u8_m16n8k64_launch (Layout-2, shared
+// with the Blackwell W4A4 prefill) and read directly by W4A16 mma.m16n8k16 HMMA on every sm_80+ GPU
+// (0 extra VRAM, 0 activation quantizers, exact for normal + subnormal scales, bit-exact T=1 vs T=8).
 void qwen4_moe_nvfp4_decode_launch(
     const __nv_bfloat16* x,           // [T, 2048]
     const int32_t* topk_ids,          // [T * 8]
@@ -688,9 +691,10 @@ void qwen4_moe_nvfp4_decode_launch(
     int T,
     cudaStream_t stream,
     bool already_grouped = false,
-    bool all_normal_scales = false);
+    bool all_normal_scales = false,
+    bool m16n8k64_layout = false);
 
-// Fused 100%-GPU Grouped-MoE NVFP4 Tensor Core Prefill & Multi-Request Verify (T > 16).
+// Fused 100%-GPU Grouped-MoE NVFP4 Tensor Core Prefill & Multi-Request Verify (T >= 16 on Blackwell, T > 16 on sm_80).
 // 100% CUDA-graph safe (zero sync, zero D2H/H2D, zero BF16 weight dequant!).
 // Uses already-packed Warp-MMA weights directly with BM=8/16/32/64 M-tiling, PTX L2 prefetch,
 // fused W13+SwiGLU, and vectorized scatter-reduce (+ optional fused shared-expert gate dot & add!).
@@ -698,10 +702,10 @@ void qwen4_moe_nvfp4_prefill_launch(
     const __nv_bfloat16* x,           // [T, 2048]
     const int32_t* topk_ids,          // [T * 8]
     const float* topk_weights,        // [T * 8]
-    const uint8_t* w13_u8,            // [256, 1024, 1024] warp-MMA packed
+    const uint8_t* w13_u8,            // [256, 1024, 1024] warp-MMA or m16n8k64 packed
     const uint8_t* w13_scale,         // [256, 1024, 128] warp-MMA packed
     const float* w13_scale2,          // [256, 2]
-    const uint8_t* w2_u8,             // [256, 2048, 256] warp-MMA packed
+    const uint8_t* w2_u8,             // [256, 2048, 256] warp-MMA or m16n8k64 packed
     const uint8_t* w2_scale,          // [256, 2048, 32] warp-MMA packed
     const float* w2_scale2,           // [256]
     int32_t* d_cur,                   // [256]
@@ -718,7 +722,8 @@ void qwen4_moe_nvfp4_prefill_launch(
     cudaStream_t stream,
     bool all_normal_scales = false,
     const __nv_bfloat16* sh_down = nullptr,   // optional [T, 2048] fused shared gated add!
-    const __nv_bfloat16* w_sh_gate = nullptr);// optional [1, 2048] fused dot(x, w_sh_gate) -> sigmoid!
+    const __nv_bfloat16* w_sh_gate = nullptr, // optional [1, 2048] fused dot(x, w_sh_gate) -> sigmoid!
+    bool m16n8k64_layout = false);
 
 // Graph-capturable L2 expert weight prefetcher (issues PTX prefetch.global.L2 on active experts).
 // Safe to launch on an auxiliary stream inside a CUDA graph fork-join branch!

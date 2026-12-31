@@ -266,6 +266,169 @@ inline int print_identified_gpus(FILE* out = stdout) {
     return 0;
 }
 
+struct L2PinState {
+    size_t l2_bytes = 0;
+    size_t max_persist_bytes = 0;
+    size_t max_window_bytes = 0;
+    size_t reserved_persist_bytes = 0;
+    bool supported = false; // true when opted in, L2 >= 48 MiB, and persisting L2 > 0
+};
+
+// Persistent L2 cache pinning is OPT-IN (AMPEREGEN_L2_PIN=1/on/true). Reserving a large L2 set-aside
+// by default starves weights/activations of untouched kernels (measured on RTX 5090: HC +17%,
+// MoE route +26%, GDN out +23% with a 50% set-aside), so the out-of-the-box default is off.
+inline bool l2_pin_env_enabled() {
+    if (const char* env = std::getenv("AMPEREGEN_L2_PIN")) {
+        const std::string v(env);
+        return v == "1" || v == "on" || v == "ON" || v == "true" || v == "TRUE";
+    }
+    return false;
+}
+
+inline L2PinState& l2_pin_cached_state() {
+    static L2PinState state{};
+    return state;
+}
+
+inline bool& l2_pin_initialized_flag() {
+    static bool initialized = false;
+    return initialized;
+}
+
+// Query & reserve persistent L2 cache capacity on GPUs with >= 48 MiB L2 (e.g. RTX 4090 72 MiB,
+// RTX 5090 96 MiB, H100 50 MiB, B200 126 MiB). Safe no-op on smaller L2 GPUs (e.g. 40 MiB A100/CMP 170HX)
+// and unless opted in via AMPEREGEN_L2_PIN=on (or force_enable=true for tests/tools).
+// Default set-aside is 25% of L2 (capped by the device max). Must be called outside CUDA graph capture.
+inline L2PinState configure_l2_persisting_cache(
+    size_t requested_bytes = 0,
+    bool log_once = true,
+    bool force_enable = false
+) {
+    static bool logged = false;
+    if (!force_enable && !l2_pin_env_enabled()) {
+        return L2PinState{};
+    }
+
+    L2PinState& cached = l2_pin_cached_state();
+    bool& initialized = l2_pin_initialized_flag();
+    if (!initialized) {
+        cached = L2PinState{};
+        int dev = 0;
+        int l2_sz = 0, max_persist = 0, max_win = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&l2_sz, cudaDevAttrL2CacheSize, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&max_persist, cudaDevAttrMaxPersistingL2CacheSize, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&max_win, cudaDevAttrMaxAccessPolicyWindowSize, dev) == cudaSuccess) {
+            cached.l2_bytes = (l2_sz > 0) ? (size_t)l2_sz : 0;
+            cached.max_persist_bytes = (max_persist > 0) ? (size_t)max_persist : 0;
+            cached.max_window_bytes = (max_win > 0) ? (size_t)max_win : 0;
+            constexpr size_t MIN_L2_BYTES = 48ULL * 1024 * 1024;
+            if (cached.l2_bytes >= MIN_L2_BYTES &&
+                cached.max_persist_bytes > 0 &&
+                cached.max_window_bytes > 0) {
+                size_t target = (requested_bytes > 0) ? requested_bytes : (cached.l2_bytes / 4);
+                if (target > cached.max_persist_bytes) target = cached.max_persist_bytes;
+                if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, target) == cudaSuccess) {
+                    cached.reserved_persist_bytes = target;
+                    cached.supported = true;
+                } else {
+                    cudaGetLastError();
+                }
+            }
+        } else {
+            cudaGetLastError();
+        }
+        initialized = true;
+    }
+
+    if (cached.supported && log_once && !logged) {
+        logged = true;
+        fprintf(stderr, "[cuda] Persistent L2 cache pinning enabled: %.1f MiB reserved / %.1f MiB L2 (max window %.1f MiB)\n",
+                (double)cached.reserved_persist_bytes / (1024.0 * 1024.0),
+                (double)cached.l2_bytes / (1024.0 * 1024.0),
+                (double)cached.max_window_bytes / (1024.0 * 1024.0));
+    }
+    return cached;
+}
+
+// Pin a contiguous device memory window in persistent L2 cache for all subsequent launches on `stream`.
+// Must be called outside CUDA graph capture (graph launches automatically inherit the stream's L2 policy
+// or persist set-aside lines across decode steps). Gracefully no-ops when not opted in, on <48 MiB L2 GPUs,
+// or during capture.
+inline bool pin_l2_window(
+    cudaStream_t stream,
+    const void* base_ptr,
+    size_t num_bytes,
+    float hit_ratio = 1.0f,
+    const char* label = nullptr,
+    bool force_enable = false
+) {
+    if (!stream || !base_ptr || num_bytes == 0) return false;
+    L2PinState st = configure_l2_persisting_cache(0, true, force_enable);
+    if (!st.supported || st.reserved_persist_bytes == 0) return false;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    size_t win_bytes = num_bytes;
+    if (win_bytes > st.max_window_bytes) win_bytes = st.max_window_bytes;
+    float hr = hit_ratio;
+    if (hr < 0.0f) hr = 0.0f;
+    if (hr > 1.0f) hr = 1.0f;
+    // Cap hitRatio so win_bytes * hr <= reserved_persist_bytes (prevents L2 set-aside thrashing).
+    if ((double)win_bytes * (double)hr > (double)st.reserved_persist_bytes) {
+        hr = (float)((double)st.reserved_persist_bytes / (double)win_bytes);
+        if (hr < 0.05f) hr = 0.05f;
+    }
+
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = const_cast<void*>(base_ptr);
+    attr.accessPolicyWindow.num_bytes = win_bytes;
+    attr.accessPolicyWindow.hitRatio = hr;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+        cudaGetLastError();
+        return false;
+    }
+    if (label) {
+        fprintf(stderr, "[cuda] L2 pinned %s: %.1f MiB window (hitRatio=%.2f)\n",
+                label, (double)win_bytes / (1024.0 * 1024.0), hr);
+    }
+    return true;
+}
+
+inline void reset_l2_window(cudaStream_t stream) {
+    if (!stream) return;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    cudaStreamAttrValue attr{};
+    attr.accessPolicyWindow.base_ptr = nullptr;
+    attr.accessPolicyWindow.num_bytes = 0;
+    attr.accessPolicyWindow.hitRatio = 0.0f;
+    attr.accessPolicyWindow.hitProp = cudaAccessPropertyNormal;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
+    if (cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr) != cudaSuccess) {
+        cudaGetLastError();
+    }
+}
+
+// Release the persisting L2 set-aside (limit -> 0, flush persisting lines) and forget the cached state,
+// so a later configure_l2_persisting_cache() re-queries from scratch. Must be called outside capture.
+inline void release_l2_persisting_cache() {
+    L2PinState& cached = l2_pin_cached_state();
+    if (cached.supported) {
+        if (cudaDeviceSetLimit(cudaLimitPersistingL2CacheSize, 0) != cudaSuccess) cudaGetLastError();
+        if (cudaCtxResetPersistingL2Cache() != cudaSuccess) cudaGetLastError();
+    }
+    cached = L2PinState{};
+    l2_pin_initialized_flag() = false;
+}
+
 struct CudaContext {
     cublasHandle_t cublas = nullptr;
     cublasLtHandle_t cublas_lt = nullptr;
@@ -277,6 +440,7 @@ struct CudaContext {
     int cc_major = 8;
     int cc_minor = 0;
     size_t total_vram_bytes = 0;
+    size_t l2_cache_bytes = 0;
 
     void init() {
         CUDA_CHECK(cudaSetDevice(0));
@@ -286,8 +450,10 @@ struct CudaContext {
         cc_major = prop.major;
         cc_minor = prop.minor;
         total_vram_bytes = prop.totalGlobalMem;
-        fprintf(stderr, "[cuda] GPU: %s (sm_%d%d, %d SMs, %.2f GiB %s)\n",
+        l2_cache_bytes = (prop.l2CacheSize > 0) ? (size_t)prop.l2CacheSize : 0;
+        fprintf(stderr, "[cuda] GPU: %s (sm_%d%d, %d SMs, %.0f MiB L2, %.2f GiB %s)\n",
                 prop.name, cc_major, cc_minor, sm_count,
+                (double)l2_cache_bytes / (1024.0 * 1024.0),
                 (double)total_vram_bytes / (1024.0 * 1024.0 * 1024.0),
                 prop.integrated ? "unified RAM" : "VRAM");
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -297,9 +463,12 @@ struct CudaContext {
         CUBLAS_CHECK(cublasLtCreate(&cublas_lt));
         CUDA_CHECK(cudaMalloc(&cublas_workspace, cublas_workspace_bytes));
         CUBLAS_CHECK(cublasSetWorkspace(cublas, cublas_workspace, cublas_workspace_bytes));
+        configure_l2_persisting_cache();
     }
 
     void destroy() {
+        // Only touch the stream access-policy window when pinning was actually configured.
+        if (stream && l2_pin_cached_state().supported) reset_l2_window(stream);
         if (cublas_workspace) { cudaFree(cublas_workspace); cublas_workspace = nullptr; }
         if (cublas_lt) { cublasLtDestroy(cublas_lt); cublas_lt = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }

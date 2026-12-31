@@ -2544,7 +2544,7 @@ int run_test_qwen4_mtp(
                                                   mw.w13_u8, mw.w13_scale, mw.w13_scale2,
                                                   mw.w2_u8, mw.w2_scale, mw.w2_scale2,
                                                   model.ws.moe_mid, model.ws.moe_partial_f32, model.ws.moe_grp_buf,
-                                                  nullptr, q, st, true, mw.all_normal_scales);
+                                                  nullptr, q, st, true, mw.all_normal_scales, mw.m16n8k64_layout);
                 }
             });
             double ms_moe_sh = time_graphed([&]() {

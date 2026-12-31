@@ -1,4 +1,5 @@
 #include "kernels/qwen4_kernels.cuh"
+#include "kernels/blackwell_pdl.cuh"
 #include "runtime/cuda_utils.cuh"
 #include <cmath>
 
@@ -383,8 +384,9 @@ __global__ void qwen4_hc_inject_add_kernel(
 __global__ void __launch_bounds__(256)
 qwen4_hc_inject_add_rmsnorm_kernel(
     __nv_bfloat16* __restrict__ h_inout,
-    const __nv_bfloat16* __restrict__ sub_out,
-    const __nv_bfloat16* __restrict__ inj_logits,
+    // PDL consumer: producer-written inputs are NOT __restrict__ (no ld.global.nc hoisted above pdl_wait()).
+    const __nv_bfloat16* sub_out,
+    const __nv_bfloat16* inj_logits,
     const __nv_bfloat16* __restrict__ next_norm_w,
     __nv_bfloat16* __restrict__ next_hc_normed,
     int T,
@@ -395,6 +397,7 @@ qwen4_hc_inject_add_rmsnorm_kernel(
     if (t >= T) return;
     int tid = threadIdx.x; // 0..255 -> 8 dims each = 2048 exact
 
+    pdl_wait();
     float raw_inj = __bfloat162float(inj_logits[(size_t)t * 4 + c]);
     float w_inj = 2.0f * fast_sigmoid_f(raw_inj * 0.25f);
 
@@ -437,6 +440,7 @@ qwen4_hc_inject_add_rmsnorm_kernel(
             h_new[k * 2 + 0] * inv_rms * (1.0f + wf.x),
             h_new[k * 2 + 1] * inv_rms * (1.0f + wf.y));
     }
+    pdl_trigger_secondary();
     reinterpret_cast<uint4*>(next_hc_normed + (size_t)t * Qwen4Config::HC_HIDDEN_SIZE + hc_off)[tid] = ov;
 }
 
@@ -446,7 +450,7 @@ qwen4_hc_inject_add_rmsnorm_kernel(
 __global__ void __launch_bounds__(256)
 qwen4_hc_inject_add_rmsnorm_inj_kernel(
     __nv_bfloat16* __restrict__ h_inout,
-    const __nv_bfloat16* __restrict__ sub_out,
+    const __nv_bfloat16* sub_out,             // PDL producer-written: no __restrict__
     const __nv_bfloat16* inj_logits,
     const __nv_bfloat16* __restrict__ next_norm_w,
     const __nv_bfloat16* __restrict__ next_w_inject,
@@ -459,6 +463,7 @@ qwen4_hc_inject_add_rmsnorm_inj_kernel(
     if (t >= T) return;
     int tid = threadIdx.x;
 
+    pdl_wait();
     __shared__ float s_inj_w[4];
     __shared__ float s_red[8];
     if (tid < 4) {
@@ -549,6 +554,7 @@ qwen4_hc_inject_add_rmsnorm_inj_kernel(
         if (lane == 0) s_jred[j][wid] = v;
     }
     __syncthreads();
+    pdl_trigger_secondary();
     if (tid < Qwen4Config::HC_COUNT) {
         float sum = s_jred[tid][0] + s_jred[tid][1] + s_jred[tid][2] + s_jred[tid][3] +
                     s_jred[tid][4] + s_jred[tid][5] + s_jred[tid][6] + s_jred[tid][7];
@@ -584,7 +590,7 @@ __device__ __forceinline__ float dot8_f(const float a[8], const float b[8]) {
 template <int M_CONST>
 __global__ void __launch_bounds__(256, 6)
 qwen4_hc_down_inj_fused_kernel(
-    const __nv_bfloat16* __restrict__ x,          // [M, 8192]
+    const __nv_bfloat16* x,                       // [M, 8192] (PDL producer-written: coherent loads)
     const __nv_bfloat16* __restrict__ w_down_inj, // [260 or 256, 8192]
     __nv_bfloat16* __restrict__ down_out,         // [M, 256]
     __nv_bfloat16* __restrict__ inj_out           // [M, 4] (nullable)
@@ -602,13 +608,14 @@ qwen4_hc_down_inj_fused_kernel(
     #pragma unroll
     for (int m = 0; m < M_CONST; ++m) acc[m] = 0.0f;
 
-    // Issue all 4 uint4 weight loads upfront to overlap HBM latency with BF16->F32 unpack & FMA!
+    // Issue all 4 uint4 weight loads upfront to overlap HBM latency with producer tail + BF16->F32 unpack!
     uint4 wv0 = __ldcg(w_ptr + tid + 0 * 256);
     uint4 wv1 = __ldcg(w_ptr + tid + 1 * 256);
     uint4 wv2 = __ldcg(w_ptr + tid + 2 * 256);
     uint4 wv3 = __ldcg(w_ptr + tid + 3 * 256);
     uint4 wvs[4] = {wv0, wv1, wv2, wv3};
 
+    pdl_wait();
     #pragma unroll
     for (int it = 0; it < 4; ++it) {
         int idx = tid + it * 256;
@@ -617,7 +624,7 @@ qwen4_hc_down_inj_fused_kernel(
         #pragma unroll
         for (int m = 0; m < M_CONST; ++m) {
             float xf[8];
-            unpack_bf16x8(__ldg(x4 + (size_t)m * K_VEC + idx), xf);
+            unpack_bf16x8(x4[(size_t)m * K_VEC + idx], xf);
             acc[m] += dot8_f(wf, xf);
         }
     }
@@ -632,6 +639,7 @@ qwen4_hc_down_inj_fused_kernel(
     }
     __syncthreads();
 
+    pdl_trigger_secondary();
     if (tid < M_CONST) {
         int m = tid;
         float sum = sRed[0][m] + sRed[1][m] + sRed[2][m] + sRed[3][m] +
@@ -654,7 +662,7 @@ qwen4_hc_down_inj_fused_kernel(
 template <int SK>
 __global__ void __launch_bounds__(256)
 qwen4_hc_down_inj_tc_kernel(
-    const __nv_bfloat16* __restrict__ x,          // [M, 8192]
+    const __nv_bfloat16* x,                       // [M, 8192] (PDL producer-written: coherent loads)
     const __nv_bfloat16* __restrict__ w_down_inj, // [260 or 256, 8192]
     __nv_bfloat16* __restrict__ down_out,         // [M, 256]
     __nv_bfloat16* __restrict__ inj_out,          // [M, 4] (nullable)
@@ -693,7 +701,12 @@ qwen4_hc_down_inj_tc_kernel(
         int kv = kv_base + it * 4;
         wlo[it] = w4_lo ? __ldcg(w4_lo + kv) : make_uint4(0, 0, 0, 0);
         whi[it] = w4_hi ? __ldcg(w4_hi + kv) : make_uint4(0, 0, 0, 0);
-        xv[it]  = x4_g  ? __ldg(x4_g + kv)   : make_uint4(0, 0, 0, 0);
+    }
+    pdl_wait();
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        int kv = kv_base + it * 4;
+        xv[it]  = x4_g  ? x4_g[kv] : make_uint4(0, 0, 0, 0);
     }
 
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
@@ -732,6 +745,7 @@ qwen4_hc_down_inj_tc_kernel(
     __syncthreads();
 
     if (s_last) {
+        pdl_trigger_secondary();
         if (tid < 128) {
             int r = tid >> 3;
             int m = tid & 7;
@@ -765,9 +779,9 @@ qwen4_hc_down_inj_tc_kernel(
 // ============================================================================
 __global__ void __launch_bounds__(256)
 qwen4_hc_up_mix_tc_kernel(
-    const __nv_bfloat16* __restrict__ hc_down,   // [M, 256]
+    const __nv_bfloat16* hc_down,                // [M, 256]  (PDL producer-written: coherent loads)
     const __nv_bfloat16* __restrict__ w_up,      // [8192, 256]
-    const __nv_bfloat16* __restrict__ hc_normed, // [M, 8192]
+    const __nv_bfloat16* hc_normed,              // [M, 8192] (PDL producer-written: coherent loads)
     __nv_bfloat16* __restrict__ mixed_out,       // [M, 2048]
     int M
 ) {
@@ -789,16 +803,6 @@ qwen4_hc_up_mix_tc_kernel(
     };
     __shared__ SharedBuf sh;
 
-    // 256 threads load 8 x 32 uint4s = full [M, 256] in ONE instruction!
-    {
-        int m = tid >> 5;
-        int kv = (tid & 31) << 3;
-        uint4 v = (m < M) ? __ldg(reinterpret_cast<const uint4*>(hc_down + (size_t)m * R + kv))
-                          : make_uint4(0, 0, 0, 0);
-        *reinterpret_cast<uint4*>(&sh.sDown[m][kv]) = v;
-    }
-    __syncthreads();
-
     const int c = wid & 3;   // stream 0..3
     const int kh = wid >> 2; // K-half 0..1 (cols 0..127 or 128..255)
 
@@ -807,7 +811,7 @@ qwen4_hc_up_mix_tc_kernel(
     const uint4* w_lo_ptr = reinterpret_cast<const uint4*>(w_up + (size_t)r_lo * R) + t;
     const uint4* w_hi_ptr = reinterpret_cast<const uint4*>(w_up + (size_t)r_hi * R) + t;
 
-    // Issue all 8 uint4 weight loads (128B full cache lines!) up-front to hide HBM latency
+    // Issue all 8 uint4 weight loads (128B full cache lines!) up-front before pdl_wait() to overlap producer tail!
     const size_t base0 = (size_t)(kh * 2) * 8;
     uint4 a0_lo = __ldcg(w_lo_ptr + base0);
     uint4 a0_hi = __ldcg(w_hi_ptr + base0);
@@ -817,6 +821,17 @@ qwen4_hc_up_mix_tc_kernel(
     uint4 b0_hi = __ldcg(w_hi_ptr + base0 + 8);
     uint4 b1_lo = __ldcg(w_lo_ptr + base0 + 12);
     uint4 b1_hi = __ldcg(w_hi_ptr + base0 + 12);
+
+    pdl_wait();
+    // 256 threads load 8 x 32 uint4s = full [M, 256] in ONE instruction!
+    {
+        int m = tid >> 5;
+        int kv = (tid & 31) << 3;
+        uint4 v = (m < M) ? *reinterpret_cast<const uint4*>(hc_down + (size_t)m * R + kv)
+                          : make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(&sh.sDown[m][kv]) = v;
+    }
+    __syncthreads();
 
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     const int k0 = kh * 128;
@@ -860,6 +875,7 @@ qwen4_hc_up_mix_tc_kernel(
     sh.sUp[kh][c][g + 8][2 * t + 1] = c3;
     __syncthreads();
 
+    pdl_trigger_secondary();
     if (tid < M * 16) {
         int m = tid >> 4;
         int dl = tid & 15;
@@ -868,7 +884,7 @@ qwen4_hc_up_mix_tc_kernel(
         #pragma unroll
         for (int cc = 0; cc < 4; ++cc) {
             float u = __bfloat162float(__float2bfloat16(sh.sUp[0][cc][dl][m] + sh.sUp[1][cc][dl][m]));
-            float h = __bfloat162float(__ldg(&hc_normed[(size_t)m * HCH + cc * H + d]));
+            float h = __bfloat162float(hc_normed[(size_t)m * HCH + cc * H + d]);
             acc = fmaf(sigmoid_f(u), h, acc);
         }
         mixed_out[(size_t)m * H + d] = __float2bfloat16(acc * (1.0f / (float)Qwen4Config::HC_COUNT));
@@ -2299,13 +2315,13 @@ void qwen4_hc_inject_add_rmsnorm_launch(
 ) {
     if (T <= 0) return;
     if (next_w_inject != nullptr && next_inj_out != nullptr) {
-        qwen4_hc_inject_add_rmsnorm_inj_kernel<<<T, 256, 0, stream>>>(
+        launch_kernel_pdl(qwen4_hc_inject_add_rmsnorm_inj_kernel, dim3(T), dim3(256), 0, stream,
             h_inout, sub_out, inj_logits, next_norm_w, next_w_inject,
             next_hc_normed, next_inj_out, T, eps);
         return;
     }
     dim3 grid(Qwen4Config::HC_COUNT, T);
-    qwen4_hc_inject_add_rmsnorm_kernel<<<grid, 256, 0, stream>>>(
+    launch_kernel_pdl(qwen4_hc_inject_add_rmsnorm_kernel, grid, dim3(256), 0, stream,
         h_inout, sub_out, inj_logits, next_norm_w, next_hc_normed, T, eps);
 }
 
@@ -2325,19 +2341,19 @@ void qwen4_hc_down_inj_fused_launch(
     if (splitk_buf != nullptr && splitk_cnt != nullptr) {
         constexpr int SK = 8;
         dim3 grid((n_blocks + 15) / 16, SK);
-        qwen4_hc_down_inj_tc_kernel<SK><<<grid, 256, 0, stream>>>(
+        launch_kernel_pdl(qwen4_hc_down_inj_tc_kernel<SK>, grid, dim3(256), 0, stream,
             hc_normed, w_down_inj, down_out, inj_out, splitk_buf, splitk_cnt, T);
         return;
     }
     switch (T) {
-        case 1: qwen4_hc_down_inj_fused_kernel<1><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 2: qwen4_hc_down_inj_fused_kernel<2><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 3: qwen4_hc_down_inj_fused_kernel<3><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 4: qwen4_hc_down_inj_fused_kernel<4><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 5: qwen4_hc_down_inj_fused_kernel<5><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 6: qwen4_hc_down_inj_fused_kernel<6><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 7: qwen4_hc_down_inj_fused_kernel<7><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
-        case 8: qwen4_hc_down_inj_fused_kernel<8><<<n_blocks, 256, 0, stream>>>(hc_normed, w_down_inj, down_out, inj_out); break;
+        case 1: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<1>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 2: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<2>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 3: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<3>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 4: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<4>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 5: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<5>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 6: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<6>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 7: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<7>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
+        case 8: launch_kernel_pdl(qwen4_hc_down_inj_fused_kernel<8>, dim3(n_blocks), dim3(256), 0, stream, hc_normed, w_down_inj, down_out, inj_out); break;
     }
 }
 
@@ -2351,7 +2367,7 @@ void qwen4_hc_up_mix_fused_launch(
 ) {
     if (T <= 0 || T > 8) return;
     constexpr int N_BLOCKS = Qwen4Config::HIDDEN_SIZE / 16; // 128 CTAs x 256 threads
-    qwen4_hc_up_mix_tc_kernel<<<N_BLOCKS, 256, 0, stream>>>(hc_down, w_up, hc_normed, mixed_out, T);
+    launch_kernel_pdl(qwen4_hc_up_mix_tc_kernel, dim3(N_BLOCKS), dim3(256), 0, stream, hc_down, w_up, hc_normed, mixed_out, T);
 }
 
 void qwen4_hc_up_mix_prefill_launch(

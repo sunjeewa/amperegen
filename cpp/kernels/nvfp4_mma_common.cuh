@@ -81,13 +81,14 @@ __device__ __forceinline__ float clamp_fp16_f32(float v) {
 
 // Convert BF16 [K] -> MMA-B-paired FP16 uint2[K/4] with X_SCALE = 1.0f (handles full FP16 range |x| <= 65504!):
 // Clamps to finite FP16 [-65504, 65504] so extreme outlier channels never turn into +/-Inf -> Inf*0 = NaN in HMMA.
+// Uses plain coherent global loads (no __ldg / __restrict__) so PDL consumers never hoist reads above griddepcontrol.wait.
 // For each block16 `blk = 0 .. K/16 - 1` and lane sub-index `t = 0..3`:
 //   dst[blk * 4 + t].x = __half2(x[blk*16 + 2*t],     x[blk*16 + 2*t + 1])
 //   dst[blk * 4 + t].y = __half2(x[blk*16 + 8 + 2*t], x[blk*16 + 8 + 2*t + 1])
 // Directly feeds `mma.m16n8k16` B operand `{xv.x, xv.y}` in 1 bank-conflict-free LDS.64!
 template <int K, int THREADS>
 __device__ __forceinline__ void load_bf16_to_mma_u2_smem_x16(
-    const __nv_bfloat16* __restrict__ src,
+    const __nv_bfloat16* src,
     uint2* __restrict__ dst,
     int tid
 ) {
@@ -95,8 +96,8 @@ __device__ __forceinline__ void load_bf16_to_mma_u2_smem_x16(
     const uint4* src4 = reinterpret_cast<const uint4*>(src);
     #pragma unroll
     for (int blk = tid; blk < N16; blk += THREADS) {
-        uint4 v0 = __ldg(src4 + blk * 2 + 0); // elems 0..7
-        uint4 v1 = __ldg(src4 + blk * 2 + 1); // elems 8..15
+        uint4 v0 = src4[blk * 2 + 0]; // elems 0..7
+        uint4 v1 = src4[blk * 2 + 1]; // elems 8..15
         const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
         const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
         #pragma unroll
@@ -110,6 +111,45 @@ __device__ __forceinline__ void load_bf16_to_mma_u2_smem_x16(
             u.y = *reinterpret_cast<const uint32_t*>(&h1);
             dst[blk * 4 + t] = u;
         }
+    }
+}
+
+// Convert BF16 [K] -> Layout-2 (m16n8k64) W4A16 MMA-B-paired FP16 uint2[K/4] in SMEM!
+// Each k64 tile has 8 chunks of 8 elements (c8 = 0..7):
+//   - Low 32 (c8 = t = 0..3):  dst[k64*16 + 0 + t] = {(0,4),(1,5)}, dst[k64*16 + 4 + t] = {(2,6),(3,7)}
+//   - High 32 (c8 = 4 + t):    dst[k64*16 + 8 + t] = {(0,4),(1,5)}, dst[k64*16 + 12 + t] = {(2,6),(3,7)}
+// Pairs directly with unpack_e2m1x8_to_h2x4_raw on Layout-2 m16n8k64 packed weights -> 4x mma.m16n8k16 with
+// ZERO warp shuffles, ZERO extra VRAM, and identical bank-conflict-free LDS.64 access (sx_ptr[0,4,8,12])!
+template <int K, int THREADS>
+__device__ __forceinline__ void load_bf16_to_m16n8k64_mma_u2_smem(
+    const __nv_bfloat16* src,
+    uint2* __restrict__ dst,
+    int tid
+) {
+    constexpr int N8 = K / 8; // 256 for K=2048, 64 for K=512
+    const uint4* src4 = reinterpret_cast<const uint4*>(src);
+    #pragma unroll
+    for (int ch = tid; ch < N8; ch += THREADS) {
+        uint4 v = src4[ch];
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&v);
+        float2 p0 = __bfloat1622float2(p[0]); // 0, 1
+        float2 p1 = __bfloat1622float2(p[1]); // 2, 3
+        float2 p2 = __bfloat1622float2(p[2]); // 4, 5
+        float2 p3 = __bfloat1622float2(p[3]); // 6, 7
+        __half2 h04 = __floats2half2_rn(clamp_fp16_f32(p0.x), clamp_fp16_f32(p2.x));
+        __half2 h15 = __floats2half2_rn(clamp_fp16_f32(p0.y), clamp_fp16_f32(p2.y));
+        __half2 h26 = __floats2half2_rn(clamp_fp16_f32(p1.x), clamp_fp16_f32(p3.x));
+        __half2 h37 = __floats2half2_rn(clamp_fp16_f32(p1.y), clamp_fp16_f32(p3.y));
+        uint2 ua, ub;
+        ua.x = *reinterpret_cast<const uint32_t*>(&h04);
+        ua.y = *reinterpret_cast<const uint32_t*>(&h15);
+        ub.x = *reinterpret_cast<const uint32_t*>(&h26);
+        ub.y = *reinterpret_cast<const uint32_t*>(&h37);
+        int k64 = ch >> 3;
+        int c8  = ch & 7;
+        int base = k64 * 16 + ((c8 & 4) << 1) + (c8 & 3); // 0..3 for c8=0..3, 8..11 for c8=4..7
+        dst[base]     = ua;
+        dst[base + 4] = ub;
     }
 }
 
@@ -151,6 +191,35 @@ __device__ __forceinline__ void decode_fp8x4_to_h2x4_x128(
     }
 }
 
+// Decode the 4 active FP8 E4M3 scales needed by lane (g, t) for a Layout-2 (m16n8k64) k64 tile:
+//   - t in {0, 1} needs blocks 0 (k=0..15) and 2 (k=32..47); t in {2, 3} needs blocks 1 (k=16..31) and 3 (k=48..63).
+//   - Half the scale-decode instructions of Layout-1 while remaining bit-exact on both normal & subnormal scales!
+template <bool ALL_NORMAL_SCALES>
+__device__ __forceinline__ void decode_fp8_m16n8k64_to_h2x4_x128(
+    uint2 s, int t, __half2& sc_lo0, __half2& sc_lo1, __half2& sc_hi0, __half2& sc_hi1
+) {
+    if constexpr (ALL_NORMAL_SCALES) {
+        const uint32_t sel = (t & 2) ? 0x4341u : 0x4240u;
+        const uint32_t p_lo = ((__byte_perm(s.x, 0u, sel)) << 7) + 0x3C003C00u;
+        const uint32_t p_hi = ((__byte_perm(s.y, 0u, sel)) << 7) + 0x3C003C00u;
+        const uint32_t u_lo0 = __byte_perm(p_lo, p_lo, 0x1010u);
+        const uint32_t u_lo1 = __byte_perm(p_lo, p_lo, 0x3232u);
+        const uint32_t u_hi0 = __byte_perm(p_hi, p_hi, 0x1010u);
+        const uint32_t u_hi1 = __byte_perm(p_hi, p_hi, 0x3232u);
+        sc_lo0 = *reinterpret_cast<const __half2*>(&u_lo0);
+        sc_lo1 = *reinterpret_cast<const __half2*>(&u_lo1);
+        sc_hi0 = *reinterpret_cast<const __half2*>(&u_hi0);
+        sc_hi1 = *reinterpret_cast<const __half2*>(&u_hi1);
+    } else {
+        const int sh0 = (t & 2) ? 8 : 0;
+        const int sh1 = sh0 + 16;
+        sc_lo0 = fp8_e4m3_to_h2_x128((s.x >> sh0) & 0xFFu);
+        sc_lo1 = fp8_e4m3_to_h2_x128((s.x >> sh1) & 0xFFu);
+        sc_hi0 = fp8_e4m3_to_h2_x128((s.y >> sh0) & 0xFFu);
+        sc_hi1 = fp8_e4m3_to_h2_x128((s.y >> sh1) & 0xFFu);
+    }
+}
+
 // Warp-MMA Packed NVFP4 block16 MMA with direct FP32 accumulation (0 MOV 0, 0 FFMA, 0 HMMA stall!):
 //   - raw_e2m1 (2^-14) * sc_h2 (2^7) = true_w * 2^-7 (always normal FP16 for normal FP8 scale!)
 //   - xv_h2 = true_x * 2^0 -> MMA product factor = 2^-7 (final scale = scale2 * 128.0f!)
@@ -176,6 +245,60 @@ __device__ __forceinline__ void mma_nvfp4_block16_hmul2(
           "r"(*reinterpret_cast<const uint32_t*>(&a2)),
           "r"(*reinterpret_cast<const uint32_t*>(&a3)),
           "r"(xv.x), "r"(xv.y));
+}
+
+// Layout-2 (m16n8k64) W4A16 Tensor Core HMMA for one 32-K half (w_lo = row g, w_hi = row g+8):
+//   Unpacks 2 half2s per row at a time (peak 4 live half2 regs -> 0 register spills!) and issues
+//   two mma.m16n8k16.f16 instructions with exact power-of-2 folded scaling (final scale = scale2 * 128.0f).
+__device__ __forceinline__ void mma_nvfp4_m16n8k64_half32_hmul2(
+    uint32_t w_lo,
+    uint32_t w_hi,
+    uint2 xv_a,
+    uint2 xv_b,
+    __half2 sc_lo,
+    __half2 sc_hi,
+    float& c0, float& c1, float& c2, float& c3
+) {
+    constexpr uint32_t S_MASK = 0x80008000u;
+    constexpr uint32_t E_MASK = 0x0E000E00u;
+    {
+        uint32_t u_lo0 = moe_lop3_and_or(w_lo << 9, E_MASK, (w_lo << 12) & S_MASK);
+        uint32_t u_hi0 = moe_lop3_and_or(w_hi << 9, E_MASK, (w_hi << 12) & S_MASK);
+        uint32_t u_lo1 = moe_lop3_and_or(w_lo << 5, E_MASK, (w_lo <<  8) & S_MASK);
+        uint32_t u_hi1 = moe_lop3_and_or(w_hi << 5, E_MASK, (w_hi <<  8) & S_MASK);
+        __half2 a0 = __hmul2(*reinterpret_cast<const __half2*>(&u_lo0), sc_lo);
+        __half2 a1 = __hmul2(*reinterpret_cast<const __half2*>(&u_hi0), sc_hi);
+        __half2 a2 = __hmul2(*reinterpret_cast<const __half2*>(&u_lo1), sc_lo);
+        __half2 a3 = __hmul2(*reinterpret_cast<const __half2*>(&u_hi1), sc_hi);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+            : "r"(*reinterpret_cast<const uint32_t*>(&a0)),
+              "r"(*reinterpret_cast<const uint32_t*>(&a1)),
+              "r"(*reinterpret_cast<const uint32_t*>(&a2)),
+              "r"(*reinterpret_cast<const uint32_t*>(&a3)),
+              "r"(xv_a.x), "r"(xv_a.y));
+    }
+    {
+        uint32_t u_lo2 = moe_lop3_and_or(w_lo << 1, E_MASK, (w_lo << 4) & S_MASK);
+        uint32_t u_hi2 = moe_lop3_and_or(w_hi << 1, E_MASK, (w_hi << 4) & S_MASK);
+        uint32_t u_lo3 = moe_lop3_and_or(w_lo >> 3, E_MASK,  w_lo       & S_MASK);
+        uint32_t u_hi3 = moe_lop3_and_or(w_hi >> 3, E_MASK,  w_hi       & S_MASK);
+        __half2 a0 = __hmul2(*reinterpret_cast<const __half2*>(&u_lo2), sc_lo);
+        __half2 a1 = __hmul2(*reinterpret_cast<const __half2*>(&u_hi2), sc_hi);
+        __half2 a2 = __hmul2(*reinterpret_cast<const __half2*>(&u_lo3), sc_lo);
+        __half2 a3 = __hmul2(*reinterpret_cast<const __half2*>(&u_hi3), sc_hi);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+            : "r"(*reinterpret_cast<const uint32_t*>(&a0)),
+              "r"(*reinterpret_cast<const uint32_t*>(&a1)),
+              "r"(*reinterpret_cast<const uint32_t*>(&a2)),
+              "r"(*reinterpret_cast<const uint32_t*>(&a3)),
+              "r"(xv_b.x), "r"(xv_b.y));
+    }
 }
 
 // ============================================================================

@@ -1,4 +1,5 @@
 #include "kernels/kernels.cuh"
+#include "kernels/blackwell_pdl.cuh"
 #include "runtime/cuda_utils.cuh"
 #include "model/model_config.hpp"
 #include <cmath>
@@ -106,7 +107,7 @@ __device__ __forceinline__ float block_reduce_sum(float v) {
 // ============================================================================
 template <bool GEMMA_PLUS_ONE, bool FUSED_ADD>
 __global__ void rmsnorm_5120_kernel(
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* x,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat16* __restrict__ residual,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
@@ -123,6 +124,7 @@ __global__ void rmsnorm_5120_kernel(
     const uint4* w_row = reinterpret_cast<const uint4*>(weight);
     uint4* o_row = reinterpret_cast<uint4*>(out + (size_t)row * hidden_size);
 
+    pdl_wait();
     float sum_sq = 0.0f;
     for (int i = threadIdx.x; i < vec_n; i += 256) {
         uint4 xv = x_row[i];
@@ -155,6 +157,7 @@ __global__ void rmsnorm_5120_kernel(
     float inv_rms = rsqrtf(total_sq / (float)hidden_size + eps);
 
     const uint4* src_row = FUSED_ADD ? const_cast<const uint4*>(r_row) : x_row;
+    pdl_trigger_secondary();
     for (int i = threadIdx.x; i < vec_n; i += 256) {
         uint4 sv = src_row[i];
         uint4 wv = w_row[i];
@@ -186,11 +189,11 @@ void launch_rmsnorm(
 ) {
     if (num_tokens == 0) return;
     if (gemma_plus_one) {
-        rmsnorm_5120_kernel<true, false><<<num_tokens, 256, 0, stream>>>(
-            x, nullptr, weight, out, num_tokens, hidden_size, eps);
+        launch_kernel_pdl(rmsnorm_5120_kernel<true, false>, dim3(num_tokens), dim3(256), 0, stream,
+            x, static_cast<__nv_bfloat16*>(nullptr), weight, out, num_tokens, hidden_size, eps);
     } else {
-        rmsnorm_5120_kernel<false, false><<<num_tokens, 256, 0, stream>>>(
-            x, nullptr, weight, out, num_tokens, hidden_size, eps);
+        launch_kernel_pdl(rmsnorm_5120_kernel<false, false>, dim3(num_tokens), dim3(256), 0, stream,
+            x, static_cast<__nv_bfloat16*>(nullptr), weight, out, num_tokens, hidden_size, eps);
     }
 }
 
@@ -207,10 +210,10 @@ void launch_fused_add_rmsnorm(
 ) {
     if (num_tokens == 0) return;
     if (gemma_plus_one) {
-        rmsnorm_5120_kernel<true, true><<<num_tokens, 256, 0, stream>>>(
+        launch_kernel_pdl(rmsnorm_5120_kernel<true, true>, dim3(num_tokens), dim3(256), 0, stream,
             x, residual, weight, out, num_tokens, hidden_size, eps);
     } else {
-        rmsnorm_5120_kernel<false, true><<<num_tokens, 256, 0, stream>>>(
+        launch_kernel_pdl(rmsnorm_5120_kernel<false, true>, dim3(num_tokens), dim3(256), 0, stream,
             x, residual, weight, out, num_tokens, hidden_size, eps);
     }
 }
@@ -384,7 +387,7 @@ void launch_attn_output_gate(
 // K9a: SwiGLU silu_mul (gate_up [T, 2*inter] -> out [T, inter])
 // ============================================================================
 __global__ void silu_mul_kernel(
-    const __nv_bfloat162* __restrict__ gate_up,
+    const __nv_bfloat162* gate_up,  // PDL producer-written: no __restrict__ (coherent loads after pdl_wait())
     __nv_bfloat162* __restrict__ out,
     int T,
     int inter2
@@ -395,10 +398,12 @@ __global__ void silu_mul_kernel(
     int t = (int)(idx / inter2);
     int c = (int)(idx % inter2);
     const __nv_bfloat162* row = gate_up + (size_t)t * (2 * inter2);
+    pdl_wait();
     float2 g = __bfloat1622float2(row[c]);
     float2 u = __bfloat1622float2(row[inter2 + c]);
     float o0 = (g.x / (1.0f + expf(-g.x))) * u.x;
     float o1 = (g.y / (1.0f + expf(-g.y))) * u.y;
+    pdl_trigger_secondary();
     out[idx] = __floats2bfloat162_rn(o0, o1);
 }
 
@@ -412,7 +417,7 @@ void launch_silu_mul(
     if (T == 0) return;
     int inter2 = inter / 2;
     size_t total = (size_t)T * inter2;
-    silu_mul_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
+    launch_kernel_pdl(silu_mul_kernel, dim3((unsigned)((total + 255) / 256)), dim3(256), 0, stream,
         reinterpret_cast<const __nv_bfloat162*>(gate_up),
         reinterpret_cast<__nv_bfloat162*>(out),
         T, inter2);

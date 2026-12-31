@@ -297,6 +297,16 @@ void MuseGlimmerModel::init_workspace_and_pools(
     }
 
     CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+
+    // Phase 3: Pin hot SWA KV ring-buffer arena (or activation workspace if no SWA) in L2 on >=48 MiB L2 GPUs.
+    if (pools.state_arena.base() != nullptr && pools.state_arena.used() > 0) {
+        pin_l2_window(ctx.stream, pools.state_arena.base(), pools.state_arena.used(), 1.0f,
+                      "MuseGlimmer SWA state_arena");
+    } else if (ws.arena.base() != nullptr && ws.arena.used() > 0) {
+        pin_l2_window(ctx.stream, ws.arena.base(), ws.arena.used(), 1.0f,
+                      "MuseGlimmer workspace");
+    }
+
     fprintf(stderr,
             "[muse_glimmer] Initialized pools: global_kv=%.2f GiB (%d blocks = %d tok, BF16), "
             "swa_state=%.2f GiB (%d slots x %d layers x W=%d, BF16), workspace=%.2f GiB (max_T=%d)\n",
