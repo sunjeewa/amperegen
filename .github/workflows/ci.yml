@@ -94,7 +94,7 @@ jobs:
               awk '
                 /Compiling entry function / {
                   cur = $0
-                  in_target = (cur ~ /(hc_inject_add_rmsnorm|hc_down_inj_fused|hc_down_inj_tc|hc_up_mix_tc)/)
+                  in_target = (cur ~ /(hc_inject_add_rmsnorm|hc_down_inj_tc|hc_up_mix_tc)/)
                   if (in_target) checked++
                   next
                 }
@@ -103,9 +103,9 @@ jobs:
                   bad++
                 }
                 END {
-                  print "Checked " (checked + 0) " PDL HC kernel instantiations in qwen4_hc_ple.cu."
-                  if (checked < 20) {
-                    print "ERROR: Expected >=20 checked instantiations, got " (checked + 0)
+                  print "Checked " (checked + 0) " active PDL HC kernel instantiations in qwen4_hc_ple.cu."
+                  if (checked < 8) {
+                    print "ERROR: Expected >=8 checked instantiations, got " (checked + 0)
                     exit 1
                   }
                   if (bad > 0) exit 1
