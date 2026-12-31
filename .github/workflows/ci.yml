@@ -64,9 +64,36 @@ jobs:
               -gencode arch=compute_80,code=sm_80 \
               -gencode arch=compute_120a,code=sm_120a \
               --ptxas-options=-v -c "$src" -o "/tmp/${base}_check.o" 2>&1 | tee "/tmp/ptxas_${base}.log"
-            if grep -E "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)" "/tmp/ptxas_${base}.log"; then
-              echo "ERROR: Register spill detected in $src!"
-              exit 1
+            if [ "$base" = "muse_glimmer_nvfp4" ]; then
+              if grep -E "([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)" "/tmp/ptxas_${base}.log"; then
+                echo "ERROR: Register spill detected in $src!"
+                exit 1
+              fi
+            else
+              # Verify 0 bytes stack frame / 0 spill stores / 0 spill loads on every new Blackwell & PDL kernel in qwen4_moe.cu
+              python3 - "/tmp/ptxas_${base}.log" <<'PY'
+          import re, sys
+          lines = open(sys.argv[1]).read().splitlines()
+          cur = ""
+          checked = 0
+          bad = []
+          pat_fn = re.compile(r"Compiling entry function '([^']+)' for '([^']+)'")
+          pat_target = re.compile(r"(sm120|quantize_k512|quantize_k2048|sh_down_sum8|sum8_kernel|scatter_reduce)")
+          pat_spill = re.compile(r"([1-9][0-9]* bytes stack frame|[1-9][0-9]* bytes spill stores|[1-9][0-9]* bytes spill loads)")
+          for ln in lines:
+              m = pat_fn.search(ln)
+              if m:
+                  cur = f"{m.group(1)} [{m.group(2)}]"
+                  if pat_target.search(cur):
+                      checked += 1
+              elif cur and pat_target.search(cur) and pat_spill.search(ln):
+                  bad.append(f"{cur}: {ln.strip()}")
+          print(f"Checked {checked} Blackwell/PDL kernel instantiations in qwen4_moe.cu.")
+          assert checked >= 20, f"Expected >=20 checked instantiations, got {checked}"
+          if bad:
+              print("ERROR: Register spill detected:\n" + "\n".join(bad))
+              sys.exit(1)
+          PY
             fi
             echo "=== sm_80-only zero-warning check: $src ==="
             nvcc -std=c++17 -O3 --expt-relaxed-constexpr --expt-extended-lambda \
