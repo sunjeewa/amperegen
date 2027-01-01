@@ -2606,8 +2606,8 @@ TEST(Fitq2KernelTest, All15CodesAndPlain8GemmBlock128A8AndUnpack) {
     CUDA_CHECK(cudaMemcpy(d_in_signs, h_in_signs.data(), h_in_signs.size() * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_out_signs, h_out_signs.data(), h_out_signs.size() * 4, cudaMemcpyHostToDevice));
 
-    // Deterministic X [M_MAX, K] BF16 (M_MAX = 32 exercises both BM=8 and BM=32!)
-    constexpr int M_MAX = 32;
+    // Deterministic X [M_MAX, K] BF16 (M_MAX = 64 exercises BM=8, BM=32, partial-BM=64, and full BM=64!)
+    constexpr int M_MAX = 64;
     std::vector<__nv_bfloat16> h_x_bf16((size_t)M_MAX * K);
     std::vector<float> h_x_f32((size_t)M_MAX * K);
     for (int m = 0; m < M_MAX; ++m) {
@@ -2756,8 +2756,8 @@ TEST(Fitq2KernelTest, All15CodesAndPlain8GemmBlock128A8AndUnpack) {
         }
         EXPECT_LT(max_abs_f32, 1e-3) << "FP32 mismatch on code_id=" << cid;
 
-        // Test BF16 output across M=1 (decode), M=4, M=32 (BM=32 prefill), and rotated-basis cuBLAS BF16 prefill!
-        for (int M : {1, 4, 32}) {
+        // Test BF16 output across M=1/4/8 (BM=8), M=32 (BM=32), M=48/64 (BM=64 partial & full), and rotated cuBLAS!
+        for (int M : {1, 4, 8, 32, 48, 64}) {
             fitq_gemm_prequant_launch(d_a, d_sc, d_wsum, W, d_y_bf16, d_splitk, M, st, N, 524288ULL);
             CUDA_CHECK(cudaStreamSynchronize(st));
             std::vector<__nv_bfloat16> got_y((size_t)M * N);
@@ -2952,12 +2952,14 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
     std::vector<__nv_bfloat16> got_dec((size_t)T_DEC * H);
     CUDA_CHECK(cudaMemcpy(got_dec.data(), d_out_dec, got_dec.size() * 2, cudaMemcpyDeviceToHost));
 
-    for (int t_test : {24, T_PF}) {
+    // Test BM=8, BM=16 (NG=2), BM=32 (NG=4), and BM=64 (NG=8) on mixed-code routing (all 16 codes)!
+    for (int ftm : {8, 16, 32, 64}) {
+        const int t_test = (ftm == 8) ? 24 : T_PF;
         qwen4_moe_fitq_prefill_launch(
             d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
             d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
             d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
-            d_out_sorted, d_out_pf, t_test, st, nullptr, nullptr, d_esort);
+            d_out_sorted, d_out_pf, t_test, st, nullptr, nullptr, d_esort, ftm);
         CUDA_CHECK(cudaStreamSynchronize(st));
 
         std::vector<__nv_bfloat16> got_pf((size_t)T_DEC * H);
@@ -2970,10 +2972,11 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
             err2 += (a - b) * (a - b);
             ref2 += a * a;
         }
-        EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE prefill T=" << t_test << " vs graphed decode mismatch";
+        EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2)
+            << "MoE prefill T=" << t_test << " tile_m=" << ftm << " vs graphed decode mismatch";
     }
 
-    // 64-token tiles (NG=8) against 32-token tiles on one expert with full tiles.
+    // 16/32/64-token tiles (NG=2/4/8) against each other on one expert with full tiles.
     {
         std::vector<int32_t> skewed((size_t)T_PF * 8, 5);
         CUDA_CHECK(cudaMemcpy(d_ids, skewed.data(), skewed.size() * 4, cudaMemcpyHostToDevice));
@@ -2986,23 +2989,25 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
         std::vector<__nv_bfloat16> got32((size_t)T_PF * H);
         CUDA_CHECK(cudaMemcpy(got32.data(), d_out_pf, got32.size() * 2, cudaMemcpyDeviceToHost));
 
-        qwen4_moe_fitq_prefill_launch(
-            d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
-            d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
-            d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
-            d_out_sorted, d_out_pf, T_PF, st, nullptr, nullptr, d_esort, 64);
-        CUDA_CHECK(cudaStreamSynchronize(st));
-        std::vector<__nv_bfloat16> got64((size_t)T_PF * H);
-        CUDA_CHECK(cudaMemcpy(got64.data(), d_out_pf, got64.size() * 2, cudaMemcpyDeviceToHost));
-        double err2 = 0.0, ref2 = 0.0;
-        for (size_t i = 0; i < got32.size(); ++i) {
-            double a = __bfloat162float(got64[i]);
-            double b = __bfloat162float(got32[i]);
-            ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
-            err2 += (a - b) * (a - b);
-            ref2 += b * b;
+        for (int ftm : {16, 64}) {
+            qwen4_moe_fitq_prefill_launch(
+                d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
+                d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
+                d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
+                d_out_sorted, d_out_pf, T_PF, st, nullptr, nullptr, d_esort, ftm);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::vector<__nv_bfloat16> got_ftm((size_t)T_PF * H);
+            CUDA_CHECK(cudaMemcpy(got_ftm.data(), d_out_pf, got_ftm.size() * 2, cudaMemcpyDeviceToHost));
+            double err2 = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < got32.size(); ++i) {
+                double a = __bfloat162float(got_ftm[i]);
+                double b = __bfloat162float(got32[i]);
+                ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+                err2 += (a - b) * (a - b);
+                ref2 += b * b;
+            }
+            EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE tile " << ftm << " vs tile 32 mismatch";
         }
-        EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE tile 64 vs tile 32 mismatch";
     }
 
     cudaGraphExecDestroy(graph_exec);
@@ -3014,6 +3019,193 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
     cudaFree(d_tok); cudaFree(d_s2d); cudaFree(d_esort); cudaFree(d_tmeta);
     cudaFree(d_w13); cudaFree(d_w2); cudaFree(d_sig_in); cudaFree(d_sig_out);
     for (void* p : allocs) cudaFree(p);
+    ctx.destroy();
+}
+
+TEST(Fitq2KernelTest, FusedSplitKLargeKAndCudaGraphDeterminism) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    auto det_u32 = [](uint64_t seed) -> uint32_t {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<uint32_t>((seed >> 16) ^ (seed >> 40));
+    };
+
+    // N=256 (grid_x=2), K=2048 (16 A8 blocks) forces fused Split-K (split_k=8..16) across M=1..64!
+    constexpr int N = 256;
+    constexpr int K = 2048;
+    constexpr int B_A8 = 128;
+    constexpr int N_BLKS = K / B_A8;
+    constexpr int M_MAX = 64;
+    constexpr size_t SPLITK_FLOATS = 2097152ULL;
+
+    std::vector<uint32_t> h_in_signs(K / 32), h_out_signs(N / 32);
+    for (size_t i = 0; i < h_in_signs.size(); ++i)  h_in_signs[i]  = det_u32(701 + i);
+    for (size_t i = 0; i < h_out_signs.size(); ++i) h_out_signs[i] = det_u32(802 + i);
+
+    std::vector<__nv_bfloat16> h_x((size_t)M_MAX * K);
+    for (int m = 0; m < M_MAX; ++m) {
+        for (int k = 0; k < K; ++k) {
+            h_x[(size_t)m * K + k] = __float2bfloat16(0.5f * sinf((float)(m * 71 + k) * 0.037f));
+        }
+    }
+
+    uint32_t *d_in_signs = nullptr, *d_out_signs = nullptr;
+    __nv_bfloat16 *d_x = nullptr, *d_y = nullptr;
+    int8_t* d_a = nullptr;
+    float *d_sc = nullptr, *d_wsum = nullptr, *d_sr = nullptr, *d_splitk = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_in_signs, h_in_signs.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_signs, h_out_signs.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_a, (size_t)M_MAX * K));
+    CUDA_CHECK(cudaMalloc(&d_sc, (size_t)M_MAX * N_BLKS * 4));
+    CUDA_CHECK(cudaMalloc(&d_wsum, (size_t)M_MAX * 4));
+    CUDA_CHECK(cudaMalloc(&d_sr, N * 4));
+    CUDA_CHECK(cudaMalloc(&d_y, (size_t)M_MAX * N * 2));
+    CUDA_CHECK(cudaMalloc(&d_splitk, SPLITK_FLOATS * 4));
+    CUDA_CHECK(cudaMemcpy(d_in_signs, h_in_signs.data(), h_in_signs.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_out_signs, h_out_signs.data(), h_out_signs.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
+
+    fitq_rot_in_quant_a8_launch(d_x, d_in_signs, d_a, d_sc, d_wsum, M_MAX, K, 128, B_A8, st);
+    CUDA_CHECK(cudaStreamSynchronize(st));
+
+    std::vector<int8_t> got_a((size_t)M_MAX * K);
+    std::vector<float> got_sc((size_t)M_MAX * N_BLKS);
+    CUDA_CHECK(cudaMemcpy(got_a.data(), d_a, got_a.size(), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(got_sc.data(), d_sc, got_sc.size() * 4, cudaMemcpyDeviceToHost));
+
+    std::vector<float> h_srow(N);
+    for (int r = 0; r < N; ++r) h_srow[r] = 0.02f + 0.0002f * r;
+
+    for (int cid : {7, 8, 11, 12, 14, 15}) {
+        const bool is_p8 = (cid == static_cast<int>(FitqCode::PLAIN8));
+        const FitqCodeSpec* spec = is_p8 ? nullptr : fitq_code_spec(static_cast<FitqCode>(cid));
+        float unit = is_p8 ? 1.0f : [&]() { float u; std::memcpy(&u, &spec->default_unit_u32, 4); return u; }();
+        std::vector<float> h_sr_eff(N);
+        for (int r = 0; r < N; ++r) h_sr_eff[r] = unit * h_srow[r];
+        CUDA_CHECK(cudaMemcpy(d_sr, h_sr_eff.data(), N * 4, cudaMemcpyHostToDevice));
+
+        void* d_wdata = nullptr;
+        std::vector<float> ref_wt((size_t)N * K, 0.0f);
+        if (is_p8) {
+            std::vector<uint8_t> h_u8((size_t)N * K);
+            for (size_t i = 0; i < h_u8.size(); ++i) h_u8[i] = static_cast<uint8_t>(det_u32(500000 + i) & 0xFFu);
+            CUDA_CHECK(cudaMalloc(&d_wdata, h_u8.size()));
+            CUDA_CHECK(cudaMemcpy(d_wdata, h_u8.data(), h_u8.size(), cudaMemcpyHostToDevice));
+            for (int r = 0; r < N; ++r) {
+                for (int k = 0; k < K; ++k) {
+                    ref_wt[(size_t)r * K + k] = h_sr_eff[r] * static_cast<float>((int)h_u8[(size_t)r * K + k] - 128);
+                }
+            }
+        } else {
+            const int n_tiles = N / 16, k_tiles = K / 16, Ww = spec->W;
+            std::vector<uint32_t> h_streams((size_t)k_tiles * n_tiles * Ww);
+            for (size_t i = 0; i < h_streams.size(); ++i) {
+                h_streams[i] = det_u32((uint64_t)(cid + 31) * 1000000ULL + i);
+            }
+            CUDA_CHECK(cudaMalloc(&d_wdata, h_streams.size() * 4));
+            CUDA_CHECK(cudaMemcpy(d_wdata, h_streams.data(), h_streams.size() * 4, cudaMemcpyHostToDevice));
+            uint8_t q[256];
+            for (int kt = 0; kt < k_tiles; ++kt) {
+                for (int nt = 0; nt < n_tiles; ++nt) {
+                    const uint32_t* tw = h_streams.data() + ((size_t)kt * n_tiles + nt) * Ww;
+                    fitq_decode_tile(*spec, tw, q);
+                    for (int dr = 0; dr < 16; ++dr) {
+                        int r = nt * 16 + dr;
+                        for (int dc = 0; dc < 16; ++dc) {
+                            ref_wt[(size_t)r * K + kt * 16 + dc] =
+                                ((static_cast<float>(q[dr * 16 + dc]) - spec->centre) * unit) * h_srow[r];
+                        }
+                    }
+                }
+            }
+        }
+
+        for (int rot_out : {1, 128}) {
+            std::vector<float> ref_y((size_t)M_MAX * N, 0.0f);
+            for (int m = 0; m < M_MAX; ++m) {
+                std::vector<double> yr(N, 0.0);
+                for (int r = 0; r < N; ++r) {
+                    double acc = 0.0;
+                    for (int b = 0; b < N_BLKS; ++b) {
+                        double bdot = 0.0;
+                        for (int i = 0; i < B_A8; ++i) {
+                            int k = b * B_A8 + i;
+                            bdot += static_cast<double>(ref_wt[(size_t)r * K + k]) *
+                                    static_cast<double>(got_a[(size_t)m * K + k]);
+                        }
+                        acc += bdot * static_cast<double>(got_sc[(size_t)m * N_BLKS + b]);
+                    }
+                    yr[r] = acc;
+                }
+                if (rot_out > 1) {
+                    fitq_hadamard_blocks_f64(yr.data(), N, rot_out);
+                    fitq_apply_signs_f64(yr.data(), N, h_out_signs.data());
+                }
+                for (int r = 0; r < N; ++r) ref_y[(size_t)m * N + r] = static_cast<float>(yr[r]);
+            }
+
+            FitqLinearWeight W;
+            W.data = d_wdata; W.s_row_eff = d_sr; W.in_signs = d_in_signs;
+            W.out_signs = (rot_out > 1) ? d_out_signs : nullptr;
+            W.N = N; W.K = K; W.rot_in = 128; W.rot_out = rot_out; W.a8_block_size = B_A8;
+            W.code_id = static_cast<uint8_t>(cid);
+
+            for (int M : {1, 8, 32, 64}) {
+                fitq_gemm_prequant_launch(d_a, d_sc, d_wsum, W, d_y, d_splitk, M, st, N, SPLITK_FLOATS);
+                CUDA_CHECK(cudaStreamSynchronize(st));
+                std::vector<__nv_bfloat16> got((size_t)M * N);
+                CUDA_CHECK(cudaMemcpy(got.data(), d_y, got.size() * 2, cudaMemcpyDeviceToHost));
+                double err2 = 0.0, ref2 = 0.0;
+                for (size_t i = 0; i < got.size(); ++i) {
+                    double g = __bfloat162float(got[i]);
+                    double r = ref_y[i];
+                    ASSERT_TRUE(std::isfinite(g));
+                    err2 += (g - r) * (g - r);
+                    ref2 += r * r;
+                }
+                EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2)
+                    << "Split-K mismatch cid=" << cid << " rot_out=" << rot_out << " M=" << M;
+            }
+
+            // Capture fused Split-K inside a CUDA Graph and replay 3x -> must be bit-for-bit identical!
+            if (cid == 12) {
+                cudaGraph_t graph = nullptr;
+                cudaGraphExec_t exec = nullptr;
+                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                fitq_gemm_prequant_launch(d_a, d_sc, d_wsum, W, d_y, d_splitk, 8, st, N, SPLITK_FLOATS);
+                CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+                CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+                std::vector<uint16_t> first((size_t)8 * N), cur((size_t)8 * N);
+                for (int rep = 0; rep < 3; ++rep) {
+                    CUDA_CHECK(cudaMemsetAsync(d_y, 0, first.size() * 2, st));
+                    CUDA_CHECK(cudaGraphLaunch(exec, st));
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    CUDA_CHECK(cudaMemcpy(cur.data(), d_y, cur.size() * 2, cudaMemcpyDeviceToHost));
+                    if (rep == 0) {
+                        first = cur;
+                    } else {
+                        EXPECT_EQ(first, cur)
+                            << "CUDA Graph fused Split-K replay non-deterministic (rot_out=" << rot_out << ")";
+                    }
+                }
+                cudaGraphExecDestroy(exec);
+                cudaGraphDestroy(graph);
+            }
+        }
+        cudaFree(d_wdata);
+    }
+
+    cudaFree(d_in_signs); cudaFree(d_out_signs);
+    cudaFree(d_x); cudaFree(d_a); cudaFree(d_sc); cudaFree(d_wsum);
+    cudaFree(d_sr); cudaFree(d_y); cudaFree(d_splitk);
     ctx.destroy();
 }
 
