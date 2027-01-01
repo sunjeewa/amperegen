@@ -179,7 +179,12 @@ qwen4_gdn_conv1d_update_state_kernel(
     *st2 = n2;
 }
 
-__global__ void qwen4_gdn_conv1d_decode_verify_kernel(
+// Vectorized (4 ch/thread uint2) decode/verify conv1d:
+// When !commit_inplace, stores ONLY the q_len raw input slices x[0..q_len-1] into conv_inter
+// ([B, q_len, 8192] — 3x less HBM write traffic than saving full 3-tap states per step!),
+// and qwen4_gdn_commit_conv_states_kernel reconstructs the exact 3-tap state from (conv_states, conv_inter).
+__global__ void __launch_bounds__(32)
+qwen4_gdn_conv1d_decode_verify_kernel(
     const __nv_bfloat16* __restrict__ qkvz,
     const __nv_bfloat16* __restrict__ conv_w,
     __nv_bfloat16* __restrict__ conv_states,
@@ -190,46 +195,78 @@ __global__ void qwen4_gdn_conv1d_decode_verify_kernel(
     int q_len,
     bool commit_inplace
 ) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int c0 = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
     int b = blockIdx.y;
-    if (b >= B || c >= Qwen4Config::GDN_CONV_DIM) return;
+    if (b >= B || c0 >= Qwen4Config::GDN_CONV_DIM) return;
 
     int slot = state_slots[b];
-    __nv_bfloat16* st_base = conv_states + (size_t)slot * (Qwen4Config::GDN_CONV_DIM * 3ULL);
-    __nv_bfloat16* st0 = st_base + c;
-    __nv_bfloat16* st1 = st_base + Qwen4Config::GDN_CONV_DIM + c;
-    __nv_bfloat16* st2 = st_base + 2ULL * Qwen4Config::GDN_CONV_DIM + c;
+    __nv_bfloat16* st_base = conv_states + (size_t)slot * (Qwen4Config::GDN_CONV_DIM * 3ULL) + c0;
+    uint2* st0_p = reinterpret_cast<uint2*>(st_base);
+    uint2* st1_p = reinterpret_cast<uint2*>(st_base + Qwen4Config::GDN_CONV_DIM);
+    uint2* st2_p = reinterpret_cast<uint2*>(st_base + 2ULL * Qwen4Config::GDN_CONV_DIM);
 
-    uint2 wu = __ldg(reinterpret_cast<const uint2*>(conv_w + c * 4));
-    const __nv_bfloat162* wp2 = reinterpret_cast<const __nv_bfloat162*>(&wu);
-    float2 w01 = __bfloat1622float2(wp2[0]);
-    float2 w23 = __bfloat1622float2(wp2[1]);
-    float w0 = w01.x, w1 = w01.y, w2 = w23.x, w3 = w23.y;
+    uint4 wa = __ldg(reinterpret_cast<const uint4*>(conv_w + (size_t)c0 * 4));
+    uint4 wb = __ldg(reinterpret_cast<const uint4*>(conv_w + (size_t)c0 * 4 + 8));
+    const __nv_bfloat162* pa = reinterpret_cast<const __nv_bfloat162*>(&wa);
+    const __nv_bfloat162* pb = reinterpret_cast<const __nv_bfloat162*>(&wb);
 
-    float s0 = __bfloat162float(*st0);
-    float s1 = __bfloat162float(*st1);
-    float s2 = __bfloat162float(*st2);
+    float w0[4], w1[4], w2[4], w3[4];
+    {
+        float2 a0 = __bfloat1622float2(pa[0]), a1 = __bfloat1622float2(pa[1]);
+        float2 a2 = __bfloat1622float2(pa[2]), a3 = __bfloat1622float2(pa[3]);
+        float2 b0 = __bfloat1622float2(pb[0]), b1 = __bfloat1622float2(pb[1]);
+        float2 b2 = __bfloat1622float2(pb[2]), b3 = __bfloat1622float2(pb[3]);
+        w0[0] = a0.x; w1[0] = a0.y; w2[0] = a1.x; w3[0] = a1.y;
+        w0[1] = a2.x; w1[1] = a2.y; w2[1] = a3.x; w3[1] = a3.y;
+        w0[2] = b0.x; w1[2] = b0.y; w2[2] = b1.x; w3[2] = b1.y;
+        w0[3] = b2.x; w1[3] = b2.y; w2[3] = b3.x; w3[3] = b3.y;
+    }
+
+    uint2 u_s0 = *st0_p;
+    uint2 u_s1 = *st1_p;
+    uint2 u_s2 = *st2_p;
+    auto u2_to_f4 = [](uint2 u, float f[4]) {
+        const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&u);
+        float2 f0 = __bfloat1622float2(p[0]);
+        float2 f1 = __bfloat1622float2(p[1]);
+        f[0] = f0.x; f[1] = f0.y; f[2] = f1.x; f[3] = f1.y;
+    };
+    float s0[4], s1[4], s2[4];
+    u2_to_f4(u_s0, s0);
+    u2_to_f4(u_s1, s1);
+    u2_to_f4(u_s2, s2);
 
     for (int qi = 0; qi < q_len; ++qi) {
         int tok = b * q_len + qi;
-        float x = __bfloat162float(__ldg(&qkvz[(size_t)tok * Qwen4Config::GDN_QKVZ_DIM + c]));
-        float y = fmaf(w0, s0, fmaf(w1, s1, fmaf(w2, s2, w3 * x)));
-        conv_out[(size_t)tok * Qwen4Config::GDN_CONV_DIM + c] = __float2bfloat16(silu_f(y));
-        s0 = s1;
-        s1 = s2;
-        s2 = x;
+        uint2 u_x = __ldg(reinterpret_cast<const uint2*>(qkvz + (size_t)tok * Qwen4Config::GDN_QKVZ_DIM + c0));
+        float x[4];
+        u2_to_f4(u_x, x);
+        float y[4];
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            y[k] = silu_f(fmaf(w0[k], s0[k], fmaf(w1[k], s1[k], fmaf(w2[k], s2[k], w3[k] * x[k]))));
+            s0[k] = s1[k];
+            s1[k] = s2[k];
+            s2[k] = x[k];
+        }
+        uint2 out_u;
+        __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&out_u);
+        op[0] = __floats2bfloat162_rn(y[0], y[1]);
+        op[1] = __floats2bfloat162_rn(y[2], y[3]);
+        *reinterpret_cast<uint2*>(conv_out + (size_t)tok * Qwen4Config::GDN_CONV_DIM + c0) = out_u;
+
+        u_s0 = u_s1;
+        u_s1 = u_s2;
+        u_s2 = u_x;
         if (!commit_inplace && conv_inter != nullptr) {
-            __nv_bfloat16* dst_base = conv_inter + ((size_t)b * q_len + qi) * (Qwen4Config::GDN_CONV_DIM * 3ULL);
-            dst_base[c]                                   = __float2bfloat16(s0);
-            dst_base[Qwen4Config::GDN_CONV_DIM + c]       = __float2bfloat16(s1);
-            dst_base[2ULL * Qwen4Config::GDN_CONV_DIM + c] = __float2bfloat16(s2);
+            *reinterpret_cast<uint2*>(conv_inter + ((size_t)b * q_len + qi) * Qwen4Config::GDN_CONV_DIM + c0) = u_x;
         }
     }
 
     if (commit_inplace) {
-        *st0 = __float2bfloat16(s0);
-        *st1 = __float2bfloat16(s1);
-        *st2 = __float2bfloat16(s2);
+        *st0_p = u_s0;
+        *st1_p = u_s1;
+        *st2_p = u_s2;
     }
 }
 
@@ -498,17 +535,37 @@ __global__ void qwen4_gdn_commit_conv_states_kernel(
     int b = blockIdx.y;
     if (b >= B) return;
     int slot = state_slots[b];
-    int step = commit_lens[b] - 1;
-    if (step < 0) step = 0;
-    if (step >= q_len) step = q_len - 1;
+    int steps = commit_lens[b];
+    if (steps <= 0) steps = 1;
+    if (steps > q_len) steps = q_len;
 
-    constexpr size_t CONV_VEC = (Qwen4Config::GDN_CONV_DIM * 3ULL) / 8; // 3072 uint4s
-    const uint4* src_conv = reinterpret_cast<const uint4*>(
-        conv_inter_ptrs[layer_gdn] + ((size_t)b * q_len + step) * (Qwen4Config::GDN_CONV_DIM * 3ULL));
-    uint4* dst_conv = reinterpret_cast<uint4*>(
-        conv_states_ptrs[layer_gdn] + (size_t)slot * (Qwen4Config::GDN_CONV_DIM * 3ULL));
-    for (size_t i = threadIdx.x; i < CONV_VEC; i += blockDim.x) {
-        dst_conv[i] = src_conv[i];
+    constexpr size_t ROW_VEC = Qwen4Config::GDN_CONV_DIM / 8; // 1024 uint4s per 8192-BF16 row
+    const __nv_bfloat16* inter_b = conv_inter_ptrs[layer_gdn] + ((size_t)b * q_len) * Qwen4Config::GDN_CONV_DIM;
+    __nv_bfloat16* st_base = conv_states_ptrs[layer_gdn] + (size_t)slot * (Qwen4Config::GDN_CONV_DIM * 3ULL);
+    uint4* st0 = reinterpret_cast<uint4*>(st_base);
+    uint4* st1 = reinterpret_cast<uint4*>(st_base + Qwen4Config::GDN_CONV_DIM);
+    uint4* st2 = reinterpret_cast<uint4*>(st_base + 2ULL * Qwen4Config::GDN_CONV_DIM);
+
+    const uint4* x_m1 = reinterpret_cast<const uint4*>(inter_b + (size_t)(steps - 1) * Qwen4Config::GDN_CONV_DIM);
+    const uint4* x_m2 = (steps >= 2) ? reinterpret_cast<const uint4*>(inter_b + (size_t)(steps - 2) * Qwen4Config::GDN_CONV_DIM) : nullptr;
+    const uint4* x_m3 = (steps >= 3) ? reinterpret_cast<const uint4*>(inter_b + (size_t)(steps - 3) * Qwen4Config::GDN_CONV_DIM) : nullptr;
+
+    for (size_t i = threadIdx.x; i < ROW_VEC; i += blockDim.x) {
+        uint4 n2 = x_m1[i];
+        uint4 n1, n0;
+        if (steps >= 3) {
+            n1 = x_m2[i];
+            n0 = x_m3[i];
+        } else if (steps == 2) {
+            n1 = x_m2[i];
+            n0 = st2[i];
+        } else {
+            n1 = st2[i];
+            n0 = st1[i];
+        }
+        st0[i] = n0;
+        st1[i] = n1;
+        st2[i] = n2;
     }
 }
 
@@ -1392,8 +1449,9 @@ void qwen4_gdn_conv1d_decode_verify_launch(
     cudaStream_t stream
 ) {
     if (B <= 0 || q_len <= 0) return;
-    dim3 grid((Qwen4Config::GDN_CONV_DIM + 63) / 64, B); // 128 CTAs saturate all 70 SMs!
-    qwen4_gdn_conv1d_decode_verify_kernel<<<grid, 64, 0, stream>>>(
+    constexpr int THREADS = 32;
+    dim3 grid((Qwen4Config::GDN_CONV_DIM / 4 + THREADS - 1) / THREADS, B); // 64 x B CTAs (4 ch/thread uint2!)
+    qwen4_gdn_conv1d_decode_verify_kernel<<<grid, THREADS, 0, stream>>>(
         qkvz, conv_w, conv_states, conv_inter, state_slots, conv_out, B, q_len, commit_inplace);
 }
 

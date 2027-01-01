@@ -3186,6 +3186,10 @@ int run_profile_qwen4_prefill(
                    vp_st.gdn_qkvz_ms + vp_st.gdn_ba_ms + vp_st.gdn_conv_ms + vp_st.gdn_ssm_ms + vp_st.gdn_norm_ms + vp_st.gdn_out_ms,
                    vp_st.qsa_qkv_ms + vp_st.qsa_iqk_ms + vp_st.qsa_attn_ms + vp_st.qsa_o_ms,
                    vp_st.moe_route_ms, vp_st.moe_nvfp4_ms, vp_st.moe_shared_ms, vp_st.lm_head_ms);
+            printf("      HC(norm=%.2f down=%.2f up=%.2f ia=%.2f) | GDN(qkvz=%.2f ba=%.2f conv=%.2f ssm=%.2f norm=%.2f out=%.2f) | QSA(qkv=%.2f iqk=%.2f attn=%.2f o=%.2f)\n",
+                   vp_st.hc_norm_ms, vp_st.hc_down_ms, vp_st.hc_up_ms, vp_st.hc_inj_add_ms,
+                   vp_st.gdn_qkvz_ms, vp_st.gdn_ba_ms, vp_st.gdn_conv_ms, vp_st.gdn_ssm_ms, vp_st.gdn_norm_ms, vp_st.gdn_out_ms,
+                   vp_st.qsa_qkv_ms, vp_st.qsa_iqk_ms, vp_st.qsa_attn_ms, vp_st.qsa_o_ms);
             cudaEventDestroy(e0); cudaEventDestroy(e1);
             cudaGraphExecDestroy(ge); cudaGraphDestroy(g);
         }

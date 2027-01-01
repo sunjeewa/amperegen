@@ -712,12 +712,12 @@ qwen4_hc_down_inj_tc_kernel(
     float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
     #pragma unroll
     for (int it = 0; it < ITERS; ++it) {
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                     : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                     : "r"(wlo[it].x), "r"(whi[it].x), "r"(wlo[it].y), "r"(whi[it].y), "r"(xv[it].x), "r"(xv[it].y));
-        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                     : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                     : "r"(wlo[it].z), "r"(whi[it].z), "r"(wlo[it].w), "r"(whi[it].w), "r"(xv[it].z), "r"(xv[it].w));
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+            : "r"(wlo[it].x), "r"(whi[it].x), "r"(wlo[it].y), "r"(whi[it].y), "r"(xv[it].x), "r"(xv[it].y));
+        asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+            : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+            : "r"(wlo[it].z), "r"(whi[it].z), "r"(wlo[it].w), "r"(whi[it].w), "r"(xv[it].z), "r"(xv[it].w));
     }
 
     __shared__ float sRed[8][16][8];
@@ -837,36 +837,36 @@ qwen4_hc_up_mix_tc_kernel(
     const int k0 = kh * 128;
 
     uint4 xv0 = *reinterpret_cast<const uint4*>(&sh.sDown[g][k0 + 8 * t]);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0_lo.x), "r"(a0_hi.x), "r"(a0_lo.y), "r"(a0_hi.y), "r"(xv0.x), "r"(xv0.y));
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a0_lo.z), "r"(a0_hi.z), "r"(a0_lo.w), "r"(a0_hi.w), "r"(xv0.z), "r"(xv0.w));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0_lo.x), "r"(a0_hi.x), "r"(a0_lo.y), "r"(a0_hi.y), "r"(xv0.x), "r"(xv0.y));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a0_lo.z), "r"(a0_hi.z), "r"(a0_lo.w), "r"(a0_hi.w), "r"(xv0.z), "r"(xv0.w));
 
     uint4 xv1 = *reinterpret_cast<const uint4*>(&sh.sDown[g][k0 + 32 + 8 * t]);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a1_lo.x), "r"(a1_hi.x), "r"(a1_lo.y), "r"(a1_hi.y), "r"(xv1.x), "r"(xv1.y));
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(a1_lo.z), "r"(a1_hi.z), "r"(a1_lo.w), "r"(a1_hi.w), "r"(xv1.z), "r"(xv1.w));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a1_lo.x), "r"(a1_hi.x), "r"(a1_lo.y), "r"(a1_hi.y), "r"(xv1.x), "r"(xv1.y));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(a1_lo.z), "r"(a1_hi.z), "r"(a1_lo.w), "r"(a1_hi.w), "r"(xv1.z), "r"(xv1.w));
 
     uint4 xv2 = *reinterpret_cast<const uint4*>(&sh.sDown[g][k0 + 64 + 8 * t]);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(b0_lo.x), "r"(b0_hi.x), "r"(b0_lo.y), "r"(b0_hi.y), "r"(xv2.x), "r"(xv2.y));
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(b0_lo.z), "r"(b0_hi.z), "r"(b0_lo.w), "r"(b0_hi.w), "r"(xv2.z), "r"(xv2.w));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(b0_lo.x), "r"(b0_hi.x), "r"(b0_lo.y), "r"(b0_hi.y), "r"(xv2.x), "r"(xv2.y));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(b0_lo.z), "r"(b0_hi.z), "r"(b0_lo.w), "r"(b0_hi.w), "r"(xv2.z), "r"(xv2.w));
 
     uint4 xv3 = *reinterpret_cast<const uint4*>(&sh.sDown[g][k0 + 96 + 8 * t]);
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(b1_lo.x), "r"(b1_hi.x), "r"(b1_lo.y), "r"(b1_hi.y), "r"(xv3.x), "r"(xv3.y));
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
-                 : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
-                 : "r"(b1_lo.z), "r"(b1_hi.z), "r"(b1_lo.w), "r"(b1_hi.w), "r"(xv3.z), "r"(xv3.w));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(b1_lo.x), "r"(b1_hi.x), "r"(b1_lo.y), "r"(b1_hi.y), "r"(xv3.x), "r"(xv3.y));
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+        : "+f"(c0), "+f"(c1), "+f"(c2), "+f"(c3)
+        : "r"(b1_lo.z), "r"(b1_hi.z), "r"(b1_lo.w), "r"(b1_hi.w), "r"(xv3.z), "r"(xv3.w));
 
     __syncthreads();
     sh.sUp[kh][c][g][2 * t]         = c0;

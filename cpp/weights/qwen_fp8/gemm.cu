@@ -1,11 +1,81 @@
 #include "weights/weight_backend.hpp"
 #include "runtime/cuda_utils.cuh"
+#include <algorithm>
 #include <cmath>
+#include <mutex>
 
 namespace amperegen {
 namespace qwen_fp8 {
 
 namespace {
+
+constexpr size_t MAX_FP8_SPLITK_TILES = 4096; // 16 KiB self-resetting arrival counters
+int32_t* g_fp8_splitk_counters = nullptr;
+std::mutex g_fp8_counters_mu;
+
+int32_t* get_fp8_splitk_counters(cudaStream_t stream) {
+    if (g_fp8_splitk_counters != nullptr) return g_fp8_splitk_counters;
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_fp8_counters_mu);
+    if (g_fp8_splitk_counters == nullptr) {
+        CUDA_CHECK(cudaMalloc(&g_fp8_splitk_counters, MAX_FP8_SPLITK_TILES * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemset(g_fp8_splitk_counters, 0, MAX_FP8_SPLITK_TILES * sizeof(int32_t)));
+    }
+    return g_fp8_splitk_counters;
+}
+
+__device__ __forceinline__ uint64_t fp8_l2_evict_first_policy() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+#else
+    return 0;
+#endif
+}
+
+__device__ __forceinline__ uint4 fp8_ld_w_stream_u4(const uint4* ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(policy));
+    return v;
+#else
+    (void)policy;
+    return __ldcg(ptr);
+#endif
+}
+
+// Streaming evict_first without 256B prefetch for burst-hoisted 8x uint4 loads (M <= 16)
+__device__ __forceinline__ uint4 fp8_ld_w_stream_u4_nopf(const uint4* ptr, uint64_t policy) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 v;
+    asm("ld.global.nc.L1::no_allocate.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(ptr), "l"(policy));
+    return v;
+#else
+    (void)policy;
+    return __ldcg(ptr);
+#endif
+}
+
+__device__ __forceinline__ void fp8_st_cg_f4(float4* ptr, float4 v) {
+    asm volatile("st.global.cg.v4.f32 [%0], {%1,%2,%3,%4};"
+                 :: "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
+}
+
+__device__ __forceinline__ float4 fp8_ld_cg_f4(const float4* ptr) {
+    float4 v;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+                 : "l"(ptr) : "memory");
+    return v;
+}
 
 // ============================================================================
 // FP8 E4M3 -> BF16x2 fast bit-unpack (exact value = true_fp8 * 2^-120)
@@ -205,8 +275,9 @@ __global__ void unpack_dequant_fp8_mma_to_bf16_kernel(
 }
 
 // ============================================================================
-// K1 v3: Double-buffered cp.async sX + 2x N-tile per warp (32 N-rows/warp)
-// Hits 1,220-1,565 GB/s across M = 1..16 on CMP 170HX (70 SMs)!
+// K1 v3: Double-buffered cp.async sX (0 bank conflicts via 136-BF16 stride),
+// 2x N-tile per warp (32 N-rows/warp), PTX L2::evict_first streaming weight
+// loads, non-volatile MMA scheduling, and fused deterministic Split-K!
 // ============================================================================
 template <int WARPS_N, int M_TILES>
 __global__ void __launch_bounds__(WARPS_N * 32)
@@ -216,14 +287,23 @@ fp8_block_tc_gemm_v3_kernel(
     const float* __restrict__ scales_fused,
     __nv_bfloat16* __restrict__ Y,
     float* __restrict__ Y_split,
+    int32_t* __restrict__ splitk_counters,
     int M, int N, int K, int split_k
 ) {
+    constexpr int THREADS = WARPS_N * 32;
     constexpr int BN = WARPS_N * 32;
+    constexpr int SX_STRIDE = 136; // 128 + 8 BF16 (68 banks == 4 mod 32 -> 0 bank conflicts across g=0..7, t=0..3!)
     int cta_n = blockIdx.x * BN;
     if (cta_n >= N) return;
 
-    int warp_id = threadIdx.x >> 5;
-    int lane = threadIdx.x & 31;
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    __shared__ __align__(16) __nv_bfloat16 sX[3][M_TILES * 8][SX_STRIDE];
+
     int n_tile0 = (cta_n >> 4) + warp_id * 2;
     int n_tile1 = n_tile0 + 1;
     int n0 = n_tile0 << 4;
@@ -241,22 +321,18 @@ fp8_block_tc_gemm_v3_kernel(
         for (int mt = 0; mt < M_TILES; ++mt)
             c0[nt][mt] = c1[nt][mt] = c2[nt][mt] = c3[nt][mt] = 0.0f;
 
-    __shared__ __nv_bfloat16 sX[3][M_TILES * 8][128];
-
     int k_tiles_per_row = K >> 5;
     const uint4* w0_base = W_packed + (size_t)n_tile0 * k_tiles_per_row * 32 + lane;
     const uint4* w1_base = W_packed + (size_t)n_tile1 * k_tiles_per_row * 32 + lane;
     const float* s_row = scales_fused + (size_t)(n0 >> 7) * total_kb;
-
-    int g = lane >> 2;
-    int t = lane & 3;
+    const uint64_t w_policy = fp8_l2_evict_first_policy();
 
     if (kb_start < kb_end) {
         auto load_sX_stage = [&](int kb, int st) {
             int k_base = kb << 7;
             constexpr int TOTAL_VEC = (M_TILES * 8) * 16;
             #pragma unroll
-            for (int idx = threadIdx.x; idx < TOTAL_VEC; idx += WARPS_N * 32) {
+            for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
                 int m = idx >> 4;
                 int kv = (idx & 15) << 3;
                 uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sX[st][m][kv]));
@@ -294,8 +370,8 @@ fp8_block_tc_gemm_v3_kernel(
                 uint4 wa_arr[4], wb_arr[4];
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
-                    wa_arr[kt] = __ldcg(w0_kb + kt * 32);
-                    wb_arr[kt] = __ldcg(w1_kb + kt * 32);
+                    wa_arr[kt] = fp8_ld_w_stream_u4_nopf(w0_kb + kt * 32, w_policy);
+                    wb_arr[kt] = fp8_ld_w_stream_u4_nopf(w1_kb + kt * 32, w_policy);
                 }
 
                 #pragma unroll
@@ -318,7 +394,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[0][mt]), "+f"(c1[0][mt]), "+f"(c2[0][mt]), "+f"(c3[0][mt])
@@ -330,7 +406,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[1][mt]), "+f"(c1[1][mt]), "+f"(c2[1][mt]), "+f"(c3[1][mt])
@@ -352,7 +428,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[0][mt]), "+f"(c1[0][mt]), "+f"(c2[0][mt]), "+f"(c3[0][mt])
@@ -364,7 +440,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[1][mt]), "+f"(c1[1][mt]), "+f"(c2[1][mt]), "+f"(c3[1][mt])
@@ -375,8 +451,8 @@ fp8_block_tc_gemm_v3_kernel(
             } else {
                 #pragma unroll
                 for (int kt = 0; kt < 4; ++kt) {
-                    uint4 wa = __ldcg(w0_kb + kt * 32);
-                    uint4 wb = __ldcg(w1_kb + kt * 32);
+                    uint4 wa = fp8_ld_w_stream_u4(w0_kb + kt * 32, w_policy);
+                    uint4 wb = fp8_ld_w_stream_u4(w1_kb + kt * 32, w_policy);
 
                     uint32_t b0[M_TILES], b1[M_TILES];
                     #pragma unroll
@@ -393,7 +469,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[0][mt]), "+f"(c1[0][mt]), "+f"(c2[0][mt]), "+f"(c3[0][mt])
@@ -405,7 +481,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[1][mt]), "+f"(c1[1][mt]), "+f"(c2[1][mt]), "+f"(c3[1][mt])
@@ -427,7 +503,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[0][mt]), "+f"(c1[0][mt]), "+f"(c2[0][mt]), "+f"(c3[0][mt])
@@ -439,7 +515,7 @@ fp8_block_tc_gemm_v3_kernel(
                         a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
                         #pragma unroll
                         for (int mt = 0; mt < M_TILES; ++mt) {
-                            asm volatile(
+                            asm(
                                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
                                 : "+f"(c0[1][mt]), "+f"(c1[1][mt]), "+f"(c2[1][mt]), "+f"(c3[1][mt])
@@ -471,12 +547,60 @@ fp8_block_tc_gemm_v3_kernel(
                 int m0 = mt * 8 + 2 * t;
                 int m1 = m0 + 1;
                 if (m0 < M) {
-                    Y[(size_t)m0 * N + (nb + g)]     = __float2bfloat16(c0[nt][mt]);
-                    Y[(size_t)m0 * N + (nb + g + 8)] = __float2bfloat16(c2[nt][mt]);
+                    Y[(size_t)m0 * N + (nb + g)]     = __float2bfloat16_rn(c0[nt][mt]);
+                    Y[(size_t)m0 * N + (nb + g + 8)] = __float2bfloat16_rn(c2[nt][mt]);
                 }
                 if (m1 < M) {
-                    Y[(size_t)m1 * N + (nb + g)]     = __float2bfloat16(c1[nt][mt]);
-                    Y[(size_t)m1 * N + (nb + g + 8)] = __float2bfloat16(c3[nt][mt]);
+                    Y[(size_t)m1 * N + (nb + g)]     = __float2bfloat16_rn(c1[nt][mt]);
+                    Y[(size_t)m1 * N + (nb + g + 8)] = __float2bfloat16_rn(c3[nt][mt]);
+                }
+            }
+        }
+    } else if (splitk_counters != nullptr) {
+        // Fused deterministic Split-K reduction: 100% 128B-coalesced float4 partials + self-resetting barrier!
+        float4* tile_buf = reinterpret_cast<float4*>(Y_split)
+                         + (size_t)blockIdx.x * (size_t)split_k * (size_t)(M_TILES * 2 * THREADS);
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                const size_t off = ((size_t)blockIdx.y * (M_TILES * 2) + mt * 2 + nt) * THREADS + tid;
+                fp8_st_cg_f4(tile_buf + off, make_float4(c0[nt][mt], c1[nt][mt], c2[nt][mt], c3[nt][mt]));
+            }
+        }
+        __threadfence();
+        __syncthreads();
+
+        __shared__ int s_is_last;
+        if (tid == 0) {
+            const int prev = atomicAdd(&splitk_counters[blockIdx.x], 1);
+            const int is_last = (prev == split_k - 1) ? 1 : 0;
+            if (is_last) splitk_counters[blockIdx.x] = 0;
+            s_is_last = is_last;
+        }
+        __syncthreads();
+        if (!s_is_last) return;
+
+        #pragma unroll
+        for (int nt = 0; nt < 2; ++nt) {
+            int nb = n_bases[nt];
+            #pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                for (int s = 0; s < split_k; ++s) {
+                    const size_t off = ((size_t)s * (M_TILES * 2) + mt * 2 + nt) * THREADS + tid;
+                    const float4 v = fp8_ld_cg_f4(tile_buf + off);
+                    acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+                }
+                int m0 = mt * 8 + 2 * t;
+                int m1 = m0 + 1;
+                if (m0 < M) {
+                    Y[(size_t)m0 * N + (nb + g)]     = __float2bfloat16_rn(acc.x);
+                    Y[(size_t)m0 * N + (nb + g + 8)] = __float2bfloat16_rn(acc.z);
+                }
+                if (m1 < M) {
+                    Y[(size_t)m1 * N + (nb + g)]     = __float2bfloat16_rn(acc.y);
+                    Y[(size_t)m1 * N + (nb + g + 8)] = __float2bfloat16_rn(acc.w);
                 }
             }
         }
@@ -497,6 +621,207 @@ fp8_block_tc_gemm_v3_kernel(
                     ys[(size_t)m1 * N + (nb + g)]     = c1[nt][mt];
                     ys[(size_t)m1 * N + (nb + g + 8)] = c3[nt][mt];
                 }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// K1 v3 M64: Single-pass M = 33..64 kernel (1 N-tile/warp x 4 warps = BN=64,
+// M_TILES=8, 32 accum regs, 0 SMEM bank conflicts, 2x less weight traffic
+// than running M=32 twice — directly halves FP8 weight bandwidth at C=8, b=8!)
+// ============================================================================
+__global__ void __launch_bounds__(128)
+fp8_block_tc_gemm_v3_m64_kernel(
+    const __nv_bfloat16* __restrict__ X,
+    const uint4* __restrict__ W_packed,
+    const float* __restrict__ scales_fused,
+    __nv_bfloat16* __restrict__ Y,
+    float* __restrict__ Y_split,
+    int32_t* __restrict__ splitk_counters,
+    int M, int N, int K, int split_k
+) {
+    constexpr int THREADS = 128;
+    constexpr int BN = 64;
+    constexpr int M_TILES = 8;
+    constexpr int SX_STRIDE = 136; // 0 bank conflicts!
+    int cta_n = blockIdx.x * BN;
+    if (cta_n >= N) return;
+
+    int tid = threadIdx.x;
+    int warp_id = tid >> 5;
+    int lane = tid & 31;
+    int g = lane >> 2;
+    int t = lane & 3;
+
+    __shared__ __align__(16) __nv_bfloat16 sX[2][M_TILES * 8][SX_STRIDE]; // 34.8 KiB
+
+    int n_tile = (cta_n >> 4) + warp_id;
+    int nb = n_tile << 4;
+
+    int total_kb = K >> 7;
+    int kb_per = (total_kb + split_k - 1) / split_k;
+    int kb_start = blockIdx.y * kb_per;
+    int kb_end = min(total_kb, kb_start + kb_per);
+
+    float c0[M_TILES], c1[M_TILES], c2[M_TILES], c3[M_TILES];
+    #pragma unroll
+    for (int mt = 0; mt < M_TILES; ++mt) {
+        c0[mt] = c1[mt] = c2[mt] = c3[mt] = 0.0f;
+    }
+
+    int k_tiles_per_row = K >> 5;
+    const uint4* w_base = W_packed + (size_t)n_tile * k_tiles_per_row * 32 + lane;
+    const float* s_row = scales_fused + (size_t)(nb >> 7) * total_kb;
+    const uint64_t w_policy = fp8_l2_evict_first_policy();
+
+    if (kb_start < kb_end) {
+        auto load_sX_stage = [&](int kb, int st) {
+            int k_base = kb << 7;
+            constexpr int TOTAL_VEC = (M_TILES * 8) * 16; // 1024 uint4 / 128 threads = 8/thread
+            #pragma unroll
+            for (int idx = tid; idx < TOTAL_VEC; idx += THREADS) {
+                int m = idx >> 4;
+                int kv = (idx & 15) << 3;
+                uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&sX[st][m][kv]));
+                int src_bytes = (m < M) ? 16 : 0;
+                const void* gmem = (m < M) ? (X + (size_t)m * K + k_base + kv) : X;
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                             :: "r"(smem_addr), "l"(gmem), "r"(src_bytes));
+            }
+            asm volatile("cp.async.commit_group;\n");
+        };
+
+        load_sX_stage(kb_start, 0);
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+
+        int s_cur = 0;
+        for (int kb = kb_start; kb < kb_end; ++kb) {
+            if (kb + 1 < kb_end) {
+                load_sX_stage(kb + 1, s_cur ^ 1);
+            }
+
+            __nv_bfloat162 sc2 = __bfloat162bfloat162(__float2bfloat16(__ldg(&s_row[kb])));
+            uint32_t sc_u32 = *reinterpret_cast<const uint32_t*>(&sc2);
+            const uint4* w_kb = w_base + (size_t)(kb << 2) * 32;
+
+            #pragma unroll
+            for (int kt = 0; kt < 4; ++kt) {
+                uint4 w = fp8_ld_w_stream_u4(w_kb + kt * 32, w_policy);
+                {
+                    uint32_t a0, a1, a2, a3;
+                    fp8x4_to_bf16x2_raw(w.x, a0, a1);
+                    fp8x4_to_bf16x2_raw(w.y, a2, a3);
+                    a0 = bf16x2_mul_u32(a0, sc_u32); a1 = bf16x2_mul_u32(a1, sc_u32);
+                    a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        int mr = mt * 8 + g;
+                        uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sX[s_cur][mr][kt * 32 + 2 * t]);
+                        uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sX[s_cur][mr][kt * 32 + 2 * t + 8]);
+                        asm(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                            : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
+                }
+                {
+                    uint32_t a0, a1, a2, a3;
+                    fp8x4_to_bf16x2_raw(w.z, a0, a1);
+                    fp8x4_to_bf16x2_raw(w.w, a2, a3);
+                    a0 = bf16x2_mul_u32(a0, sc_u32); a1 = bf16x2_mul_u32(a1, sc_u32);
+                    a2 = bf16x2_mul_u32(a2, sc_u32); a3 = bf16x2_mul_u32(a3, sc_u32);
+                    #pragma unroll
+                    for (int mt = 0; mt < M_TILES; ++mt) {
+                        int mr = mt * 8 + g;
+                        uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sX[s_cur][mr][kt * 32 + 16 + 2 * t]);
+                        uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sX[s_cur][mr][kt * 32 + 16 + 2 * t + 8]);
+                        asm(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                            : "+f"(c0[mt]), "+f"(c1[mt]), "+f"(c2[mt]), "+f"(c3[mt])
+                            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                    }
+                }
+            }
+
+            if (kb + 1 < kb_end) {
+                asm volatile("cp.async.wait_group 0;\n");
+                __syncthreads();
+                s_cur ^= 1;
+            }
+        }
+    }
+
+    if (split_k == 1) {
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            int m0 = mt * 8 + 2 * t;
+            int m1 = m0 + 1;
+            if (m0 < M) {
+                Y[(size_t)m0 * N + (nb + g)]     = __float2bfloat16_rn(c0[mt]);
+                Y[(size_t)m0 * N + (nb + g + 8)] = __float2bfloat16_rn(c2[mt]);
+            }
+            if (m1 < M) {
+                Y[(size_t)m1 * N + (nb + g)]     = __float2bfloat16_rn(c1[mt]);
+                Y[(size_t)m1 * N + (nb + g + 8)] = __float2bfloat16_rn(c3[mt]);
+            }
+        }
+    } else if (splitk_counters != nullptr) {
+        float4* tile_buf = reinterpret_cast<float4*>(Y_split)
+                         + (size_t)blockIdx.x * (size_t)split_k * (size_t)(M_TILES * THREADS);
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const size_t off = ((size_t)blockIdx.y * M_TILES + mt) * THREADS + tid;
+            fp8_st_cg_f4(tile_buf + off, make_float4(c0[mt], c1[mt], c2[mt], c3[mt]));
+        }
+        __threadfence();
+        __syncthreads();
+
+        __shared__ int s_is_last;
+        if (tid == 0) {
+            const int prev = atomicAdd(&splitk_counters[blockIdx.x], 1);
+            const int is_last = (prev == split_k - 1) ? 1 : 0;
+            if (is_last) splitk_counters[blockIdx.x] = 0;
+            s_is_last = is_last;
+        }
+        __syncthreads();
+        if (!s_is_last) return;
+
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int s = 0; s < split_k; ++s) {
+                const size_t off = ((size_t)s * M_TILES + mt) * THREADS + tid;
+                const float4 v = fp8_ld_cg_f4(tile_buf + off);
+                acc.x += v.x; acc.y += v.y; acc.z += v.z; acc.w += v.w;
+            }
+            int m0 = mt * 8 + 2 * t;
+            int m1 = m0 + 1;
+            if (m0 < M) {
+                Y[(size_t)m0 * N + (nb + g)]     = __float2bfloat16_rn(acc.x);
+                Y[(size_t)m0 * N + (nb + g + 8)] = __float2bfloat16_rn(acc.z);
+            }
+            if (m1 < M) {
+                Y[(size_t)m1 * N + (nb + g)]     = __float2bfloat16_rn(acc.y);
+                Y[(size_t)m1 * N + (nb + g + 8)] = __float2bfloat16_rn(acc.w);
+            }
+        }
+    } else {
+        float* ys = Y_split + (size_t)blockIdx.y * M * N;
+        #pragma unroll
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            int m0 = mt * 8 + 2 * t;
+            int m1 = m0 + 1;
+            if (m0 < M) {
+                ys[(size_t)m0 * N + (nb + g)]     = c0[mt];
+                ys[(size_t)m0 * N + (nb + g + 8)] = c2[mt];
+            }
+            if (m1 < M) {
+                ys[(size_t)m1 * N + (nb + g)]     = c1[mt];
+                ys[(size_t)m1 * N + (nb + g + 8)] = c3[mt];
             }
         }
     }
@@ -603,40 +928,68 @@ void launch_fp8_linear(
             wn = 2;
             sk = (M <= 16) ? 32 : 16;
         } else if (N >= 8192 && K <= 2048) {
-            // Tall-N moderate-K (e.g. Qwen4 GDN w_qkvz [12288, 2048], QSA w_qkv [9216, 2048], HC w_up [8192, 256])
+            // Tall-N moderate-K (e.g. Qwen4 GDN w_qkvz [12288, 2048], QSA w_qkv [9216, 2048], HC w_up [8192, 256]):
+            // At M <= 32 (BN=128 -> 72-96 blocks), sk=4 saturates 126-170 SMs with 288-384 CTAs.
+            // At M > 32 (m64 BN=64 -> 144-192 blocks already), sk=1 avoids Split-K traffic.
             wn = 4;
-            sk = (M <= 16) ? 2 : 1;
+            sk = (M <= 32) ? 4 : 1;
         } else {
             wn = (M <= 8 && K >= 16384) ? 2 : 4;
-            sk = (M <= 16) ? 8 : 4;
+            if (N <= 4096 && K >= 2048) {
+                // Moderate-N (e.g. Qwen4 GDN w_out / QSA w_o [2048, 4096], blocks_n=16):
+                // Fill all 126-170 SMs with 1-2 CTAs/SM (128-256 CTAs) while staying within 256*N scratch!
+                sk = (M <= 16) ? 16 : ((M <= 32) ? 8 : 4);
+            } else {
+                sk = (M <= 16) ? 8 : 4;
+            }
         }
         int max_sk = K / 128;
+        int max_sk_scratch = (M <= 8) ? 32 : ((M <= 16) ? 16 : ((M <= 32) ? 8 : 4));
+        if (N > 512 && sk > max_sk_scratch) sk = max_sk_scratch;
         if (sk > max_sk) sk = max_sk;
         if (sk < 1) sk = 1;
 
-        int bn = wn * 32;
-        int blocks_n = (N + bn - 1) / bn;
-
-        for (int m_off = 0; m_off < M; m_off += 32) {
-            int mc = min(32, M - m_off);
-            const __nv_bfloat16* Xc = X + (size_t)m_off * K;
-            __nv_bfloat16* Yc = Y + (size_t)m_off * N;
+        // Single-pass M = 33..64 path (BN=64, 1 N-tile/warp x 4 warps) cuts FP8 weight reads 2x!
+        if (M > 32) {
+            // Ensure sk * 64 * N fits within standard 8 * 32 * max_N scratch (sk <= 4 for N > 512)
+            if (N > 512 && sk > 4) sk = 4;
+            int blocks_n = (N + 63) / 64;
+            int32_t* counters = (sk > 1 && blocks_n <= (int)MAX_FP8_SPLITK_TILES)
+                ? get_fp8_splitk_counters(stream) : nullptr;
+            for (int m_off = 0; m_off < M; m_off += 64) {
+                int mc = min(64, M - m_off);
+                const __nv_bfloat16* Xc = X + (size_t)m_off * K;
+                __nv_bfloat16* Yc = Y + (size_t)m_off * N;
+                dim3 grid(blocks_n, sk);
+                fp8_block_tc_gemm_v3_m64_kernel<<<grid, 128, 0, stream>>>(
+                    Xc, w_packed, scales_fused, Yc, d_splitk_scratch, counters, mc, N, K, sk);
+                if (sk > 1 && counters == nullptr) {
+                    size_t mn4 = ((size_t)mc * N) >> 2;
+                    splitk_reduce_to_bf16_kernel<<<(mn4 + 255) / 256, 256, 0, stream>>>(
+                        d_splitk_scratch, Yc, mn4, sk);
+                }
+            }
+        } else {
+            int bn = wn * 32;
+            int blocks_n = (N + bn - 1) / bn;
+            int32_t* counters = (sk > 1 && blocks_n <= (int)MAX_FP8_SPLITK_TILES)
+                ? get_fp8_splitk_counters(stream) : nullptr;
             dim3 grid(blocks_n, sk);
             int th = wn * 32;
-            if (mc <= 8) {
-                if (wn == 2) fp8_block_tc_gemm_v3_kernel<2, 1><<<grid, th, 0, stream>>>(Xc, w_packed, scales_fused, Yc, d_splitk_scratch, mc, N, K, sk);
-                else         fp8_block_tc_gemm_v3_kernel<4, 1><<<grid, th, 0, stream>>>(Xc, w_packed, scales_fused, Yc, d_splitk_scratch, mc, N, K, sk);
-            } else if (mc <= 16) {
-                if (wn == 2) fp8_block_tc_gemm_v3_kernel<2, 2><<<grid, th, 0, stream>>>(Xc, w_packed, scales_fused, Yc, d_splitk_scratch, mc, N, K, sk);
-                else         fp8_block_tc_gemm_v3_kernel<4, 2><<<grid, th, 0, stream>>>(Xc, w_packed, scales_fused, Yc, d_splitk_scratch, mc, N, K, sk);
+            if (M <= 8) {
+                if (wn == 2) fp8_block_tc_gemm_v3_kernel<2, 1><<<grid, th, 0, stream>>>(X, w_packed, scales_fused, Y, d_splitk_scratch, counters, M, N, K, sk);
+                else         fp8_block_tc_gemm_v3_kernel<4, 1><<<grid, th, 0, stream>>>(X, w_packed, scales_fused, Y, d_splitk_scratch, counters, M, N, K, sk);
+            } else if (M <= 16) {
+                if (wn == 2) fp8_block_tc_gemm_v3_kernel<2, 2><<<grid, th, 0, stream>>>(X, w_packed, scales_fused, Y, d_splitk_scratch, counters, M, N, K, sk);
+                else         fp8_block_tc_gemm_v3_kernel<4, 2><<<grid, th, 0, stream>>>(X, w_packed, scales_fused, Y, d_splitk_scratch, counters, M, N, K, sk);
             } else {
-                if (wn == 2) fp8_block_tc_gemm_v3_kernel<2, 4><<<grid, th, 0, stream>>>(Xc, w_packed, scales_fused, Yc, d_splitk_scratch, mc, N, K, sk);
-                else         fp8_block_tc_gemm_v3_kernel<4, 4><<<grid, th, 0, stream>>>(Xc, w_packed, scales_fused, Yc, d_splitk_scratch, mc, N, K, sk);
+                if (wn == 2) fp8_block_tc_gemm_v3_kernel<2, 4><<<grid, th, 0, stream>>>(X, w_packed, scales_fused, Y, d_splitk_scratch, counters, M, N, K, sk);
+                else         fp8_block_tc_gemm_v3_kernel<4, 4><<<grid, th, 0, stream>>>(X, w_packed, scales_fused, Y, d_splitk_scratch, counters, M, N, K, sk);
             }
-            if (sk > 1) {
-                size_t mn4 = ((size_t)mc * N) >> 2;
+            if (sk > 1 && counters == nullptr) {
+                size_t mn4 = ((size_t)M * N) >> 2;
                 splitk_reduce_to_bf16_kernel<<<(mn4 + 255) / 256, 256, 0, stream>>>(
-                    d_splitk_scratch, Yc, mn4, sk);
+                    d_splitk_scratch, Y, mn4, sk);
             }
         }
     } else {

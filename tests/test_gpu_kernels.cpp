@@ -852,16 +852,17 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
     CUDA_CHECK(cudaMalloc(&d_splitk, (size_t)32 * 32 * N * sizeof(float)));
     ASSERT_TRUE(fp8_qb->dequant_to_bf16(w_chunked, d_deq, ctx.stream));
 
-    for (int M : {1, 8, 96}) {
+    for (int M : {1, 8, 16, 32, 48, 64, 96}) {
         std::vector<__nv_bfloat16> h_x((size_t)M * K);
         for (size_t i = 0; i < h_x.size(); ++i) {
             h_x[i] = __float2bfloat16(0.5f * prng_f(static_cast<uint32_t>(i + 1000003u + M * 97u)));
         }
-        __nv_bfloat16 *d_x = nullptr, *d_y_ref = nullptr, *d_y_fp8 = nullptr, *d_y_deq = nullptr;
+        __nv_bfloat16 *d_x = nullptr, *d_y_ref = nullptr, *d_y_fp8 = nullptr, *d_y_deq = nullptr, *d_y_graph = nullptr;
         CUDA_CHECK(cudaMalloc(&d_x, h_x.size() * 2));
         CUDA_CHECK(cudaMalloc(&d_y_ref, (size_t)M * N * 2));
         CUDA_CHECK(cudaMalloc(&d_y_fp8, (size_t)M * N * 2));
         CUDA_CHECK(cudaMalloc(&d_y_deq, (size_t)M * N * 2));
+        CUDA_CHECK(cudaMalloc(&d_y_graph, (size_t)M * N * 2));
         CUDA_CHECK(cudaMemcpyAsync(d_x, h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice, ctx.stream));
 
         launch_bf16_linear(ctx.cublas, d_x, d_w_full, d_y_ref, M, N, K, ctx.stream, false);
@@ -888,7 +889,26 @@ TEST(Qwen4KernelTest, ChunkedFp8QuantizeDequantAndMappedEmbed) {
         EXPECT_LT(std::sqrt(e_fp8 / (ref_sq + 1e-12)), 0.035);
         EXPECT_LT(std::sqrt(e_deq / (ref_sq + 1e-12)), 0.005);
 
-        cudaFree(d_x); cudaFree(d_y_ref); cudaFree(d_y_fp8); cudaFree(d_y_deq);
+        // Verify deterministic CUDA-graph replay of fused Split-K across M <= 64
+        if (M <= 64) {
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            CUDA_CHECK(cudaStreamBeginCapture(ctx.stream, cudaStreamCaptureModeGlobal));
+            launch_quant_linear(ctx.cublas, d_x, w_chunked, d_y_graph, d_splitk, d_deq, M, ctx.stream);
+            CUDA_CHECK(cudaStreamEndCapture(ctx.stream, &g));
+            CUDA_CHECK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+            for (int rep = 0; rep < 4; ++rep) {
+                CUDA_CHECK(cudaGraphLaunch(ge, ctx.stream));
+            }
+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+            std::vector<__nv_bfloat16> y_graph((size_t)M * N);
+            CUDA_CHECK(cudaMemcpy(y_graph.data(), d_y_graph, y_graph.size() * 2, cudaMemcpyDeviceToHost));
+            EXPECT_EQ(std::memcmp(y_fp8.data(), y_graph.data(), y_fp8.size() * 2), 0);
+            cudaGraphExecDestroy(ge);
+            cudaGraphDestroy(g);
+        }
+
+        cudaFree(d_x); cudaFree(d_y_ref); cudaFree(d_y_fp8); cudaFree(d_y_deq); cudaFree(d_y_graph);
     }
 
     // 2b) Exercise Qwen4 HC w_down [256, 8192] high split-K (sk=32) path
