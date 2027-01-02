@@ -505,7 +505,9 @@ void DFlash2Model::propose_candidates_impl(
     int32_t* d_out_candidates,
     int B,
     int block_size,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float draft_conf_thresh,
+    int32_t* d_out_verify_len
 ) {
     const auto& spec = weights.spec;
     const int H = spec.hidden_size;
@@ -661,7 +663,7 @@ void DFlash2Model::propose_candidates_impl(
         weights.pred_codebook, weights.succ_codebook,
         d_anchor_ids, d_temperatures, d_greedy_mask, d_uniforms,
         d_out_candidates, (d_temperatures != nullptr) ? ws.q_rows : nullptr,
-        B, block_size, stream);
+        B, block_size, stream, draft_conf_thresh, d_out_verify_len);
 }
 
 void DFlash2Model::propose_candidates(
@@ -706,7 +708,9 @@ void DFlash2Model::propose_candidates(
     int32_t* d_out_candidates,
     int B,
     int block_size,
-    cudaStream_t stream
+    cudaStream_t stream,
+    float draft_conf_thresh,
+    int32_t* d_out_verify_len
 ) {
     DFlash2TargetView tv;
     tv.cublas = target.ctx.cublas;
@@ -725,7 +729,7 @@ void DFlash2Model::propose_candidates(
         tv, d_anchor_ids, d_prefix_lens, d_draft_slots,
         d_temperatures, d_greedy_mask, d_uniforms,
         d_draft_block_ids_scratch, d_draft_positions_scratch, d_out_candidates,
-        B, block_size, stream);
+        B, block_size, stream, draft_conf_thresh, d_out_verify_len);
 }
 
 void DFlash2Model::propose_candidates(

@@ -324,6 +324,16 @@ void launch_dflash_selector_walk(
     float* out_q_rows,                 // [B, num_pred, 16] (optional)
     int B,
     int block_size,
+    cudaStream_t stream,
+    float draft_conf_thresh = 0.0f,    // optional cumulative confidence cutoff (>0 enables adaptive verify length)
+    int32_t* out_verify_len = nullptr);// optional [B] adaptive verify length in [1..block_size]
+
+// Tiny in-graph helper: sets kv_lens[b] = prefix_lens[b] + v_len for adaptive verify length graphs.
+void launch_dflash_set_kvlen(
+    const int32_t* prefix_lens,
+    int32_t* kv_lens,
+    int B,
+    int v_len,
     cudaStream_t stream);
 
 // Greedy verify accept kernel (in-graph!)

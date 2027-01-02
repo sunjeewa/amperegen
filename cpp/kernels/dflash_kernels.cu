@@ -788,6 +788,8 @@ __global__ void dflash_selector_walk_kernel(
     const float* __restrict__ uniforms,          // [B, num_pred]
     int32_t* __restrict__ out_block_ids,         // [B, block_size]
     float* __restrict__ out_q_rows,              // [B, num_pred, 16] (nullable)
+    float draft_conf_thresh,                     // >0 enables cumulative confidence cutoff
+    int32_t* __restrict__ out_verify_len,        // [B] (nullable)
     int B,
     int block_size
 ) {
@@ -801,6 +803,10 @@ __global__ void dflash_selector_walk_kernel(
     __shared__ int32_t s_pred_tok;
     __shared__ float s_pred_h[256];
     __shared__ float s_scores[16];
+
+    float cum_conf = 1.0f;
+    int keep_vlen = 1;
+    bool conf_stopped = false;
 
     if (tid == 0) {
         int32_t anc = anchor_ids[b];
@@ -841,10 +847,16 @@ __global__ void dflash_selector_walk_kernel(
 
         if (tid == 0) {
             int chosen = 0;
+            float p_chosen = 1.0f;
             if (is_greedy) {
                 float best = s_scores[0];
                 for (int c = 1; c < 16; ++c) {
                     if (s_scores[c] > best) { best = s_scores[c]; chosen = c; }
+                }
+                if (out_verify_len != nullptr && draft_conf_thresh > 0.0f) {
+                    float sum = 0.0f;
+                    for (int c = 0; c < 16; ++c) sum += expf(s_scores[c] - best);
+                    p_chosen = 1.0f / sum;
                 }
                 if (out_q_rows != nullptr) {
                     for (int c = 0; c < 16; ++c)
@@ -870,6 +882,15 @@ __global__ void dflash_selector_walk_kernel(
                     cdf += probs[c];
                     if (u < cdf && chosen == 15) chosen = c;
                 }
+                p_chosen = probs[chosen];
+            }
+            if (out_verify_len != nullptr && draft_conf_thresh > 0.0f) {
+                cum_conf *= p_chosen;
+                if (!conf_stopped && cum_conf >= draft_conf_thresh) {
+                    keep_vlen = e + 2;
+                } else {
+                    conf_stopped = true;
+                }
             }
             int32_t next_tok = candidate_ids[((size_t)b * num_pred + e) * 16 + chosen];
             s_pred_tok = next_tok;
@@ -877,6 +898,19 @@ __global__ void dflash_selector_walk_kernel(
         }
         __syncthreads();
     }
+    if (tid == 0 && out_verify_len != nullptr) {
+        out_verify_len[b] = (draft_conf_thresh > 0.0f) ? keep_vlen : block_size;
+    }
+}
+
+__global__ void dflash_set_kvlen_kernel(
+    const int32_t* __restrict__ prefix_lens,
+    int32_t* __restrict__ kv_lens,
+    int B,
+    int v_len
+) {
+    int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b < B) kv_lens[b] = prefix_lens[b] + v_len;
 }
 
 // ============================================================================
@@ -1297,12 +1331,24 @@ void launch_dflash_selector_walk(
     const float* uniforms,
     int32_t* out_block_ids,
     float* out_q_rows,
-    int B, int block_size, cudaStream_t stream
+    int B, int block_size, cudaStream_t stream,
+    float draft_conf_thresh,
+    int32_t* out_verify_len
 ) {
     if (B == 0) return;
     dflash_selector_walk_kernel<<<B, 256, 0, stream>>>(
         candidate_ids, unary_logits, proj_hidden, pred_cb, succ_cb,
-        anchor_ids, temperatures, greedy_mask, uniforms, out_block_ids, out_q_rows, B, block_size);
+        anchor_ids, temperatures, greedy_mask, uniforms, out_block_ids, out_q_rows,
+        draft_conf_thresh, out_verify_len, B, block_size);
+}
+
+void launch_dflash_set_kvlen(
+    const int32_t* prefix_lens,
+    int32_t* kv_lens,
+    int B, int v_len, cudaStream_t stream
+) {
+    if (B == 0) return;
+    dflash_set_kvlen_kernel<<<(B + 31) / 32, 32, 0, stream>>>(prefix_lens, kv_lens, B, v_len);
 }
 
 void launch_dflash_accept_greedy(

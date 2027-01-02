@@ -703,6 +703,7 @@ void Scheduler::init(const EngineConfig& config) {
     CUDA_CHECK(cudaMalloc(&d_commit_, (size_t)MAX_BS * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_bonus_, (size_t)MAX_BS * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_out_toks_, (size_t)MAX_BS * cfg.block_size * sizeof(int32_t)));
+    CUDA_CHECK(cudaMalloc(&d_eff_vlen_, (size_t)MAX_BS * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_ctx_slots_, (size_t)max_tok * sizeof(int32_t)));
     CUDA_CHECK(cudaMalloc(&d_temps_, (size_t)MAX_BS * cfg.block_size * sizeof(float)));
     CUDA_CHECK(cudaMalloc(&d_topks_, (size_t)MAX_BS * cfg.block_size * sizeof(int32_t)));
@@ -715,6 +716,14 @@ void Scheduler::init(const EngineConfig& config) {
     CUDA_CHECK(cudaMallocHost(&h_slots_, (size_t)max_tok * sizeof(int32_t)));
     CUDA_CHECK(cudaMallocHost(&h_meta_, (size_t)max_tok * 4 * sizeof(int32_t)));
     CUDA_CHECK(cudaMallocHost(&h_out_, (size_t)MAX_BS * (cfg.block_size + 4) * sizeof(int32_t)));
+    CUDA_CHECK(cudaMallocHost(&h_eff_vlen_, (size_t)MAX_BS * sizeof(int32_t)));
+
+    if (!cfg.explicit_draft_conf) {
+        if (const char* dc_env = std::getenv("AMPEREGEN_DRAFT_CONF")) {
+            float v = static_cast<float>(atof(dc_env));
+            if (v >= 0.0f && v < 1.0f) cfg.draft_conf = v;
+        }
+    }
 
     if (cfg.enable_telemetry_db) {
         std::string db_path = cfg.telemetry_db_path.empty() ? default_telemetry_db_path() : cfg.telemetry_db_path;
@@ -728,9 +737,9 @@ void Scheduler::init(const EngineConfig& config) {
         }
     }
 
-    fprintf(stderr, "[scheduler] Ready (%s): max_running=%d ctx=%d spec=%s block_size=%d kv_blocks=%d (%d tokens) prefix_cache=%d slots\n",
+    fprintf(stderr, "[scheduler] Ready (%s): max_running=%d ctx=%d spec=%s block_size=%d draft_conf=%.2f kv_blocks=%d (%d tokens) prefix_cache=%d slots\n",
             model_family_name(),
-            cfg.max_running_requests, cfg.context_length, spec_algorithm_name().c_str(), cfg.block_size,
+            cfg.max_running_requests, cfg.context_length, spec_algorithm_name().c_str(), cfg.block_size, cfg.draft_conf,
             num_kv_blocks, num_kv_blocks * active_kv_block_size(),
             cfg.prefix_cache_slots);
 }
@@ -756,12 +765,23 @@ void Scheduler::stop() {
         if (g.graph) cudaGraphDestroy(g.graph);
     }
     sampling_spec_graphs_.clear();
+    for (auto& [k, g] : propose_spec_graphs_) {
+        if (g.exec) cudaGraphExecDestroy(g.exec);
+        if (g.graph) cudaGraphDestroy(g.graph);
+    }
+    propose_spec_graphs_.clear();
+    for (auto& [k, g] : verify_spec_graphs_) {
+        if (g.exec) cudaGraphExecDestroy(g.exec);
+        if (g.graph) cudaGraphDestroy(g.graph);
+    }
+    verify_spec_graphs_.clear();
     for (auto& [k, g] : nospec_graphs_) {
         if (g.exec) cudaGraphExecDestroy(g.exec);
         if (g.graph) cudaGraphDestroy(g.graph);
     }
     nospec_graphs_.clear();
 
+    if (h_eff_vlen_) { cudaFreeHost(h_eff_vlen_); h_eff_vlen_ = nullptr; }
     if (h_out_) { cudaFreeHost(h_out_); h_out_ = nullptr; }
     if (h_meta_) { cudaFreeHost(h_meta_); h_meta_ = nullptr; }
     if (h_slots_) { cudaFreeHost(h_slots_); h_slots_ = nullptr; }
@@ -772,7 +792,7 @@ void Scheduler::stop() {
     dfree(d_kvlen_); dfree(d_sslots_); dfree(d_last_idx_); dfree(d_anchor_);
     dfree(d_prefix_len_); dfree(d_draft_ids_); dfree(d_draft_pos_); dfree(d_candidates_);
     dfree(d_top1_); dfree(d_accept_); dfree(d_commit_); dfree(d_bonus_);
-    dfree(d_out_toks_); dfree(d_ctx_slots_); dfree(d_temps_); dfree(d_topks_);
+    dfree(d_out_toks_); dfree(d_eff_vlen_); dfree(d_ctx_slots_); dfree(d_temps_); dfree(d_topks_);
     dfree(d_topps_); dfree(d_seeds_); dfree(d_greedy_mask_); dfree(d_uniforms_);
     dfree(d_cached_logits_);
     checkpoints_.clear();
@@ -1996,31 +2016,129 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             }
         };
 
-        auto& gmap = all_greedy ? greedy_spec_graphs_ : sampling_spec_graphs_;
-        if (cfg.enable_cuda_graph) {
-            auto it = gmap.find(graph_key);
-            if (it == gmap.end()) {
-                enqueue_spec();
-                CUDA_CHECK(cudaStreamSynchronize(st));
-                gmap[graph_key] = GraphEntry{nullptr, nullptr};
-            } else if (it->second.exec == nullptr) {
-                CUDA_CHECK(cudaStreamSynchronize(st));
-                CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
-                enqueue_spec();
-                CUDA_CHECK(cudaStreamEndCapture(st, &it->second.graph));
-                CUDA_CHECK(cudaGraphInstantiate(&it->second.exec, it->second.graph, nullptr, nullptr, 0));
-                CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+        int eff_q_len = q_len;
+        const bool use_adaptive_qwen4 =
+            is_qwen4() && enable_qwen4_dflash_ && (B == 1) && (cfg.draft_conf > 0.0f) && (q_len >= 2);
+
+        if (use_adaptive_qwen4) {
+            // Two-stage graphed adaptive speculative verify (100% lossless!):
+            //   1) Propose graph runs DFlash2 block_size=q_len and computes cumulative confidence verify length.
+            //   2) Verify+commit graph runs Qwen4 for only v_len in {1,2,3,4,6,8}, skipping rejected MoE experts!
+            auto enqueue_propose = [&]() {
+                draft.propose_candidates(
+                    qwen4, d_anchor_, d_prefix_len_, d_sslots_,
+                    all_greedy ? nullptr : d_temps_,
+                    all_greedy ? nullptr : d_greedy_mask_,
+                    all_greedy ? nullptr : d_uniforms_,
+                    d_draft_ids_, d_draft_pos_, d_candidates_,
+                    1, q_len, st, cfg.draft_conf, d_eff_vlen_);
+            };
+            const int prop_key = all_greedy ? 1 : 2;
+            if (cfg.enable_cuda_graph) {
+                auto it = propose_spec_graphs_.find(prop_key);
+                if (it == propose_spec_graphs_.end()) {
+                    enqueue_propose();
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    propose_spec_graphs_[prop_key] = GraphEntry{nullptr, nullptr};
+                } else if (it->second.exec == nullptr) {
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                    enqueue_propose();
+                    CUDA_CHECK(cudaStreamEndCapture(st, &it->second.graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&it->second.exec, it->second.graph, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                } else {
+                    CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                }
             } else {
-                CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                enqueue_propose();
+            }
+
+            CUDA_CHECK(cudaMemcpyAsync(h_eff_vlen_, d_eff_vlen_, sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+            CUDA_CHECK(cudaStreamSynchronize(st));
+
+            static int min_vlen = []() {
+                if (const char* mv = std::getenv("AMPEREGEN_DRAFT_MIN_VLEN")) {
+                    int v = atoi(mv);
+                    if (v >= 1 && v <= 8) return v;
+                }
+                return 2;
+            }();
+            int v_len = std::max(std::min(min_vlen, q_len), std::min(q_len, h_eff_vlen_[0]));
+            if (v_len == 5 && q_len >= 6) v_len = 6;
+            else if (v_len == 7 && q_len >= 8) v_len = 8;
+            eff_q_len = v_len;
+
+            auto enqueue_verify = [&]() {
+                launch_dflash_set_kvlen(d_prefix_len_, d_kvlen_, 1, v_len, st);
+                qwen4.forward_decode(
+                    d_candidates_, d_draft_pos_, d_slots_, d_bt_, d_sslots_, d_kvlen_,
+                    1, v_len, max_blocks_per_seq_, q4_seq_hint,
+                    /*commit_inplace=*/false, st, nullptr, /*capture_aux_hidden=*/true);
+                if (all_greedy) {
+                    launch_argmax(qwen4.ws.logits, d_top1_, v_len, Qwen4Config::VOCAB_SIZE, st);
+                    launch_dflash_accept_greedy(
+                        d_candidates_, d_top1_, d_accept_, d_commit_, d_bonus_, d_out_toks_, nullptr,
+                        1, v_len, st);
+                } else {
+                    launch_dflash_accept_sampling(
+                        qwen4.ws.logits, d_candidates_, draft.ws.topk_ids, draft.ws.q_rows,
+                        d_temps_, d_topks_, d_topps_, d_seeds_,
+                        d_accept_, d_commit_, d_bonus_, d_out_toks_,
+                        1, v_len, Qwen4Config::VOCAB_SIZE, st);
+                }
+                qwen4.commit_verify(d_sslots_, d_prefix_len_, d_commit_, 1, v_len, st);
+                draft.materialize_context_kv(
+                    qwen4, qwen4.ws.aux_hidden, d_draft_pos_, d_ctx_slots_, v_len, st, d_commit_, v_len);
+            };
+
+            const int ver_key = (q4_bucket * 32 + v_len) * 2 + (all_greedy ? 0 : 1);
+            if (cfg.enable_cuda_graph) {
+                auto it = verify_spec_graphs_.find(ver_key);
+                if (it == verify_spec_graphs_.end()) {
+                    enqueue_verify();
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    verify_spec_graphs_[ver_key] = GraphEntry{nullptr, nullptr};
+                } else if (it->second.exec == nullptr) {
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                    enqueue_verify();
+                    CUDA_CHECK(cudaStreamEndCapture(st, &it->second.graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&it->second.exec, it->second.graph, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                } else {
+                    CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                }
+            } else {
+                enqueue_verify();
             }
         } else {
-            enqueue_spec();
+            auto& gmap = all_greedy ? greedy_spec_graphs_ : sampling_spec_graphs_;
+            if (cfg.enable_cuda_graph) {
+                auto it = gmap.find(graph_key);
+                if (it == gmap.end()) {
+                    enqueue_spec();
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    gmap[graph_key] = GraphEntry{nullptr, nullptr};
+                } else if (it->second.exec == nullptr) {
+                    CUDA_CHECK(cudaStreamSynchronize(st));
+                    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+                    enqueue_spec();
+                    CUDA_CHECK(cudaStreamEndCapture(st, &it->second.graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&it->second.exec, it->second.graph, nullptr, nullptr, 0));
+                    CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                } else {
+                    CUDA_CHECK(cudaGraphLaunch(it->second.exec, st));
+                }
+            } else {
+                enqueue_spec();
+            }
         }
 
-        // Copy commit_lens[B], bonus_ids[B], out_tokens[B * q_len] D2H
+        // Copy commit_lens[B], bonus_ids[B], out_tokens[B * eff_q_len] D2H
         CUDA_CHECK(cudaMemcpyAsync(h_out_, d_commit_, B * 4, cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaMemcpyAsync(h_out_ + B, d_bonus_, B * 4, cudaMemcpyDeviceToHost, st));
-        CUDA_CHECK(cudaMemcpyAsync(h_out_ + 2 * B, d_out_toks_, (size_t)B * q_len * 4, cudaMemcpyDeviceToHost, st));
+        CUDA_CHECK(cudaMemcpyAsync(h_out_ + 2 * B, d_out_toks_, (size_t)B * eff_q_len * 4, cudaMemcpyDeviceToHost, st));
         CUDA_CHECK(cudaStreamSynchronize(st));
 
         auto t1 = std::chrono::steady_clock::now();
@@ -2029,14 +2147,14 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
         int total_emitted = 0;
         int total_pushed = 0;
         int total_correct = 0;
-        int total_proposed = B * std::max(0, q_len - 1);
+        int total_proposed = B * std::max(0, eff_q_len - 1);
         int active_ctx_tokens = 0;
         std::vector<std::pair<std::shared_ptr<Request>, std::string>> to_finish;
         for (int b = 0; b < B; ++b) {
             auto& req = batch[b];
             int c_len = h_out_[b];
             int32_t bonus = h_out_[B + b];
-            const int32_t* toks = h_out_ + 2 * B + b * q_len;
+            const int32_t* toks = h_out_ + 2 * B + b * eff_q_len;
             int32_t old_anchor = req->anchor_token;
 
             // Exact tokens committed into KV/GDN/DFlash2 on GPU are [old_anchor, toks[0..c_len-2]]
@@ -2056,7 +2174,7 @@ void Scheduler::step_decode_batch(const std::vector<std::shared_ptr<Request>>& b
             req->spec_steps += 1;
             req->spec_committed += (uint64_t)c_len;
             req->spec_correct_drafts += (uint64_t)correct_drafts;
-            req->spec_proposed_drafts += (uint64_t)std::max(0, q_len - 1);
+            req->spec_proposed_drafts += (uint64_t)std::max(0, eff_q_len - 1);
 
             bool finished = false;
             int stop_k = -1;

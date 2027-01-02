@@ -187,7 +187,9 @@ public:
         int32_t* d_out_candidates,
         int B,
         int block_size,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        float draft_conf_thresh = 0.0f,
+        int32_t* d_out_verify_len = nullptr);
 
     void propose_candidates(
         MuseGlimmerModel& target,
@@ -246,7 +248,9 @@ private:
         int32_t* d_out_candidates,
         int B,
         int block_size,
-        cudaStream_t stream);
+        cudaStream_t stream,
+        float draft_conf_thresh = 0.0f,
+        int32_t* d_out_verify_len = nullptr);
 };
 
 } // namespace amperegen

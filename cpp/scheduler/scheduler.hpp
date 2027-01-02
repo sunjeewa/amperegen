@@ -138,6 +138,7 @@ struct EngineConfig {
     int chunked_prefill_size = 8192;
     bool enable_dflash = true;
     int block_size = 8;        // Qwen4 MTP: default 4 (2..8); Qwen3.8/Inkling2: 8
+    float draft_conf = 0.12f;  // Adaptive Qwen4 DFlash2 cumulative confidence cutoff (0 = fixed block_size; 100% lossless)
     bool draft_fp8 = true;     // 100% lossless for target!
     bool fp8_lm_draft = true;  // 100% lossless for target!
     bool enable_cuda_graph = true;
@@ -149,6 +150,7 @@ struct EngineConfig {
     bool explicit_max_running = false;
     bool explicit_chunk_size = false;
     bool explicit_block_size = false;
+    bool explicit_draft_conf = false;
     bool explicit_kv_pool = false;
     bool explicit_prefix_cache = false;
     bool explicit_draft_dir = false;
@@ -520,6 +522,7 @@ private:
     int32_t* d_commit_ = nullptr;
     int32_t* d_bonus_ = nullptr;
     int32_t* d_out_toks_ = nullptr;
+    int32_t* d_eff_vlen_ = nullptr;
     int32_t* d_ctx_slots_ = nullptr;
     float* d_temps_ = nullptr;
     int32_t* d_topks_ = nullptr;
@@ -533,6 +536,7 @@ private:
     int32_t* h_slots_ = nullptr;
     int32_t* h_meta_ = nullptr;
     int32_t* h_out_ = nullptr;
+    int32_t* h_eff_vlen_ = nullptr;
 
     // Per-batch-size CUDA graphs (key = B for greedy spec or non-spec decode)
     struct GraphEntry {
@@ -541,6 +545,8 @@ private:
     };
     std::unordered_map<int, GraphEntry> greedy_spec_graphs_;
     std::unordered_map<int, GraphEntry> sampling_spec_graphs_;
+    std::unordered_map<int, GraphEntry> propose_spec_graphs_;
+    std::unordered_map<int, GraphEntry> verify_spec_graphs_;
     std::unordered_map<int, GraphEntry> nospec_graphs_;
 
     // Windowed decode telemetry accumulators (reset every decode_log_interval steps)

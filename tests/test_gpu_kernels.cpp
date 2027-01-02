@@ -3209,6 +3209,107 @@ TEST(Fitq2KernelTest, FusedSplitKLargeKAndCudaGraphDeterminism) {
     ctx.destroy();
 }
 
+TEST(Qwen4KernelTest, DFlash2AdaptiveDraftConfAndSetKvLen) {
+    std::string skip_reason;
+    if (!has_supported_gpu(&skip_reason)) {
+        GTEST_SKIP() << skip_reason;
+    }
+    CudaContext ctx;
+    ctx.init();
+    cudaStream_t st = ctx.stream;
+
+    constexpr int B = 1;
+    constexpr int BLK = 8;
+    constexpr int NPRED = BLK - 1;
+    constexpr int VOCAB = 64;
+    constexpr int RANK = 256;
+
+    std::vector<int32_t> h_cids(NPRED * 16);
+    std::vector<float> h_logits(NPRED * 16, 0.0f);
+    for (int e = 0; e < NPRED; ++e) {
+        for (int c = 0; c < 16; ++c) {
+            h_cids[e * 16 + c] = (e * 7 + c + 1) % VOCAB;
+        }
+        // Slots 0 & 1 are highly confident (p > 0.99); slot 2 is flat (p = 1/16 = 0.0625);
+        // slots 3..6 are sharp again — cumulative cutoff at 0.12 must stop at v_len = 3!
+        if (e != 2) {
+            h_logits[e * 16 + 3] = 10.0f;
+        } else {
+            h_logits[e * 16 + 5] = 0.01f;
+        }
+    }
+    std::vector<__nv_bfloat16> h_zero_proj(NPRED * RANK, __float2bfloat16(0.0f));
+    std::vector<__nv_bfloat16> h_zero_cb(VOCAB * RANK, __float2bfloat16(0.0f));
+    int32_t h_anc = 42;
+
+    int32_t *d_cids = nullptr, *d_anc = nullptr, *d_out_base = nullptr, *d_out_conf = nullptr;
+    int32_t *d_vlen = nullptr, *d_pref = nullptr, *d_kvlen = nullptr;
+    float* d_logits = nullptr;
+    __nv_bfloat16 *d_proj = nullptr, *d_pcb = nullptr, *d_scb = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_cids, h_cids.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_logits, h_logits.size() * 4));
+    CUDA_CHECK(cudaMalloc(&d_proj, h_zero_proj.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_pcb, h_zero_cb.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_scb, h_zero_cb.size() * 2));
+    CUDA_CHECK(cudaMalloc(&d_anc, 4));
+    CUDA_CHECK(cudaMalloc(&d_out_base, BLK * 4));
+    CUDA_CHECK(cudaMalloc(&d_out_conf, BLK * 4));
+    CUDA_CHECK(cudaMalloc(&d_vlen, 4));
+    CUDA_CHECK(cudaMalloc(&d_pref, 4));
+    CUDA_CHECK(cudaMalloc(&d_kvlen, 4));
+
+    CUDA_CHECK(cudaMemcpy(d_cids, h_cids.data(), h_cids.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_logits, h_logits.data(), h_logits.size() * 4, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_proj, h_zero_proj.data(), h_zero_proj.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_pcb, h_zero_cb.data(), h_zero_cb.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_scb, h_zero_cb.data(), h_zero_cb.size() * 2, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(d_anc, &h_anc, 4, cudaMemcpyHostToDevice));
+
+    // 1) thresh = 0.0f -> full block_size (8)
+    launch_dflash_selector_walk(
+        d_cids, d_logits, d_proj, d_pcb, d_scb, d_anc,
+        nullptr, nullptr, nullptr, d_out_base, nullptr, B, BLK, st, 0.0f, d_vlen);
+    int32_t got_vlen0 = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&got_vlen0, d_vlen, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    EXPECT_EQ(got_vlen0, BLK);
+
+    // 2) thresh = 0.12f -> stops before flat slot 2 (v_len == 3) while producing bit-identical candidates!
+    launch_dflash_selector_walk(
+        d_cids, d_logits, d_proj, d_pcb, d_scb, d_anc,
+        nullptr, nullptr, nullptr, d_out_conf, nullptr, B, BLK, st, 0.12f, d_vlen);
+    int32_t got_vlen1 = 0;
+    std::vector<int32_t> h_out_base(BLK), h_out_conf(BLK);
+    CUDA_CHECK(cudaMemcpyAsync(&got_vlen1, d_vlen, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(h_out_base.data(), d_out_base, BLK * 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaMemcpyAsync(h_out_conf.data(), d_out_conf, BLK * 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    EXPECT_EQ(got_vlen1, 3);
+    EXPECT_EQ(h_out_base, h_out_conf);
+
+    // 3) launch_dflash_set_kvlen inside a CUDA graph
+    int32_t h_pref = 1024;
+    CUDA_CHECK(cudaMemcpy(d_pref, &h_pref, 4, cudaMemcpyHostToDevice));
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+    launch_dflash_set_kvlen(d_pref, d_kvlen, 1, got_vlen1, st);
+    CUDA_CHECK(cudaStreamEndCapture(st, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+    CUDA_CHECK(cudaGraphLaunch(exec, st));
+    int32_t got_kv = 0;
+    CUDA_CHECK(cudaMemcpyAsync(&got_kv, d_kvlen, 4, cudaMemcpyDeviceToHost, st));
+    CUDA_CHECK(cudaStreamSynchronize(st));
+    EXPECT_EQ(got_kv, 1024 + 3);
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaFree(d_cids); cudaFree(d_logits); cudaFree(d_proj); cudaFree(d_pcb); cudaFree(d_scb);
+    cudaFree(d_anc); cudaFree(d_out_base); cudaFree(d_out_conf);
+    cudaFree(d_vlen); cudaFree(d_pref); cudaFree(d_kvlen);
+    ctx.destroy();
+}
+
 TEST(Fitq2KernelTest, PleGatherModesEmbedInt8RowAndOfficialE2eVectors) {
     std::string skip_reason;
     if (!has_supported_gpu(&skip_reason)) {

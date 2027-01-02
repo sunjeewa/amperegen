@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
         else if (a == "--max-running-requests" && i + 1 < argc) { cfg.max_running_requests = atoi(argv[++i]); cfg.explicit_max_running = true; }
         else if (a == "--chunked-prefill-size" && i + 1 < argc) { cfg.chunked_prefill_size = atoi(argv[++i]); cfg.explicit_chunk_size = true; }
         else if (a == "--block-size" && i + 1 < argc) { cfg.block_size = atoi(argv[++i]); cfg.explicit_block_size = true; }
+        else if (a == "--draft-conf" && i + 1 < argc) { cfg.draft_conf = static_cast<float>(atof(argv[++i])); cfg.explicit_draft_conf = true; }
         else if (a == "--ple-offload" && i + 1 < argc) cfg.ple_offload = argv[++i];
         else if (a == "--ple-fp8") {
             if (i + 1 < argc && argv[i + 1][0] != '-') {
@@ -121,6 +122,7 @@ int main(int argc, char** argv) {
                    "  --max-running-requests N    Max concurrent requests (default: 16 on >=48GB, 4 on <48GB)\n"
                    "  --chunked-prefill-size N    Prefill chunk size (default: 8192 on >=48GB, 2048 on <48GB)\n"
                    "  --block-size N              Speculative block size (Qwen4 MTP: 2..8 default 4; Qwen4/Qwen3.8/Inkling2: 2..8; MuseGlimmer DFlash2: 2..16 default 16)\n"
+                   "  --draft-conf F              Adaptive Qwen4 DFlash2 cumulative confidence cutoff (default: 0.12; 0=fixed block_size; 100%% lossless)\n"
                    "  --kv-pool-gb GB|auto        FP8 KV cache pool size in GB (supports decimals or 'auto'; default: 18 on >=48GB, auto on <48GB)\n"
                    "  --prefix-cache-slots N      Hybrid prefix cache slots in VRAM (default: 24 on >=48GB, 4 on <48GB, 0=off)\n"
                    "  --telemetry-db PATH         SQLite WAL path for persistent numeric usage stats (default: user app-data dir)\n"
