@@ -970,7 +970,7 @@
           </svg>
           <span>ampere<span class="brand-accent">gen</span></span>
         </a>
-        <span class="ver-pill" id="sb-ver">v0.6.0</span>
+        <span class="ver-pill" id="sb-ver">v0.6.1</span>
       </div>
       <button type="button" class="btn-new" id="btn-new-chat">
         <span>+ New Chat</span>
@@ -2181,7 +2181,7 @@
         serverInfo = info;
         document.getElementById("srv-dot").classList.remove("down");
         document.getElementById("srv-model").textContent = info.served_model_name || "amperegen";
-        document.getElementById("sb-ver").textContent = "v" + (info.version || "0.6.0");
+        document.getElementById("sb-ver").textContent = "v" + (info.version || "0.6.1");
 
         var specEl = document.getElementById("srv-spec");
         if (info.speculative_algorithm && info.speculative_algorithm !== "NONE") {
