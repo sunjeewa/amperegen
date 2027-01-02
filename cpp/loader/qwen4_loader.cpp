@@ -622,6 +622,7 @@ void load_qwen4_fitq_weights(
     const std::string& ple_offload,
     cudaStream_t stream,
     const std::string& embed_offload_arg,
+    const std::string& dense_fp8_arg = "auto",
     const std::string& ple_fp8_arg = "auto"
 ) {
     auto t0 = std::chrono::steady_clock::now();
@@ -748,6 +749,39 @@ void load_qwen4_fitq_weights(
     const char* hc_bf16_env = std::getenv("AMPEREGEN_FITQ_HC_BF16");
     const bool unrotate_hc_bf16 = !(hc_bf16_env && std::string(hc_bf16_env) == "0");
 
+    // Optional load-time unpack of FITQ2's ~4% dense projections (GDN/QSA + lm_head) to FP8 or fused BF16.
+    // Default ("auto" / "off") keeps 100% pure FITQ2 with zero extra VRAM for low-VRAM GPUs.
+    std::string fitq_dense_arg = dense_fp8_arg;
+    if (fitq_dense_arg.empty() || fitq_dense_arg == "auto") {
+        const char* env_dfp8 = std::getenv("AMPEREGEN_QWEN4_DENSE_FP8");
+        if (env_dfp8 && env_dfp8[0]) fitq_dense_arg = env_dfp8;
+    }
+    int fitq_dense_mode = 0; // 0=pure FITQ2, 1=FP8 E4M3 (+~0.5GB), 2=fused BF16 (+~2.2GB)
+    if (fitq_dense_arg == "on" || fitq_dense_arg == "1" || fitq_dense_arg == "true" ||
+        fitq_dense_arg == "fp8" || fitq_dense_arg == "full" || fitq_dense_arg == "all") {
+        fitq_dense_mode = 1;
+    } else if (fitq_dense_arg == "bf16") {
+        fitq_dense_mode = 2;
+    }
+    const WeightBackend* fp8_qb = nullptr;
+    if (fitq_dense_mode == 1) {
+        fp8_qb = WeightRegistry::find("qwen_fp8");
+        if (!fp8_qb) {
+            throw std::runtime_error("FITQ2 --dense-fp8 mode requires the compiled 'qwen_fp8' weight plugin");
+        }
+    }
+
+    auto is_fitq_dense_gdn_qsa = [&](const std::string& name) -> bool {
+        return name.find(".linear_attn.in_proj_qkv.") != std::string::npos ||
+               name.find(".linear_attn.in_proj_z.") != std::string::npos ||
+               name.find(".linear_attn.out_proj.") != std::string::npos ||
+               name.find(".self_attn.q_proj.") != std::string::npos ||
+               name.find(".self_attn.k_proj.") != std::string::npos ||
+               name.find(".self_attn.v_proj.") != std::string::npos ||
+               name.find(".self_attn.o_proj.") != std::string::npos ||
+               name.find(".self_attn.indexer.index_qk_proj.") != std::string::npos;
+    };
+
     // 3) Compute exact main_arena size from FITQ 2.0 manifest records (excluding visual, mtp, PLE shards)
     size_t main_bytes = 0;
     for (const auto& kv : ff.records()) {
@@ -764,6 +798,18 @@ void load_qwen4_fitq_weights(
              name.find(".shared_expert.") != std::string::npos) &&
             rec.shape.size() == 2) {
             main_bytes += (size_t)rec.shape[0] * (size_t)rec.shape[1] * sizeof(__nv_bfloat16) + 512;
+            continue;
+        }
+        if (fitq_dense_mode != 0 && (rec.kind == FitqKind::PLAIN8 || rec.kind == FitqKind::PACKED) &&
+            rec.shape.size() == 2 && (is_fitq_dense_gdn_qsa(name) || name == head_name)) {
+            const size_t nr = (size_t)rec.shape[0], nc = (size_t)rec.shape[1];
+            const bool is_iqk = (name.find(".indexer.index_qk_proj.") != std::string::npos);
+            if (fitq_dense_mode == 2 || is_iqk) {
+                main_bytes += nr * nc * sizeof(__nv_bfloat16) + 65536;
+            } else {
+                // FP8 weight + block-128 scales (with generous headroom for fused qkvz/qkv)
+                main_bytes += nr * nc + ((nr + 127) / 128) * ((nc + 127) / 128) * 16 + 65536;
+            }
             continue;
         }
         if (rec.kind == FitqKind::SIGNS) {
@@ -787,7 +833,7 @@ void load_qwen4_fitq_weights(
     out.is_fitq = true;
     out.fitq_a8_block_size = ff.a8_block_size();
     out.embed_on_gpu = embed_on_gpu;
-    out.dense_fp8 = false;
+    out.dense_fp8 = (fitq_dense_mode == 1);
     out.fitq_model_type = ff.model_type();
     out.fitq_config_sha256 = ff.model_config_sha256();
     out.fitq_weights_sha256 = ff.weights_sha256();
@@ -801,8 +847,19 @@ void load_qwen4_fitq_weights(
         hc_tmp_arena.init(8ULL * 1024 * 1024);
         CUDA_CHECK(cudaMalloc(&d_hc_f32_tmp, (size_t)Qwen4Config::HC_HIDDEN_SIZE * Qwen4Config::HC_LOWRANK * sizeof(float)));
     }
+    GpuArena dense_tmp_arena;
+    float* d_dense_f32_tmp = nullptr;
+    __nv_bfloat16* d_dense_bf16_tmp = nullptr;
+    if (fitq_dense_mode != 0) {
+        dense_tmp_arena.init(24ULL * 1024 * 1024);
+        CUDA_CHECK(cudaMalloc(&d_dense_f32_tmp, (size_t)Qwen4Config::GDN_CONV_DIM * H * sizeof(float)));
+        if (fitq_dense_mode == 1) {
+            CUDA_CHECK(cudaMalloc(&d_dense_bf16_tmp, (size_t)Qwen4Config::GDN_QKVZ_DIM * H * sizeof(__nv_bfloat16)));
+        }
+    }
     size_t expert_code_hist[FITQ_NUM_CODES] = {};
     std::string ple_fmt_label;
+    bool lm_unpacked_dense = false;
 
     try {
         // A) Upload all unique target SIGNS vectors in a single coalesced batch!
@@ -878,11 +935,59 @@ void load_qwen4_fitq_weights(
             }
         }
 
-        // C) LM head (plain8/packed FITQ or exact BF16) + final HC mixer
+        // C) LM head (plain8/packed FITQ, optional FP8/BF16 unpack, or exact BF16) + final HC mixer
         if (fitq_is_quant_linear(ff, head_name)) {
-            out.lm_head_fitq = fitq_load_linear(ff, head_name, Qwen4Config::VOCAB_SIZE, (int)H,
-                                                sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-            out.lm_head = nullptr;
+            size_t cur_free = 0, cur_tot = 0;
+            CUDA_CHECK(cudaMemGetInfo(&cur_free, &cur_tot));
+            const size_t lm_need_tmp = (fitq_dense_mode == 1)
+                ? (3700ULL * 1024 * 1024)
+                : (2700ULL * 1024 * 1024);
+            if (fitq_dense_mode != 0 && cur_free >= lm_need_tmp) {
+                GpuArena lm_tmp_arena;
+                float* d_lm_f32 = nullptr;
+                __nv_bfloat16* d_lm_bf16 = nullptr;
+                try {
+                    const auto& lrec = ff.require_known(head_name);
+                    size_t lbytes = ((lrec.kind == FitqKind::PACKED) ? lrec.part("streams").nbytes : lrec.part("u8").nbytes)
+                                  + (size_t)Qwen4Config::VOCAB_SIZE * sizeof(float)
+                                  + (lrec.rot_out > 1 ? lrec.part("out_signs").nbytes : 0) + 16ULL * 1024 * 1024;
+                    lm_tmp_arena.init(lbytes);
+                    CUDA_CHECK(cudaMalloc(&d_lm_f32, (size_t)Qwen4Config::VOCAB_SIZE * H * sizeof(float)));
+                    FitqLinearWeight w_lm = fitq_load_linear(ff, head_name, Qwen4Config::VOCAB_SIZE, (int)H,
+                                                             sign_ptrs, lm_tmp_arena, h_stage, STAGE_CAP, stream);
+                    if (fitq_dense_mode == 2) {
+                        __nv_bfloat16* dst = out.main_arena.alloc_typed<__nv_bfloat16>((size_t)Qwen4Config::VOCAB_SIZE * H);
+                        fitq_dequant_unrotate_to_bf16_launch(w_lm, dst, d_lm_f32, stream);
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        out.lm_head = dst;
+                        out.lm_head_fitq = {};
+                        out.lm_head_fp8 = {};
+                    } else {
+                        CUDA_CHECK(cudaMalloc(&d_lm_bf16, (size_t)Qwen4Config::VOCAB_SIZE * H * sizeof(__nv_bfloat16)));
+                        fitq_dequant_unrotate_to_bf16_launch(w_lm, d_lm_bf16, d_lm_f32, stream);
+                        if (!fp8_qb->quantize_from_bf16_device(
+                                d_lm_bf16, Qwen4Config::VOCAB_SIZE, (int)H, out.main_arena, out.lm_head_fp8, stream)) {
+                            throw std::runtime_error("FITQ2 FP8 quantize_from_bf16_device failed for lm_head");
+                        }
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        out.lm_head = nullptr;
+                        out.lm_head_fitq = {};
+                    }
+                    lm_unpacked_dense = true;
+                    if (d_lm_bf16) cudaFree(d_lm_bf16);
+                    if (d_lm_f32) cudaFree(d_lm_f32);
+                    lm_tmp_arena.release();
+                } catch (...) {
+                    if (d_lm_bf16) cudaFree(d_lm_bf16);
+                    if (d_lm_f32) cudaFree(d_lm_f32);
+                    lm_tmp_arena.release();
+                    throw;
+                }
+            } else {
+                out.lm_head_fitq = fitq_load_linear(ff, head_name, Qwen4Config::VOCAB_SIZE, (int)H,
+                                                    sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                out.lm_head = nullptr;
+            }
         } else {
             out.lm_head = fitq_load_exact_bf16(ff, head_name, (size_t)Qwen4Config::VOCAB_SIZE * H,
                                                out.main_arena, h_stage, STAGE_CAP, stream);
@@ -917,6 +1022,23 @@ void load_qwen4_fitq_weights(
         // E) 40 layers (HC + GDN/QSA + MoE dense + 256 mixed-code FITQ experts)
         const int n_threads = std::max(1, std::min(16, (int)std::thread::hardware_concurrency()));
 
+        auto unpack_dense_into_bf16 = [&](const std::string& tname, int N_dim, int K_dim, __nv_bfloat16* dst) {
+            if (!fitq_is_quant_linear(ff, tname)) {
+                const auto& rec = ff.require_known(tname);
+                if (rec.kind != FitqKind::EXACT || rec.dtype != FitqExactDType::BF16) {
+                    throw std::runtime_error("FITQ dense expected exact bf16 for " + tname);
+                }
+                copy_host_to_dev_chunked(ff.part_ptr(rec, "data"), dst, (size_t)N_dim * K_dim * sizeof(__nv_bfloat16),
+                                         h_stage, STAGE_CAP, stream);
+                return;
+            }
+            dense_tmp_arena.reset();
+            FitqLinearWeight w_tmp = fitq_load_linear(ff, tname, N_dim, K_dim, sign_ptrs,
+                                                      dense_tmp_arena, h_stage, STAGE_CAP, stream);
+            fitq_dequant_unrotate_to_bf16_launch(w_tmp, dst, d_dense_f32_tmp, stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+
         for (int l = 0; l < Qwen4Config::NUM_LAYERS; ++l) {
             auto& lw = out.layers[l];
             lw.is_qsa = Qwen4Config::is_qsa_layer(l);
@@ -939,40 +1061,83 @@ void load_qwen4_fitq_weights(
                 const bool k_q = fitq_is_quant_linear(ff, n_k);
                 const bool v_q = fitq_is_quant_linear(ff, n_v);
                 const bool iqk_q = fitq_is_quant_linear(ff, n_iqk);
-                if (q_q || k_q || v_q) {
-                    if (q_q) lw.qsa.w_q_fitq = fitq_load_linear(ff, n_q, Qwen4Config::ATTN_Q_DIM * 2, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                    else throw std::runtime_error("FITQ QSA: unexpected exact q_proj with quantized k/v");
-                    if (k_q && v_q) {
-                        lw.qsa.w_k_fitq = fitq_load_linear(ff, n_k, Qwen4Config::ATTN_KV_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                        lw.qsa.w_v_fitq = fitq_load_linear(ff, n_v, Qwen4Config::ATTN_KV_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                    } else if (!k_q && !v_q) {
-                        lw.qsa.w_kv_bf16 = fitq_load_fused_exact_bf16(ff, {n_k, n_v}, out.main_arena, h_stage, STAGE_CAP, stream);
-                    } else {
-                        throw std::runtime_error("FITQ QSA: mixed exact/quantized k_proj & v_proj not supported");
+                if (fitq_dense_mode == 2) {
+                    // Fused BF16 QSA: [q, k, v, index_qk] + o_proj
+                    constexpr size_t Q2 = Qwen4Config::ATTN_Q_DIM * 2;
+                    constexpr size_t KV = Qwen4Config::ATTN_KV_DIM;
+                    constexpr size_t IQK = Qwen4Config::INDEX_QK_DIM;
+                    __nv_bfloat16* d_qkv_iqk = out.main_arena.alloc_typed<__nv_bfloat16>((Q2 + 2 * KV + IQK) * H);
+                    unpack_dense_into_bf16(n_q,   (int)Q2,  (int)H, d_qkv_iqk);
+                    unpack_dense_into_bf16(n_k,   (int)KV,  (int)H, d_qkv_iqk + Q2 * H);
+                    unpack_dense_into_bf16(n_v,   (int)KV,  (int)H, d_qkv_iqk + (Q2 + KV) * H);
+                    unpack_dense_into_bf16(n_iqk, (int)IQK, (int)H, d_qkv_iqk + (Q2 + 2 * KV) * H);
+                    lw.qsa.w_qkv_iqk  = d_qkv_iqk;
+                    lw.qsa.w_qkv      = d_qkv_iqk;
+                    lw.qsa.w_index_qk = d_qkv_iqk + (size_t)Qwen4Config::ATTN_QKV_DIM * H;
+                    __nv_bfloat16* d_o = out.main_arena.alloc_typed<__nv_bfloat16>(H * Qwen4Config::ATTN_Q_DIM);
+                    unpack_dense_into_bf16(n_o, (int)H, Qwen4Config::ATTN_Q_DIM, d_o);
+                    lw.qsa.w_o = d_o;
+                } else if (fitq_dense_mode == 1) {
+                    // Fused FP8 QSA: [q, k, v] -> w_qkv_fp8, o_proj -> w_o_fp8, tiny index_qk -> BF16
+                    constexpr size_t Q2 = Qwen4Config::ATTN_Q_DIM * 2;
+                    constexpr size_t KV = Qwen4Config::ATTN_KV_DIM;
+                    constexpr size_t IQK = Qwen4Config::INDEX_QK_DIM;
+                    unpack_dense_into_bf16(n_q, (int)Q2, (int)H, d_dense_bf16_tmp);
+                    unpack_dense_into_bf16(n_k, (int)KV, (int)H, d_dense_bf16_tmp + Q2 * H);
+                    unpack_dense_into_bf16(n_v, (int)KV, (int)H, d_dense_bf16_tmp + (Q2 + KV) * H);
+                    if (!fp8_qb->quantize_from_bf16_device(
+                            d_dense_bf16_tmp, Qwen4Config::ATTN_QKV_DIM, (int)H, out.main_arena, lw.qsa.w_qkv_fp8, stream)) {
+                        throw std::runtime_error("FITQ2 FP8 quantize failed for QSA qkv");
                     }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
                     lw.qsa.w_qkv = nullptr;
                     lw.qsa.w_qkv_iqk = nullptr;
-                    if (iqk_q) {
+                    __nv_bfloat16* d_iqk = out.main_arena.alloc_typed<__nv_bfloat16>(IQK * H);
+                    unpack_dense_into_bf16(n_iqk, (int)IQK, (int)H, d_iqk);
+                    lw.qsa.w_index_qk = d_iqk;
+                    unpack_dense_into_bf16(n_o, (int)H, Qwen4Config::ATTN_Q_DIM, d_dense_bf16_tmp);
+                    if (!fp8_qb->quantize_from_bf16_device(
+                            d_dense_bf16_tmp, (int)H, Qwen4Config::ATTN_Q_DIM, out.main_arena, lw.qsa.w_o_fp8, stream)) {
+                        throw std::runtime_error("FITQ2 FP8 quantize failed for QSA o_proj");
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    lw.qsa.w_o = nullptr;
+                } else {
+                    if (q_q || k_q || v_q) {
+                        if (q_q) lw.qsa.w_q_fitq = fitq_load_linear(ff, n_q, Qwen4Config::ATTN_Q_DIM * 2, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                        else throw std::runtime_error("FITQ QSA: unexpected exact q_proj with quantized k/v");
+                        if (k_q && v_q) {
+                            lw.qsa.w_k_fitq = fitq_load_linear(ff, n_k, Qwen4Config::ATTN_KV_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                            lw.qsa.w_v_fitq = fitq_load_linear(ff, n_v, Qwen4Config::ATTN_KV_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                        } else if (!k_q && !v_q) {
+                            lw.qsa.w_kv_bf16 = fitq_load_fused_exact_bf16(ff, {n_k, n_v}, out.main_arena, h_stage, STAGE_CAP, stream);
+                        } else {
+                            throw std::runtime_error("FITQ QSA: mixed exact/quantized k_proj & v_proj not supported");
+                        }
+                        lw.qsa.w_qkv = nullptr;
+                        lw.qsa.w_qkv_iqk = nullptr;
+                        if (iqk_q) {
+                            lw.qsa.w_index_qk_fitq = fitq_load_linear(ff, n_iqk, Qwen4Config::INDEX_QK_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                            lw.qsa.w_index_qk = nullptr;
+                        } else {
+                            lw.qsa.w_index_qk = fitq_load_exact_bf16(ff, n_iqk, (size_t)Qwen4Config::INDEX_QK_DIM * H, out.main_arena, h_stage, STAGE_CAP, stream);
+                        }
+                    } else if (iqk_q) {
+                        lw.qsa.w_qkv = fitq_load_fused_exact_bf16(ff, {n_q, n_k, n_v}, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.qsa.w_qkv_iqk = nullptr;
                         lw.qsa.w_index_qk_fitq = fitq_load_linear(ff, n_iqk, Qwen4Config::INDEX_QK_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
                         lw.qsa.w_index_qk = nullptr;
                     } else {
-                        lw.qsa.w_index_qk = fitq_load_exact_bf16(ff, n_iqk, (size_t)Qwen4Config::INDEX_QK_DIM * H, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.qsa.w_qkv_iqk = fitq_load_fused_exact_bf16(ff, {n_q, n_k, n_v, n_iqk}, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.qsa.w_qkv = lw.qsa.w_qkv_iqk;
+                        lw.qsa.w_index_qk = lw.qsa.w_qkv_iqk + (size_t)Qwen4Config::ATTN_QKV_DIM * H;
                     }
-                } else if (iqk_q) {
-                    lw.qsa.w_qkv = fitq_load_fused_exact_bf16(ff, {n_q, n_k, n_v}, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.qsa.w_qkv_iqk = nullptr;
-                    lw.qsa.w_index_qk_fitq = fitq_load_linear(ff, n_iqk, Qwen4Config::INDEX_QK_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.qsa.w_index_qk = nullptr;
-                } else {
-                    lw.qsa.w_qkv_iqk = fitq_load_fused_exact_bf16(ff, {n_q, n_k, n_v, n_iqk}, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.qsa.w_qkv = lw.qsa.w_qkv_iqk;
-                    lw.qsa.w_index_qk = lw.qsa.w_qkv_iqk + (size_t)Qwen4Config::ATTN_QKV_DIM * H;
-                }
-                if (fitq_is_quant_linear(ff, n_o)) {
-                    lw.qsa.w_o_fitq = fitq_load_linear(ff, n_o, (int)H, Qwen4Config::ATTN_Q_DIM, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.qsa.w_o = nullptr;
-                } else {
-                    lw.qsa.w_o = fitq_load_exact_bf16(ff, n_o, (size_t)H * Qwen4Config::ATTN_Q_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
+                    if (fitq_is_quant_linear(ff, n_o)) {
+                        lw.qsa.w_o_fitq = fitq_load_linear(ff, n_o, (int)H, Qwen4Config::ATTN_Q_DIM, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.qsa.w_o = nullptr;
+                    } else {
+                        lw.qsa.w_o = fitq_load_exact_bf16(ff, n_o, (size_t)H * Qwen4Config::ATTN_Q_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
+                    }
                 }
                 lw.qsa.q_norm       = fitq_load_exact_bf16(ff, qp + ".q_norm.weight", Qwen4Config::ATTN_HEAD_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
                 lw.qsa.k_norm       = fitq_load_exact_bf16(ff, qp + ".k_norm.weight", Qwen4Config::ATTN_HEAD_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
@@ -988,24 +1153,63 @@ void load_qwen4_fitq_weights(
 
                 const bool qkv_q = fitq_is_quant_linear(ff, n_qkv);
                 const bool z_q   = fitq_is_quant_linear(ff, n_z);
-                if (qkv_q && z_q) {
-                    lw.gdn.w_qkv_fitq = fitq_load_linear(ff, n_qkv, Qwen4Config::GDN_CONV_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.gdn.w_z_fitq   = fitq_load_linear(ff, n_z, Qwen4Config::GDN_V_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.gdn.w_qkvz = nullptr;
+                if (fitq_dense_mode == 2) {
+                    // Fused BF16 GDN: [qkv, z, b, a] + out_proj
+                    constexpr size_t CD = Qwen4Config::GDN_CONV_DIM;
+                    constexpr size_t VD = Qwen4Config::GDN_V_DIM;
+                    constexpr size_t VH = Qwen4Config::GDN_V_HEADS;
+                    __nv_bfloat16* d_qkvz_ba = out.main_arena.alloc_typed<__nv_bfloat16>((CD + VD + 2 * VH) * H);
+                    unpack_dense_into_bf16(n_qkv, (int)CD, (int)H, d_qkvz_ba);
+                    unpack_dense_into_bf16(n_z,   (int)VD, (int)H, d_qkvz_ba + CD * H);
+                    unpack_dense_into_bf16(n_b,   (int)VH, (int)H, d_qkvz_ba + (CD + VD) * H);
+                    unpack_dense_into_bf16(n_a,   (int)VH, (int)H, d_qkvz_ba + (CD + VD + VH) * H);
+                    lw.gdn.w_qkvz_ba = d_qkvz_ba;
+                    lw.gdn.w_qkvz    = d_qkvz_ba;
+                    lw.gdn.w_ba      = d_qkvz_ba + (size_t)Qwen4Config::GDN_QKVZ_DIM * H;
+                    __nv_bfloat16* d_out = out.main_arena.alloc_typed<__nv_bfloat16>(H * VD);
+                    unpack_dense_into_bf16(n_out, (int)H, (int)VD, d_out);
+                    lw.gdn.w_out = d_out;
+                } else if (fitq_dense_mode == 1) {
+                    // Fused FP8 GDN: [qkv, z] -> w_qkvz_fp8, out_proj -> w_out_fp8, [b, a] -> BF16
+                    constexpr size_t CD = Qwen4Config::GDN_CONV_DIM;
+                    constexpr size_t VD = Qwen4Config::GDN_V_DIM;
+                    unpack_dense_into_bf16(n_qkv, (int)CD, (int)H, d_dense_bf16_tmp);
+                    unpack_dense_into_bf16(n_z,   (int)VD, (int)H, d_dense_bf16_tmp + CD * H);
+                    if (!fp8_qb->quantize_from_bf16_device(
+                            d_dense_bf16_tmp, Qwen4Config::GDN_QKVZ_DIM, (int)H, out.main_arena, lw.gdn.w_qkvz_fp8, stream)) {
+                        throw std::runtime_error("FITQ2 FP8 quantize failed for GDN qkvz");
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    lw.gdn.w_qkvz    = nullptr;
                     lw.gdn.w_qkvz_ba = nullptr;
-                    lw.gdn.w_ba = fitq_load_fused_exact_bf16(ff, {n_b, n_a}, out.main_arena, h_stage, STAGE_CAP, stream);
-                } else if (!qkv_q && !z_q) {
-                    lw.gdn.w_qkvz_ba = fitq_load_fused_exact_bf16(ff, {n_qkv, n_z, n_b, n_a}, out.main_arena, h_stage, STAGE_CAP, stream);
-                    lw.gdn.w_qkvz = lw.gdn.w_qkvz_ba;
-                    lw.gdn.w_ba   = lw.gdn.w_qkvz_ba + (size_t)Qwen4Config::GDN_QKVZ_DIM * H;
-                } else {
-                    throw std::runtime_error("FITQ GDN: mixed exact/quantized in_proj_qkv & in_proj_z not supported");
-                }
-                if (fitq_is_quant_linear(ff, n_out)) {
-                    lw.gdn.w_out_fitq = fitq_load_linear(ff, n_out, (int)H, Qwen4Config::GDN_V_DIM, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                    lw.gdn.w_ba      = fitq_load_fused_exact_bf16(ff, {n_b, n_a}, out.main_arena, h_stage, STAGE_CAP, stream);
+                    unpack_dense_into_bf16(n_out, (int)H, (int)VD, d_dense_bf16_tmp);
+                    if (!fp8_qb->quantize_from_bf16_device(
+                            d_dense_bf16_tmp, (int)H, (int)VD, out.main_arena, lw.gdn.w_out_fp8, stream)) {
+                        throw std::runtime_error("FITQ2 FP8 quantize failed for GDN out_proj");
+                    }
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
                     lw.gdn.w_out = nullptr;
                 } else {
-                    lw.gdn.w_out = fitq_load_exact_bf16(ff, n_out, (size_t)H * Qwen4Config::GDN_V_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
+                    if (qkv_q && z_q) {
+                        lw.gdn.w_qkv_fitq = fitq_load_linear(ff, n_qkv, Qwen4Config::GDN_CONV_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.gdn.w_z_fitq   = fitq_load_linear(ff, n_z, Qwen4Config::GDN_V_DIM, (int)H, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.gdn.w_qkvz = nullptr;
+                        lw.gdn.w_qkvz_ba = nullptr;
+                        lw.gdn.w_ba = fitq_load_fused_exact_bf16(ff, {n_b, n_a}, out.main_arena, h_stage, STAGE_CAP, stream);
+                    } else if (!qkv_q && !z_q) {
+                        lw.gdn.w_qkvz_ba = fitq_load_fused_exact_bf16(ff, {n_qkv, n_z, n_b, n_a}, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.gdn.w_qkvz = lw.gdn.w_qkvz_ba;
+                        lw.gdn.w_ba   = lw.gdn.w_qkvz_ba + (size_t)Qwen4Config::GDN_QKVZ_DIM * H;
+                    } else {
+                        throw std::runtime_error("FITQ GDN: mixed exact/quantized in_proj_qkv & in_proj_z not supported");
+                    }
+                    if (fitq_is_quant_linear(ff, n_out)) {
+                        lw.gdn.w_out_fitq = fitq_load_linear(ff, n_out, (int)H, Qwen4Config::GDN_V_DIM, sign_ptrs, out.main_arena, h_stage, STAGE_CAP, stream);
+                        lw.gdn.w_out = nullptr;
+                    } else {
+                        lw.gdn.w_out = fitq_load_exact_bf16(ff, n_out, (size_t)H * Qwen4Config::GDN_V_DIM, out.main_arena, h_stage, STAGE_CAP, stream);
+                    }
                 }
                 lw.gdn.conv1d_w = fitq_load_exact_bf16(ff, gp + ".conv1d.weight", (size_t)Qwen4Config::GDN_CONV_DIM * Qwen4Config::GDN_CONV_K, out.main_arena, h_stage, STAGE_CAP, stream);
                 lw.gdn.A_log    = fitq_load_exact_f32(ff, gp + ".A_log", Qwen4Config::GDN_V_HEADS, out.main_arena, stream);
@@ -1231,6 +1435,13 @@ void load_qwen4_fitq_weights(
                 std::fflush(stderr);
             }
         }
+
+        // Free temporary dense unpack buffers BEFORE PLE allocation!
+        if (d_dense_bf16_tmp) { cudaFree(d_dense_bf16_tmp); d_dense_bf16_tmp = nullptr; }
+        if (d_dense_f32_tmp)  { cudaFree(d_dense_f32_tmp);  d_dense_f32_tmp  = nullptr; }
+        dense_tmp_arena.release();
+        if (d_hc_f32_tmp)     { cudaFree(d_hc_f32_tmp);     d_hc_f32_tmp     = nullptr; }
+        hc_tmp_arena.release();
 
         // F) Release all shard memory mappings BEFORE allocating pinned PLE host RAM!
         //    On Windows (32-48 GB RAM), keeping 38+ GiB of MapViewOfFile PLE shards mapped while locking
@@ -1599,10 +1810,16 @@ void load_qwen4_fitq_weights(
             }
         }
 
+        if (d_dense_bf16_tmp) cudaFree(d_dense_bf16_tmp);
+        if (d_dense_f32_tmp) cudaFree(d_dense_f32_tmp);
+        dense_tmp_arena.release();
         if (d_hc_f32_tmp) cudaFree(d_hc_f32_tmp);
         hc_tmp_arena.release();
         cudaFreeHost(h_stage);
     } catch (...) {
+        if (d_dense_bf16_tmp) cudaFree(d_dense_bf16_tmp);
+        if (d_dense_f32_tmp) cudaFree(d_dense_f32_tmp);
+        dense_tmp_arena.release();
         if (d_hc_f32_tmp) cudaFree(d_hc_f32_tmp);
         hc_tmp_arena.release();
         cudaFreeHost(h_stage);
@@ -1618,10 +1835,14 @@ void load_qwen4_fitq_weights(
         const char* cname = (ci < 15) ? fitq_code_spec(static_cast<FitqCode>(ci))->name : "plain8";
         hist_s += std::string(cname) + ":" + std::to_string(expert_code_hist[ci]);
     }
+    const char* dense_lbl = (fitq_dense_mode == 2) ? (lm_unpacked_dense ? "BF16+lm" : "BF16")
+                          : (fitq_dense_mode == 1) ? (lm_unpacked_dense ? "FP8+lm"  : "FP8")
+                                                   : "FITQ2";
     fprintf(stderr,
-            "[qwen4_loader] Loaded Qwen4-35B-A3B-FITQ2 (40L: 30 GDN + 10 QSA + 256E FITQ2 [%s], a8_blk=%d, "
+            "[qwen4_loader] Loaded Qwen4-35B-A3B-FITQ2 (40L: 30 GDN + 10 QSA + 256E FITQ2 [%s], dense=%s, a8_blk=%d, "
             "embed=%s, PLE=%s/%s): VRAM=%.2f GB (main=%.2f GB, PLE=%.2f GB) in %.2fs\n",
             hist_s.c_str(),
+            dense_lbl,
             out.fitq_a8_block_size,
             embed_on_gpu ? "GPU" : "pinned-host",
             ple_on_gpu ? "GPU" : "pinned-host",
@@ -1798,7 +2019,7 @@ void load_qwen4_weights(
 ) {
     std::string fitq_path = find_fitq_checkpoint(model_dir);
     if (!fitq_path.empty()) {
-        load_qwen4_fitq_weights(model_dir, fitq_path, out, ple_offload, stream, embed_offload_arg, ple_fp8_arg);
+        load_qwen4_fitq_weights(model_dir, fitq_path, out, ple_offload, stream, embed_offload_arg, dense_fp8_arg, ple_fp8_arg);
         return;
     }
 

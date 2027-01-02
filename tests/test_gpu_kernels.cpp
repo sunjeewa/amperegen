@@ -2976,9 +2976,10 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
             << "MoE prefill T=" << t_test << " tile_m=" << ftm << " vs graphed decode mismatch";
     }
 
-    // 16/32/64-token tiles (NG=2/4/8) against each other on one expert with full tiles.
-    {
-        std::vector<int32_t> skewed((size_t)T_PF * 8, 5);
+    // 16/32/64-token tiles (NG=2/4/8) + T=1/T=4 fused decode against each other on skewed experts,
+    // explicitly covering cid=5 (4-stage) AND high-rate cid=11..14 (fq4p5, fq5, fq5p5, fq6 3-stage)!
+    for (int test_cid : {5, 11, 12, 13, 14}) {
+        std::vector<int32_t> skewed((size_t)T_PF * 8, test_cid);
         CUDA_CHECK(cudaMemcpy(d_ids, skewed.data(), skewed.size() * 4, cudaMemcpyHostToDevice));
         qwen4_moe_fitq_prefill_launch(
             d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
@@ -2989,7 +2990,7 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
         std::vector<__nv_bfloat16> got32((size_t)T_PF * H);
         CUDA_CHECK(cudaMemcpy(got32.data(), d_out_pf, got32.size() * 2, cudaMemcpyDeviceToHost));
 
-        for (int ftm : {16, 64}) {
+        for (int ftm : {8, 16, 64}) {
             qwen4_moe_fitq_prefill_launch(
                 d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
                 d_cur, d_tmeta, d_nt, d_tok, d_s2d, d_w_sorted,
@@ -3006,7 +3007,29 @@ TEST(Fitq2KernelTest, Qwen4MixedCodeMoeDecodePrefillAndCudaGraph) {
                 err2 += (a - b) * (a - b);
                 ref2 += b * b;
             }
-            EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2) << "MoE tile " << ftm << " vs tile 32 mismatch";
+            EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2)
+                << "MoE cid=" << test_cid << " tile " << ftm << " vs tile 32 mismatch";
+        }
+
+        // Also check T=1 (ungrouped) and T=4 (grouped) fused decode against tile 32 reference
+        for (int t_d : {1, T_DEC}) {
+            qwen4_moe_fitq_decode_launch(
+                d_x, d_ids, d_wts, d_sig_in, 128, 128, d_w13, d_w2,
+                d_x_i8, d_x_sc, d_x_ws, d_w13_out, d_mid_i8, d_mid_sc, d_mid_ws,
+                d_partial, d_grp, d_out_dec, t_d, st, false);
+            CUDA_CHECK(cudaStreamSynchronize(st));
+            std::vector<__nv_bfloat16> got_d((size_t)t_d * H);
+            CUDA_CHECK(cudaMemcpy(got_d.data(), d_out_dec, got_d.size() * 2, cudaMemcpyDeviceToHost));
+            double err2 = 0.0, ref2 = 0.0;
+            for (size_t i = 0; i < got_d.size(); ++i) {
+                double a = __bfloat162float(got_d[i]);
+                double b = __bfloat162float(got32[i]);
+                ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+                err2 += (a - b) * (a - b);
+                ref2 += b * b;
+            }
+            EXPECT_LT(std::sqrt(err2 / (ref2 + 1e-12)), 1e-2)
+                << "MoE cid=" << test_cid << " decode T=" << t_d << " vs tile 32 mismatch";
         }
     }
 

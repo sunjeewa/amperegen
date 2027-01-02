@@ -35,7 +35,7 @@ int32_t* get_fitq_splitk_counters(cudaStream_t stream) {
     std::lock_guard<std::mutex> lk(g_fitq_counters_mu);
     if (g_fitq_splitk_counters == nullptr) {
         CUDA_CHECK(cudaMalloc(&g_fitq_splitk_counters, MAX_FITQ_SPLITK_TILES * sizeof(int32_t)));
-        CUDA_CHECK(cudaMemset(g_fitq_splitk_counters, 0, MAX_FITQ_SPLITK_TILES * sizeof(int32_t)));
+        CUDA_CHECK(cudaMemsetAsync(g_fitq_splitk_counters, 0, MAX_FITQ_SPLITK_TILES * sizeof(int32_t), stream));
     }
     return g_fitq_splitk_counters;
 }
@@ -895,7 +895,7 @@ __device__ __forceinline__ void decode_fitq2_tile_k32_smem(
 //   - BM=32 (NM=4): C=4 verify / medium-M (<= 64 regs -> 4 CTAs/SM = 2x higher occupancy!)
 //   - BM=64 (NM=8): C=8 verify / M=33..64 single-pass (halves weight reads across GDN/QSA/lm_head!)
 template <int CODE_ID, int BM, int WARPS, int NI, bool OUT_F32 = false, bool SUB_K16 = false>
-__global__ void __launch_bounds__(WARPS * 32, (BM == 64) ? 2 : 1)
+__global__ void __launch_bounds__(WARPS * 32, (BM == 8) ? ((CODE_ID < 12) ? 4 : 1) : ((BM == 32) ? 3 : 2))
 fitq_gemm_m16n8k32_kernel(
     // PDL producer-written inputs: no __restrict__ (coherent loads after pdl_wait()).
     const int8_t* a_i8,                     // [M, K]
@@ -920,6 +920,7 @@ fitq_gemm_m16n8k32_kernel(
     constexpr int BN = WARPS * NI * 16; // 128
     constexpr int THREADS = WARPS * 32; // 256
     constexpr int STAGE_W = fitq_stage_words<CODE_ID>();
+    // Full 4-stage cp.async on all packed codes (cid 0..13 fit 4 CTAs/SM <= 45 KB; fq6 fits 3 CTAs/SM <= 37 KB @ 80 regs)
     constexpr int W_STAGES = (BM == 8 && CODE_ID < 15) ? 4 : 2;
 
     const int n_base = blockIdx.x * BN;
@@ -1168,7 +1169,7 @@ fitq_gemm_m16n8k32_kernel(
             if (tid == 0) {
                 const int prev = atomicAdd(&splitk_counters[tile_id], 1);
                 const int is_last = (prev == split_k - 1) ? 1 : 0;
-                if (is_last) splitk_counters[tile_id] = 0;
+                if (is_last) atomicExch(&splitk_counters[tile_id], 0);
                 s_is_last = is_last;
             }
             __syncthreads();
@@ -2022,6 +2023,112 @@ __device__ __noinline__ float4 fitq2_moe_kloop_ni1_rare(
     return make_float4(f0, f1, f2, f3);
 }
 
+// Single-tile (NI=1) multi-stage cp.async K-loop for compile-time constant high-rate MoE codes
+// cid in 11..14 (fq4p5, fq5, fq5p5, fq6)!
+// Uses 288 u32 warp-private SMEM:
+//   - cid == 11 (fq4p5, 2*WA=72): 4 x 72 u32 = 288 u32 (3 full K-steps in flight, wait_group 3!)
+//   - cid 12..14 (fq5..fq6, 2*WA<=96): 3 x 96 u32 = 288 u32 (2 full K-steps in flight, wait_group 2!)
+template <int CODE_ID, int N, int K>
+__device__ __forceinline__ float4 fitq2_moe_kloop_ni1_const_hi(
+    const void* __restrict__ w_data,
+    const uint32_t* __restrict__ a_row,
+    const float* __restrict__ sc_row0,
+    const float* __restrict__ sc_row1,
+    uint32_t* __restrict__ s_w_flat, // 288 u32
+    int row_tile,
+    int k_start,
+    int k_end,
+    int b_a8,
+    int lane
+) {
+    constexpr int W = fitq_tile_words<CODE_ID>();
+    constexpr int WA = fitq_tile_words_aligned<CODE_ID>();
+    static_assert(CODE_ID >= 11 && CODE_ID <= 14, "const_hi covers cid 11..14");
+    constexpr int STAGES = (CODE_ID == 11) ? 4 : 3;
+    constexpr int STAGE_STRIDE = (CODE_ID == 11) ? 72 : 96;
+    static_assert(STAGES * STAGE_STRIDE <= 288 && 2 * WA <= STAGE_STRIDE && (W & 3) == 0 && (W >> 1) <= 32,
+                  "const_hi pipeline invariants");
+    constexpr int N_TILES = N >> 4;
+    constexpr int C = W >> 2; // 9, 10, 11, 12 -> 2*C <= 24 <= 32
+    constexpr size_t G_STEP = (size_t)2 * N_TILES * W;
+
+    const int gid = lane >> 2;
+    const int tgrp = lane & 3;
+    const bool ld_active = (lane < 2 * C);
+    const bool ld_t1 = (lane >= C);
+    const int ld_j = ld_t1 ? (lane - C) : lane;
+    const int smem_off = (ld_t1 ? WA : 0) + (ld_j << 2);
+    const uint32_t* g_ptr = static_cast<const uint32_t*>(w_data)
+        + (((size_t)(k_start >> 4) + (ld_t1 ? 1 : 0)) * N_TILES + row_tile) * W
+        + (ld_j << 2);
+
+    const int n_steps = (k_end - k_start) >> 5;
+    #pragma unroll
+    for (int s = 0; s < STAGES - 1; ++s) {
+        if (s < n_steps) {
+            if (ld_active) {
+                cp_async_16(s_w_flat + s * STAGE_STRIDE + smem_off, g_ptr);
+            }
+            g_ptr += G_STEP;
+            asm volatile("cp.async.commit_group;\n");
+        }
+    }
+
+    int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+    float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+    const uint32_t* a_cur = a_row ? (a_row + (k_start >> 2) + tgrp) : nullptr;
+    int bi = k_start / b_a8;
+
+    int st = 0;
+    int pf_st = STAGES - 1;
+    for (int step = 0; step < n_steps; ++step) {
+        if (step + (STAGES - 1) < n_steps) {
+            if (ld_active) {
+                cp_async_16(s_w_flat + pf_st * STAGE_STRIDE + smem_off, g_ptr);
+            }
+            g_ptr += G_STEP;
+            asm volatile("cp.async.commit_group;\n");
+            if constexpr (STAGES == 4) asm volatile("cp.async.wait_group 3;\n");
+            else                       asm volatile("cp.async.wait_group 2;\n");
+            if constexpr (STAGES == 4) pf_st = (pf_st + 1) & 3;
+            else                       pf_st = (pf_st == 2) ? 0 : (pf_st + 1);
+        } else {
+            const int rem = n_steps - 1 - step;
+            if constexpr (STAGES == 4) {
+                if (rem == 2)      asm volatile("cp.async.wait_group 2;\n");
+                else if (rem == 1) asm volatile("cp.async.wait_group 1;\n");
+                else               asm volatile("cp.async.wait_group 0;\n");
+            } else {
+                if (rem == 1)      asm volatile("cp.async.wait_group 1;\n");
+                else               asm volatile("cp.async.wait_group 0;\n");
+            }
+        }
+        __syncwarp();
+
+        uint32_t b0 = a_cur ? __ldg(a_cur) : 0u;
+        uint32_t b1 = a_cur ? __ldg(a_cur + 4) : 0u;
+        if (a_cur) a_cur += 8;
+
+        uint32_t a0, a1, a2, a3;
+        decode_fitq2_tile_k32_smem_exact<CODE_ID>(s_w_flat + st * STAGE_STRIDE, gid, tgrp, a0, a1, a2, a3);
+        mma_s8_m16n8k32(a0, a1, a2, a3, b0, b1, c0, c1, c2, c3);
+
+        if ((((k_start + ((step + 1) << 5))) & (b_a8 - 1)) == 0) {
+            float s0 = sc_row0 ? __ldg(sc_row0 + bi) : 0.0f;
+            float s1 = sc_row1 ? __ldg(sc_row1 + bi) : 0.0f;
+            ++bi;
+            f0 = fmaf(static_cast<float>(c0), s0, f0);
+            f1 = fmaf(static_cast<float>(c1), s1, f1);
+            f2 = fmaf(static_cast<float>(c2), s0, f2);
+            f3 = fmaf(static_cast<float>(c3), s1, f3);
+            c0 = c1 = c2 = c3 = 0;
+        }
+        if constexpr (STAGES == 4) st = (st + 1) & 3;
+        else                       st = (st == 2) ? 0 : (st + 1);
+    }
+    return make_float4(f0, f1, f2, f3);
+}
+
 template <int N, int K>
 __device__ __forceinline__ float4 fitq2_moe_dispatch_kloop_ni1(
     uint8_t code_id,
@@ -2029,7 +2136,7 @@ __device__ __forceinline__ float4 fitq2_moe_dispatch_kloop_ni1(
     const uint32_t* __restrict__ a_row,
     const float* __restrict__ sc_row0,
     const float* __restrict__ sc_row1,
-    uint32_t* __restrict__ s_w_flat, // 256 u32
+    uint32_t* __restrict__ s_w_flat, // 288 u32 (4x64 for cid<=10, 3x96 for cid 11..14, 2x128 for plain8)
     int row_tile,
     int k_start,
     int k_end,
@@ -2043,6 +2150,10 @@ __device__ __forceinline__ float4 fitq2_moe_dispatch_kloop_ni1(
         case 9:  return fitq2_moe_kloop_ni1_const<9,  N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
         case 10: return fitq2_moe_kloop_ni1_const<10, N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
         case 5:  return fitq2_moe_kloop_ni1_const<5,  N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
+        case 11: return fitq2_moe_kloop_ni1_const_hi<11, N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
+        case 12: return fitq2_moe_kloop_ni1_const_hi<12, N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
+        case 13: return fitq2_moe_kloop_ni1_const_hi<13, N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
+        case 14: return fitq2_moe_kloop_ni1_const_hi<14, N, K>(w_data, a_row, sc_row0, sc_row1, s_w_flat, row_tile, k_start, k_end, b_a8, lane);
         default: break;
     }
     if (code_id <= 4) {
@@ -2140,7 +2251,7 @@ qwen4_fitq_moe_w13_decode_kernel(
     __shared__ int s_slots[8];
     __shared__ int s_toks[8];
     union __align__(16) MoeW13Sh {
-        __align__(16) uint32_t s_w[16][256];    // 16 KB (4x64 for cid<=10, 2x128 for rare)
+        __align__(16) uint32_t s_w[16][288];    // 18 KB (4x64 for cid<=10, 3x96 for cid 11..14, 2x128 for plain8)
         float s_ep[4][128];                     // 2 KB
     };
     __shared__ MoeW13Sh sh;
@@ -2218,6 +2329,142 @@ qwen4_fitq_moe_w13_decode_kernel(
             }
             __syncthreads();
         }
+    }
+}
+
+// Warp-local block-diagonal Sylvester FWHT for power-of-2 rot in {2, 4, 8, 16, 32, 64}
+// across 128 elements held as v[p] = x[p*32 + lane] (p = 0..3).
+__device__ __forceinline__ void fitq_warp_fwht_pow2_lt128(float v[4], int rot, int lane) {
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        float x = v[p];
+        #pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            if (step < rot) {
+                float o = __shfl_xor_sync(0xFFFFFFFFu, x, step);
+                x = (lane & step) ? (o - x) : (x + o);
+            }
+        }
+        v[p] = x;
+    }
+    if (rot >= 64) {
+        float a0 = v[0] + v[1], a1 = v[0] - v[1];
+        float a2 = v[2] + v[3], a3 = v[2] - v[3];
+        v[0] = a0; v[1] = a1; v[2] = a2; v[3] = a3;
+    }
+    float inv = rsqrtf(static_cast<float>(rot));
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) v[p] *= inv;
+}
+
+// Shared warp epilogue: W13 R_out^-1 on gate[128] & up[128] + SwiGLU + W2 R_in(down) + block-128 A8 quant!
+// Writes mid_i8[sl, b*128..+127], mid_scale[sl*4 + b], and deterministic mid_wsum_blk[sl*4 + b].
+__device__ __forceinline__ void fitq_moe_fused_w13_swiglu_a8_warp(
+    const float* s_gate, // [128]
+    const float* s_up,   // [128]
+    const FitqExpertDesc& desc13,
+    const FitqExpertDesc& desc2,
+    int8_t* __restrict__ mid_i8,
+    float* __restrict__ mid_scale,
+    float* __restrict__ mid_wsum_blk,
+    int sl,
+    int b,
+    int lane
+) {
+    constexpr float INV_SQRT_128 = 0.08838834764831844299f;
+    const int b_base = b << 7; // b * 128
+    const int g_blk4 = b_base >> 5;
+    const int u_blk4 = (Qwen4Config::MOE_INTER + b_base) >> 5;
+
+    float gv[4], uv[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        gv[p] = s_gate[(p << 5) + lane];
+        uv[p] = s_up[(p << 5) + lane];
+    }
+
+    if (desc13.rot_out == 128) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            gv[p] = fwht_warp32(gv[p], lane);
+            uv[p] = fwht_warp32(uv[p], lane);
+        }
+        float ga0 = gv[0] + gv[1], ga1 = gv[0] - gv[1];
+        float ga2 = gv[2] + gv[3], ga3 = gv[2] - gv[3];
+        gv[0] = (ga0 + ga2) * INV_SQRT_128;
+        gv[1] = (ga1 + ga3) * INV_SQRT_128;
+        gv[2] = (ga0 - ga2) * INV_SQRT_128;
+        gv[3] = (ga1 - ga3) * INV_SQRT_128;
+
+        float ua0 = uv[0] + uv[1], ua1 = uv[0] - uv[1];
+        float ua2 = uv[2] + uv[3], ua3 = uv[2] - uv[3];
+        uv[0] = (ua0 + ua2) * INV_SQRT_128;
+        uv[1] = (ua1 + ua3) * INV_SQRT_128;
+        uv[2] = (ua0 - ua2) * INV_SQRT_128;
+        uv[3] = (ua1 - ua3) * INV_SQRT_128;
+
+        if (desc13.out_signs) {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if ((__ldg(desc13.out_signs + g_blk4 + p) >> lane) & 1u) gv[p] = -gv[p];
+                if ((__ldg(desc13.out_signs + u_blk4 + p) >> lane) & 1u) uv[p] = -uv[p];
+            }
+        }
+    } else if (desc13.rot_out > 1) {
+        fitq_warp_fwht_pow2_lt128(gv, desc13.rot_out, lane);
+        fitq_warp_fwht_pow2_lt128(uv, desc13.rot_out, lane);
+        if (desc13.out_signs) {
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                if ((__ldg(desc13.out_signs + g_blk4 + p) >> lane) & 1u) gv[p] = -gv[p];
+                if ((__ldg(desc13.out_signs + u_blk4 + p) >> lane) & 1u) uv[p] = -uv[p];
+            }
+        }
+    }
+
+    float v[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        float g = __bfloat162float(__float2bfloat16(gv[p]));
+        float u = __bfloat162float(__float2bfloat16(uv[p]));
+        float val = silu_dev(g) * u;
+        if (desc2.rot_in > 1 && desc2.in_signs &&
+            ((__ldg(desc2.in_signs + g_blk4 + p) >> lane) & 1u)) {
+            val = -val;
+        }
+        v[p] = val;
+    }
+
+    if (desc2.rot_in == 128) {
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) v[p] = fwht_warp32(v[p], lane);
+        float a0 = v[0] + v[1], a1 = v[0] - v[1];
+        float a2 = v[2] + v[3], a3 = v[2] - v[3];
+        v[0] = (a0 + a2) * INV_SQRT_128;
+        v[1] = (a1 + a3) * INV_SQRT_128;
+        v[2] = (a0 - a2) * INV_SQRT_128;
+        v[3] = (a1 - a3) * INV_SQRT_128;
+    } else if (desc2.rot_in > 1) {
+        fitq_warp_fwht_pow2_lt128(v, desc2.rot_in, lane);
+    }
+
+    float lmax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    float amax = fmaxf(warp_reduce_max(lmax), 1e-8f);
+    float s_inv = 127.0f / amax;
+    float sc = amax / 127.0f;
+
+    int8_t* dst = mid_i8 + (size_t)sl * Qwen4Config::MOE_INTER;
+    int32_t lsum = 0;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        int q = max(-127, min(127, __float2int_rn(v[p] * s_inv)));
+        dst[b_base + (p << 5) + lane] = static_cast<int8_t>(q);
+        lsum += q;
+    }
+    int32_t bsum = warp_reduce_sum_i32(lsum);
+    if (lane == 0) {
+        mid_scale[(size_t)sl * 4 + b] = sc;
+        mid_wsum_blk[(size_t)sl * 4 + b] = sc * static_cast<float>(bsum);
     }
 }
 
@@ -2412,7 +2659,7 @@ qwen4_fitq_moe_w2_decode_kernel(
 
     __shared__ int s_slots[8];
     union __align__(16) MoeW2Sh {
-        __align__(16) uint32_t s_w[8][256];    // 8 KB (4x64 for cid<=10, 2x128 for rare)
+        __align__(16) uint32_t s_w[8][288];    // 9 KB (4x64 for cid<=10, 4x72 for fq4p5, 3x96 for fq5..fq6, 2x128 for plain8)
         float s_ep[4][128];                    // 2 KB
     };
     __shared__ MoeW2Sh sh;
@@ -2596,7 +2843,7 @@ __global__ void fitq_moe_pf_scatter_kernel(
 }
 
 // Grouped Prefill & Batched Verify W13 / W2 tile kernel (BM=8, Block=256, WARPS_N=8, NI=1, 4 CTAs/SM)!
-template <int N, int K, bool IS_W13>
+template <int N, int K, bool IS_W13, bool WSUM_BLK4 = false>
 __global__ void __launch_bounds__(256, 4)
 qwen4_fitq_moe_pf_gemm_kernel(
     const int4* __restrict__ tile_meta,
@@ -2628,7 +2875,7 @@ qwen4_fitq_moe_pf_gemm_kernel(
 
     __shared__ int s_idx[8];
     union __align__(16) PfSh {
-        __align__(16) uint32_t s_w[8][256];    // 8 KB (4x64 for cid<=10, 2x128 for rare)
+        __align__(16) uint32_t s_w[8][288];    // 9 KB (4x64 for cid<=10, 3x96 for cid 11..14, 2x128 for plain8)
         float s_ep[8][128];                    // 4 KB
     };
     __shared__ PfSh sh;
@@ -2657,13 +2904,21 @@ qwen4_fitq_moe_pf_gemm_kernel(
     int lr1 = lr0 + 8;
     float sr0 = __ldg(desc.s_row_eff + n_base + lr0);
     float sr1 = __ldg(desc.s_row_eff + n_base + lr1);
+    auto load_wsum = [&](int idx) -> float {
+        if constexpr (WSUM_BLK4) {
+            float4 w4 = __ldg(reinterpret_cast<const float4*>(x_wsum) + idx);
+            return ((w4.x + w4.y) + w4.z) + w4.w;
+        } else {
+            return x_wsum[idx];
+        }
+    };
     if (lm0 < cnt) {
-        float sub0 = (c_s8 != 0.0f) ? (c_s8 * x_wsum[s_idx[lm0]]) : 0.0f;
+        float sub0 = (c_s8 != 0.0f) ? (c_s8 * load_wsum(s_idx[lm0])) : 0.0f;
         sh.s_ep[lm0][lr0] = (acc.x - sub0) * sr0;
         sh.s_ep[lm0][lr1] = (acc.z - sub0) * sr1;
     }
     if (lm1 < cnt) {
-        float sub1 = (c_s8 != 0.0f) ? (c_s8 * x_wsum[s_idx[lm1]]) : 0.0f;
+        float sub1 = (c_s8 != 0.0f) ? (c_s8 * load_wsum(s_idx[lm1])) : 0.0f;
         sh.s_ep[lm1][lr0] = (acc.y - sub1) * sr0;
         sh.s_ep[lm1][lr1] = (acc.w - sub1) * sr1;
     }
@@ -2682,6 +2937,97 @@ qwen4_fitq_moe_pf_gemm_kernel(
                 n_base, N, desc.rot_out, tid);
             __syncthreads();
         }
+    }
+}
+
+// Fused Batched-Verify / BM=8 W13 + R_out^-1 + SwiGLU + W2.R_in + block-128 A8 quantization!
+// Eliminates global d_w13_sorted BF16 traffic AND the separate SwiGLU+A8 launch at C=2..8 (T=17..127)!
+// Grid=(4, max_tiles), Block=512 (WARPS_N=16: warps 0..7=gate, warps 8..15=up; cnt <= 8).
+__global__ void __launch_bounds__(512, 2)
+qwen4_fitq_moe_pf_w13_swiglu_kernel(
+    const int4* __restrict__ tile_meta,
+    const int32_t* __restrict__ num_tiles_ptr,
+    const int32_t* __restrict__ tok_idx_sorted,
+    const int8_t* __restrict__ x_i8,
+    const float* __restrict__ x_scale,
+    const float* __restrict__ x_wsum,
+    const FitqExpertDesc* __restrict__ w13_descs,
+    const FitqExpertDesc* __restrict__ w2_descs,
+    int8_t* __restrict__ mid_i8_sorted,
+    float* __restrict__ mid_scale_sorted,
+    float* __restrict__ mid_wsum_blk_sorted,
+    int b_a8_w13
+) {
+    constexpr int N = Qwen4Config::MOE_W13_ROWS; // 1024
+    constexpr int K = Qwen4Config::HIDDEN_SIZE;  // 2048
+    constexpr int K4 = K >> 2;
+    const int n_blks = K / b_a8_w13;
+
+    const int t_idx = blockIdx.y;
+    if (t_idx >= *num_tiles_ptr) return;
+    const int4 tm = tile_meta[t_idx];
+    const int e = tm.x;
+    const int cnt = tm.z; // 1..8
+    const int b = blockIdx.x; // 0..3
+
+    const void* w_data = w13_descs[e].data;
+    const uint8_t code_id = w13_descs[e].code_id;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;   // 0..15
+    const int half = wid >> 3;  // 0=gate, 1=up
+    const int wid_n = wid & 7;  // 0..7
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tgrp = lane & 3;
+    const int n_base = (half ? Qwen4Config::MOE_INTER : 0) + (b << 7);
+
+    __shared__ int s_idx[8];
+    union __align__(16) PfW13FusedSh {
+        __align__(16) uint32_t s_w[16][288]; // 18 KB
+        float s_ep[2][8][128];               // 8 KB ([0]=gate, [1]=up)
+    };
+    __shared__ PfW13FusedSh sh;
+
+    if (tid < cnt) {
+        s_idx[tid] = tok_idx_sorted[tm.y + tid];
+    }
+    __syncthreads();
+
+    const int row_tile = (n_base >> 4) + wid_n;
+    const uint32_t* a_u32 = reinterpret_cast<const uint32_t*>(x_i8);
+    const uint32_t* a_row = (gid < cnt) ? (a_u32 + (size_t)s_idx[gid] * K4) : nullptr;
+    int lm0 = tgrp * 2, lm1 = lm0 + 1;
+    const float* sc0 = (lm0 < cnt) ? (x_scale + (size_t)s_idx[lm0] * n_blks) : nullptr;
+    const float* sc1 = (lm1 < cnt) ? (x_scale + (size_t)s_idx[lm1] * n_blks) : nullptr;
+
+    float4 acc = fitq2_moe_dispatch_kloop_ni1<N, K>(
+        code_id, w_data, a_row, sc0, sc1, sh.s_w[wid], row_tile, 0, K, b_a8_w13, lane);
+    __syncthreads();
+
+    const int start = tile_meta[t_idx].y;
+    const FitqExpertDesc desc13 = w13_descs[e];
+    const float c_s8 = fitq_centre_s8_runtime(desc13.code_id);
+    int lr0 = wid_n * 16 + gid;
+    int lr1 = lr0 + 8;
+    float sr0 = __ldg(desc13.s_row_eff + n_base + lr0);
+    float sr1 = __ldg(desc13.s_row_eff + n_base + lr1);
+    if (lm0 < cnt) {
+        float sub0 = (c_s8 != 0.0f) ? (c_s8 * x_wsum[s_idx[lm0]]) : 0.0f;
+        sh.s_ep[half][lm0][lr0] = (acc.x - sub0) * sr0;
+        sh.s_ep[half][lm0][lr1] = (acc.z - sub0) * sr1;
+    }
+    if (lm1 < cnt) {
+        float sub1 = (c_s8 != 0.0f) ? (c_s8 * x_wsum[s_idx[lm1]]) : 0.0f;
+        sh.s_ep[half][lm1][lr0] = (acc.y - sub1) * sr0;
+        sh.s_ep[half][lm1][lr1] = (acc.w - sub1) * sr1;
+    }
+    __syncthreads();
+
+    if (wid < cnt) {
+        const FitqExpertDesc desc2 = w2_descs[e];
+        fitq_moe_fused_w13_swiglu_a8_warp(
+            sh.s_ep[0][wid], sh.s_ep[1][wid], desc13, desc2,
+            mid_i8_sorted, mid_scale_sorted, mid_wsum_blk_sorted, start + wid, b, lane);
     }
 }
 
@@ -2809,6 +3155,119 @@ __device__ __forceinline__ void fitq2_moe_bm32_kloop_const(
     }
 }
 
+// 3-stage s_w / 4-stage s_a cp.async K-loop helper for high-rate MoE codes cid in 11..14 inside bm32_kernel!
+template <int CODE_ID, int N, int K, int NG>
+__device__ __forceinline__ void fitq2_moe_bm32_kloop_const_hi(
+    const void* __restrict__ w_data,
+    const uint32_t* __restrict__ a_u32,
+    const float* __restrict__ x_scale,
+    const int* s_idx,
+    uint32_t* s_w_flat,             // 288 u32 = 3 stages x 96 u32
+    uint32_t s_a[4][NG * 8][12],
+    float acc_f32[NG][4],
+    int row_tile,
+    int cnt,
+    int b_a8,
+    int n_blks,
+    int tid,
+    int lane
+) {
+    constexpr int W = fitq_tile_words<CODE_ID>();
+    constexpr int WA = fitq_tile_words_aligned<CODE_ID>();
+    static_assert(CODE_ID >= 11 && CODE_ID <= 14, "bm32 const_hi covers cid 11..14");
+    static_assert(2 * WA <= 96 && (W & 3) == 0 && (W >> 1) <= 32, "bm32 3-stage 96-u32 invariants");
+    constexpr int N_TILES = N >> 4;
+    constexpr int K4 = K >> 2;
+    constexpr int N_STEPS = K >> 5;
+    constexpr int C = W >> 2;
+    constexpr size_t G_STEP = (size_t)2 * N_TILES * W;
+
+    const int gid = lane >> 2;
+    const int tgrp = lane & 3;
+    const bool ld_active = (lane < 2 * C);
+    const bool ld_t1 = (lane >= C);
+    const int ld_j = ld_t1 ? (lane - C) : lane;
+    const int smem_off = (ld_t1 ? WA : 0) + (ld_j << 2);
+    const uint32_t* g_ptr = static_cast<const uint32_t*>(w_data)
+        + ((size_t)(ld_t1 ? 1 : 0) * N_TILES + row_tile) * W
+        + (ld_j << 2);
+
+    const bool la_active = (tid < NG * 16);
+    const int la_lm = tid >> 1;
+    const int la_half = tid & 1;
+    const bool la_valid = la_active && (la_lm < cnt);
+    const uint32_t* la_base = la_valid ? (a_u32 + (size_t)s_idx[la_lm] * K4 + (la_half << 2)) : a_u32;
+
+    auto issue_stage = [&](int st_a, int st_w, int step) {
+        if (la_active) {
+            uint32_t* dst = &s_a[st_a][la_lm][la_half << 2];
+            uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+            const void* src = la_valid ? (la_base + (step << 3)) : la_base;
+            int src_bytes = la_valid ? 16 : 0;
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16, %2;\n"
+                         :: "r"(smem_addr), "l"(src), "r"(src_bytes));
+        }
+        if (ld_active) {
+            cp_async_16(s_w_flat + st_w * 96 + smem_off, g_ptr);
+        }
+        g_ptr += G_STEP;
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    issue_stage(0, 0, 0);
+    issue_stage(1, 1, 1);
+
+    int32_t acc_blk[NG][4];
+    #pragma unroll
+    for (int mi = 0; mi < NG; ++mi) {
+        acc_blk[mi][0] = acc_blk[mi][1] = acc_blk[mi][2] = acc_blk[mi][3] = 0;
+    }
+
+    int bi = 0;
+    int st_w = 0;
+    int pf_w = 2;
+    for (int step = 0; step < N_STEPS; ++step) {
+        const int st_a = step & 3;
+        if (step + 2 < N_STEPS) {
+            issue_stage((step + 2) & 3, pf_w, step + 2);
+            asm volatile("cp.async.wait_group 2;\n");
+            pf_w = (pf_w == 2) ? 0 : (pf_w + 1);
+        } else if (step + 1 < N_STEPS) {
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+
+        uint32_t a0, a1, a2, a3;
+        decode_fitq2_tile_k32_smem_exact<CODE_ID>(s_w_flat + st_w * 96, gid, tgrp, a0, a1, a2, a3);
+        #pragma unroll
+        for (int mi = 0; mi < NG; ++mi) {
+            uint32_t b0 = s_a[st_a][mi * 8 + gid][tgrp];
+            uint32_t b1 = s_a[st_a][mi * 8 + gid][4 + tgrp];
+            mma_s8_m16n8k32(a0, a1, a2, a3, b0, b1,
+                            acc_blk[mi][0], acc_blk[mi][1], acc_blk[mi][2], acc_blk[mi][3]);
+        }
+
+        if ((((step + 1) << 5) & (b_a8 - 1)) == 0) {
+            #pragma unroll
+            for (int mi = 0; mi < NG; ++mi) {
+                int lm0 = mi * 8 + tgrp * 2;
+                int lm1 = lm0 + 1;
+                float sc0 = (lm0 < cnt) ? __ldg(x_scale + (size_t)s_idx[lm0] * n_blks + bi) : 0.0f;
+                float sc1 = (lm1 < cnt) ? __ldg(x_scale + (size_t)s_idx[lm1] * n_blks + bi) : 0.0f;
+                acc_f32[mi][0] = fmaf(static_cast<float>(acc_blk[mi][0]), sc0, acc_f32[mi][0]);
+                acc_f32[mi][1] = fmaf(static_cast<float>(acc_blk[mi][1]), sc1, acc_f32[mi][1]);
+                acc_f32[mi][2] = fmaf(static_cast<float>(acc_blk[mi][2]), sc0, acc_f32[mi][2]);
+                acc_f32[mi][3] = fmaf(static_cast<float>(acc_blk[mi][3]), sc1, acc_f32[mi][3]);
+                acc_blk[mi][0] = acc_blk[mi][1] = acc_blk[mi][2] = acc_blk[mi][3] = 0;
+            }
+            ++bi;
+        }
+        st_w = (st_w == 2) ? 0 : (st_w + 1);
+    }
+}
+
 // High-throughput Grouped Prefill W13 / W2 tile kernel (Block=256, WARPS_N=8, NI=1).
 // NG is the number of 8-token MMA groups reused per decoded K-step:
 //   NG=2 -> BM=16 (MIN_BLOCKS=4, T=128..768)
@@ -2849,7 +3308,7 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
     __shared__ int s_idx[NG * 8];
     union __align__(16) Pf32Sh {
         struct {
-            __align__(16) uint32_t s_w[8][256];        // 8 KB (4x64 for cid<=10, 2x128 for rare)
+            __align__(16) uint32_t s_w[8][288];        // 9 KB (4x64 for cid<=10, 3x96 for cid 11..14, 2x128 for plain8)
             __align__(16) uint32_t s_a[4][NG * 8][12]; // 4-stage, 48B stride = 0-way bank conflicts!
         } kloop;
         float s_ep[8][128];                            // 4 KB
@@ -2868,9 +3327,9 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
     const int lm0 = tgrp * 2;
     const int lm1 = lm0 + 1;
 
-    // Rare codes cid >= 11 (fq4p5, fq5, fq5p5, fq6, plain8): handle out-of-line and return early
+    // Rare plain8 (cid == 15): handle out-of-line and return early
     // so acc_f32[NG][4] stays 100% register-resident (0 bytes stack frame, 0 LDL/STL) on all hot paths!
-    if (code_id >= 11) {
+    if (code_id == 15) {
         const FitqExpertDesc desc = descs[e];
         const float c_s8 = fitq_centre_s8_runtime(code_id);
         const float sr0 = __ldg(desc.s_row_eff + n_base + lr0);
@@ -2939,6 +3398,18 @@ qwen4_fitq_moe_pf_gemm_bm32_kernel(
             break;
         case 5:
             fitq2_moe_bm32_kloop_const<5,  N, K, NG>(w_data, a_u32, x_scale, s_idx, sh.kloop.s_w[wid], sh.kloop.s_a, acc_f32, row_tile, cnt, b_a8, n_blks, tid, lane);
+            break;
+        case 11:
+            fitq2_moe_bm32_kloop_const_hi<11, N, K, NG>(w_data, a_u32, x_scale, s_idx, sh.kloop.s_w[wid], sh.kloop.s_a, acc_f32, row_tile, cnt, b_a8, n_blks, tid, lane);
+            break;
+        case 12:
+            fitq2_moe_bm32_kloop_const_hi<12, N, K, NG>(w_data, a_u32, x_scale, s_idx, sh.kloop.s_w[wid], sh.kloop.s_a, acc_f32, row_tile, cnt, b_a8, n_blks, tid, lane);
+            break;
+        case 13:
+            fitq2_moe_bm32_kloop_const_hi<13, N, K, NG>(w_data, a_u32, x_scale, s_idx, sh.kloop.s_w[wid], sh.kloop.s_a, acc_f32, row_tile, cnt, b_a8, n_blks, tid, lane);
+            break;
+        case 14:
+            fitq2_moe_bm32_kloop_const_hi<14, N, K, NG>(w_data, a_u32, x_scale, s_idx, sh.kloop.s_w[wid], sh.kloop.s_a, acc_f32, row_tile, cnt, b_a8, n_blks, tid, lane);
             break;
         default: {
             // cid in 0..4 (fq0p5..fq1p5): 4-stage low-bit K-loop
@@ -4050,6 +4521,9 @@ void qwen4_moe_fitq_decode_launch(
             topk_ids, grp_expert, grp_count, grp_slots, total_slots);
     }
 
+    // Keep WARPS_K=2 Grid=(8, total_slots) for decode (T <= 16): preserves 2x CTA parallelism & 2x shorter
+    // K-loop on high-SM GPUs (critical at T=1..8) AND exact FP32 accumulation order (bit-exact greedy parity),
+    // while benefiting from 3-stage cp.async specialization for cid 11..14 (fq4p5..fq6) and L2-resident d_w13_out!
     dim3 g_w13(Qwen4Config::MOE_W13_ROWS / 128, total_slots);
     if (use_group) {
         qwen4_fitq_moe_w13_decode_kernel<true><<<g_w13, 512, 0, stream>>>(
@@ -4146,52 +4620,66 @@ void qwen4_moe_fitq_prefill_launch(
     fitq_moe_pf_scatter_kernel<<<(total_pairs + 255) / 256, 256, 0, stream>>>(
         topk_ids, topk_weights, d_cur, d_tok_idx, d_src2dst, d_w_sorted, d_expert_sorted, total_pairs);
 
-    dim3 g_w13(Qwen4Config::MOE_W13_ROWS / 128, max_tiles);
-    if (tile_m == 64) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 8, 2><<<g_w13, 256, 0, stream>>>(
+    const bool use_fused_pf8 = (tile_m == 8 && b_a8_w2 == 128 && w13_rot_in <= 128 && d_w13_sorted != nullptr);
+    if (use_fused_pf8) {
+        float* d_mid_wsum_blk = reinterpret_cast<float*>(d_w13_sorted);
+        dim3 g_w13_fused(Qwen4Config::MOE_INTER / 128, max_tiles);
+        qwen4_fitq_moe_pf_w13_swiglu_kernel<<<g_w13_fused, 512, 0, stream>>>(
             d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
-            d_w13_descs, d_w13_sorted, b_a8_w13);
-    } else if (tile_m == 32) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 4, 3><<<g_w13, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
-            d_w13_descs, d_w13_sorted, b_a8_w13);
-    } else if (tile_m == 16) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 2, 3><<<g_w13, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
-            d_w13_descs, d_w13_sorted, b_a8_w13);
-    } else {
-        qwen4_fitq_moe_pf_gemm_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true><<<g_w13, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
-            d_w13_descs, d_w13_sorted, b_a8_w13);
-    }
+            d_w13_descs, d_w2_descs, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_blk, b_a8_w13);
 
-    if (b_a8_w2 == 128 && (w13_rot_in == 128 || w13_rot_in == 1)) {
-        qwen4_fitq_moe_swiglu_rot128_a8_b128_kernel<<<total_pairs, 128, 0, stream>>>(
-            d_w13_sorted, d_expert_sorted, d_w2_descs,
-            d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted, total_pairs);
+        dim3 g_w2(Qwen4Config::HIDDEN_SIZE / 128, max_tiles);
+        qwen4_fitq_moe_pf_gemm_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, true><<<g_w2, 256, 0, stream>>>(
+            d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_blk,
+            d_w2_descs, d_out_sorted, b_a8_w2);
     } else {
-        qwen4_fitq_moe_swiglu_rot_a8_general_kernel<<<total_pairs, 256, 0, stream>>>(
-            d_w13_sorted, d_expert_sorted, d_w2_descs,
-            d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted, b_a8_w2, total_pairs);
-    }
+        dim3 g_w13(Qwen4Config::MOE_W13_ROWS / 128, max_tiles);
+        if (tile_m == 64) {
+            qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 8, 2><<<g_w13, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
+                d_w13_descs, d_w13_sorted, b_a8_w13);
+        } else if (tile_m == 32) {
+            qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 4, 3><<<g_w13, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
+                d_w13_descs, d_w13_sorted, b_a8_w13);
+        } else if (tile_m == 16) {
+            qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, 2, 3><<<g_w13, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
+                d_w13_descs, d_w13_sorted, b_a8_w13);
+        } else {
+            qwen4_fitq_moe_pf_gemm_kernel<Qwen4Config::MOE_W13_ROWS, Qwen4Config::HIDDEN_SIZE, true, false><<<g_w13, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, d_tok_idx, d_x_i8, d_x_scale, d_x_wsum,
+                d_w13_descs, d_w13_sorted, b_a8_w13);
+        }
 
-    dim3 g_w2(Qwen4Config::HIDDEN_SIZE / 128, max_tiles);
-    if (tile_m == 64) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 8, 2><<<g_w2, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
-            d_w2_descs, d_out_sorted, b_a8_w2);
-    } else if (tile_m == 32) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 4, 3><<<g_w2, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
-            d_w2_descs, d_out_sorted, b_a8_w2);
-    } else if (tile_m == 16) {
-        qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 2, 3><<<g_w2, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
-            d_w2_descs, d_out_sorted, b_a8_w2);
-    } else {
-        qwen4_fitq_moe_pf_gemm_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false><<<g_w2, 256, 0, stream>>>(
-            d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
-            d_w2_descs, d_out_sorted, b_a8_w2);
+        if (b_a8_w2 == 128 && (w13_rot_in == 128 || w13_rot_in == 1)) {
+            qwen4_fitq_moe_swiglu_rot128_a8_b128_kernel<<<total_pairs, 128, 0, stream>>>(
+                d_w13_sorted, d_expert_sorted, d_w2_descs,
+                d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted, total_pairs);
+        } else {
+            qwen4_fitq_moe_swiglu_rot_a8_general_kernel<<<total_pairs, 256, 0, stream>>>(
+                d_w13_sorted, d_expert_sorted, d_w2_descs,
+                d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted, b_a8_w2, total_pairs);
+        }
+
+        dim3 g_w2(Qwen4Config::HIDDEN_SIZE / 128, max_tiles);
+        if (tile_m == 64) {
+            qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 8, 2><<<g_w2, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
+                d_w2_descs, d_out_sorted, b_a8_w2);
+        } else if (tile_m == 32) {
+            qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 4, 3><<<g_w2, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
+                d_w2_descs, d_out_sorted, b_a8_w2);
+        } else if (tile_m == 16) {
+            qwen4_fitq_moe_pf_gemm_bm32_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, 2, 3><<<g_w2, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
+                d_w2_descs, d_out_sorted, b_a8_w2);
+        } else {
+            qwen4_fitq_moe_pf_gemm_kernel<Qwen4Config::HIDDEN_SIZE, Qwen4Config::MOE_INTER, false, false><<<g_w2, 256, 0, stream>>>(
+                d_tile_meta, d_num_tiles, nullptr, d_mid_i8_sorted, d_mid_scale_sorted, d_mid_wsum_sorted,
+                d_w2_descs, d_out_sorted, b_a8_w2);
+        }
     }
 
     fitq_moe_pf_gather_reduce_kernel<<<T, 256, 0, stream>>>(
